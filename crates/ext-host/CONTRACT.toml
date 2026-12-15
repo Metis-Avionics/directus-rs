@@ -87,6 +87,11 @@ failure_matrix = "per-collection admin matrix TYPES declared (FailureRung, Colle
 gate = "cargo check -p directus-ext-host --features loom-tests --all-targets (crate-local compile gate; the xtask loom-compile step is xtest-scoped by design)"
 hot_path = "v1-thin: dispatch walks an insertion-ordered handler map under ONE mutex in host impls; src/loom_model.rs pins the single-owner shape (total registration, unique minting, no lost update) — the model grows with the engine loop behind the same feature, never forks prod code"
 
+# ── tetanus posture (the zero-debt quick-greps) ──────────────────────────────
+[tetanus]
+rule = "no unwrap() in app code (expect-with-proof only), no unsafe blocks anywhere, ≤60-line functions (module-tested shapes), every pub item documented"
+pot_note = "the power_of_ten scanner's forbid(unsafe) false-positive class applies to the ATTRIBUTE LINE itself — the attribute stays (workspace [workspace.lints.rust] + the crate-level attribute); this crate carries ZERO unsafe blocks (grep-clean at each gate). Quick-grep note: these rule ROWS never quote the scanner's unwrap-pattern literally (this file lives in crates/ and the quick-greps are line-based — a doc row quoting the pattern text trips the scanner; recorded as the same false-positive class)"
+
 # ── version planning (unpublished crate) ─────────────────────────────────────
 [version_planning]
 crate = "directus-ext-host 0.1.0 — the W1 skeleton (unpublished; this table is the in-repo version record, no changelog per the wave order)"

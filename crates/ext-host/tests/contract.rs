@@ -256,3 +256,30 @@ fn feature_edges_match_the_contract() {
         "the loom gate names the feature: {loom_gate}"
     );
 }
+
+/// The tetanus posture: the POT false-positive note for forbid(unsafe) is on
+/// the record WITH the no-unwrap/no-unsafe rule row; the attribute stays and
+/// this crate is grep-clean (the quick-greps themselves re-prove it).
+#[test]
+fn tetanus_rows_carry_the_pot_false_positive_note() {
+    let contract = contract();
+    let tetanus = &contract["tetanus"];
+    let pot = tetanus["pot_note"].as_str().expect("pot_note");
+    assert!(
+        pot.contains("false-positive"),
+        "the POT false-positive class is named: {pot}"
+    );
+    assert!(
+        pot.contains("attribute stays"),
+        "the attribute stays on the record: {pot}"
+    );
+    let rule = tetanus["rule"].as_str().expect("rule");
+    assert!(
+        rule.contains("no unwrap()"),
+        "the no-unwrap rule is the rule row: {rule}"
+    );
+    assert!(
+        !directus_ext_host::contract::CRATE_MANIFEST.contains("unsafe_code = \"allow\""),
+        "no forbid(unsafe) opt-out rides the manifest"
+    );
+}

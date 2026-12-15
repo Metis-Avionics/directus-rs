@@ -95,10 +95,14 @@ rig-core = "=0.48.0-rc.2"
 # Embedded sandbox-class engine. Verified on crates.io 2026-12-15: max stable
 # 0.414.0; the crate declares NO rust_version — MSRV compatibility is proven
 # by the bounded compile probe recorded in crates/ext-host/CONTRACT.toml.
+# Feature set: default-features OFF, exactly [v8, reactor-tokio] (probe
+# finding: 0.414.0 hard-requires a reactor — DefaultReactor is gated behind
+# reactor-tokio, runtime/jsrealm.rs:35 fails E0432 without it; the heavier
+# v8_use_custom_libcxx default stays off).
 # DEFAULT-OFF posture: the ext-host crate's pure-logic surface (scope/policy/
 # parity/event/platform seams) compiles without it; feature `host` gates the
 # `src/engine.rs` V8 glue (see the CONTRACT.toml engine-decision row).
-deno_core = { version = "=0.414.0", default-features = false, features = ["v8"] }
+deno_core = { version = "=0.414.0", default-features = false, features = ["v8", "reactor-tokio"] }
 # The directus:ai platform seam's framework pin lives here (rig-core via
 # crates/agents); async-trait rides the daf-messaging worker contract impls
 # (the Worker trait is async_trait-typed). Exact pins per AGENTS section 1;
