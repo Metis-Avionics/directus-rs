@@ -46,7 +46,7 @@ pub const ENV_KEY: &str = "$env";
 
 /// Fork REDACTED_OPERATIONS (api/src/flows.ts:65): option data is redacted
 /// before these ops dispatch. Recorded seam — the redactObject port lands
-/// with the audit/DB wiring (CONTRACT [flow_chain] `audit`); nothing is
+/// with the audit/DB wiring (CONTRACT \[flow_chain\] `audit`); nothing is
 /// redacted silently in the meantime.
 /// Operations whose keyed data is redacted from activity log output
 /// (the fork's `log`/`ai-text`/`ai-image` ops carry unredactable payloads).
