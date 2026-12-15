@@ -107,3 +107,36 @@ scripts' exact invocations.
 * Hook scripts are machine-checked by the contract gate (include_str! of the
   hook files in `crates/xtest/tests/contract.rs`) and the xtask tests — edit
   the hook and the record together.
+
+## 8. Security scanning — the DAST wave
+
+* **What runs when** (`.github/workflows/security.yml`, policy record
+  living.toml `[scanning]`, prose contract `docs/SECURITY_SCANNING.md`): SQLMap
+  + Nuclei + OWASP ZAP (baseline passive on PR, full active weekly) against
+  the **throwaway scan target** — `cargo xtask scan-target` boots
+  `directus_api` on `127.0.0.1:8057` against a fixture-seeded sqlite (the
+  selftest fixture shape, seeded via the same fixture APIs the conformance
+  selftest uses — never via network mutation), waits for `/server/ping`, and
+  owns cleanup (child kill + tmpdir removal) on every exit path. A FINDINGS
+  job (always) validates + aggregates everything into
+  `mitred.findings/v1`.
+* **Findings go to the ontology contract, not a consumer**: every scanner
+  output is normalized to `.scanning/findings-schema.json`
+  (`mitred.findings/v1`; per-tool CWE/CAPEC/ATT&CK mappings documented in the
+  schema itself). mitred-scanners/mitred-ingest consume later — that is their
+  side of the contract. `scripts/security/validate_findings.py` runs on EVERY
+  emitted findings file in CI (exit 1 on violation).
+* **How to run locally** (no docker required; loud skips, never fake
+  successes): `bash scripts/security/run-scans.sh --pr|--weekly [tool…]`
+  (podman-based ZAP + local nuclei/sqlmap), `bash
+  scripts/security/selftest.sh` (the pipeline machine-checks without any
+  scan), and `cargo xtask scan-target --secs 20` to exercise the bootstrap.
+  Machine-load rule: never point scans at the LIVE podman stack targets —
+  the throwaway 8057 target is the only in-scope surface, locally as in CI.
+* **ZAP strict gate**: the weekly full scan fails on NEW high-risk alerts vs
+  the committed baseline `.zap/baseline-full.json` — extend that file by
+  reviewed PR only, never delete silently. Auth decision record:
+  `.zap/README.md` (no login route yet → known fixture token minted per boot).
+* **Pins are data**: nuclei engine sha256, nuclei-templates commit, ZAP image
+  digest, sqlmap version — pinned in security.yml + living.toml `[scanning]`
+  and updated in ONE commit (cadence notes in docs/SECURITY_SCANNING.md §6).
