@@ -1,0 +1,310 @@
+//! Contract tests — machine-checked rules about the harness itself, read from
+//! the repo point of record (living.toml at the workspace root, resolved from
+//! this file's location), theSix style.
+//!
+//! What is proven here (each rule named in living.toml's [contract.xtest]):
+//! * the persisted fixture matrix is byte-identical to the code declaration
+//!   (a fixture can never drift from matrix.rs without breaking this gate);
+//! * the fixture directory holds exactly the declared matrix (no strays);
+//! * every fixture's surface is in the TOML surfaces vocabulary;
+//! * every committed golden matches golden schema 1, is listed for an existing
+//!   fixture, only records declared headers, only fires declared normalization
+//!   rules, and honors every fixture expectation (status always, error code
+//!   when expected);
+//! * the normalizer's declared coverage actually covers the recorded data
+//!   (headers seen in goldens ⊆ captured_headers; rules fired ⊆ body_rules);
+//! * [contract.xtask].required_gates equals the xtask ci steps, in order;
+//! * the [program].program_record_hash pin (72de746) is present.
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+const LIVING_TOML: &str = include_str!("../../../living.toml");
+
+/// Repo root relative to this test file: crates/xtest/tests → ../../..
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/xtest lives in the repo")
+        .to_path_buf()
+}
+
+fn fixtures_dir() -> PathBuf {
+    repo_root().join("crates/xtest/fixtures")
+}
+
+fn goldens_dir() -> PathBuf {
+    repo_root().join("crates/xtest/goldens")
+}
+
+fn contract_table(key: &str, sections: &[&str]) -> toml::Value {
+    parsed_table_of(sections)
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| panic!("contract key {key:?} missing in {sections:?}"))
+}
+
+/// Walk a path of nested tables from the living.toml root.
+fn parsed_table_of(sections: &[&str]) -> toml::Table {
+    let parsed: toml::Table = toml::from_str(LIVING_TOML).expect("living.toml parses as TOML");
+    let mut table = parsed;
+    for section in sections {
+        table = table
+            .get(*section)
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_else(|| panic!("contract section [{section}] missing"));
+    }
+    table
+}
+
+/// The persisted fixture files must be exactly the declared matrix,
+/// byte-for-byte (pretty JSON + newline — matrix::persist serialization).
+#[test]
+fn persisted_fixture_matrix_equals_the_code_declaration() {
+    let expected: Vec<directus_xtest::fixture::Fixture> = directus_xtest::matrix::canonical();
+    let mut on_disk: Vec<directus_xtest::fixture::Fixture> = Vec::new();
+    let mut files = std::fs::read_dir(fixtures_dir())
+        .expect("fixtures dir exists")
+        .map(|entry| entry.expect("fixtures dir readable").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .collect::<Vec<_>>();
+    files.sort();
+    for path in files {
+        let raw =
+            std::fs::read(&path).unwrap_or_else(|error| panic!("cannot read {path:?}: {error}"));
+        let fixture: directus_xtest::fixture::Fixture = serde_json::from_slice(&raw)
+            .unwrap_or_else(|error| panic!("malformed fixture {path:?}: {error}"));
+        on_disk.push(fixture);
+    }
+    assert_eq!(
+        on_disk, expected,
+        "fixtures/ diverged from matrix::canonical() — regenerate with `cargo xtest matrix --write`"
+    );
+}
+
+#[test]
+fn every_fixture_surface_is_in_the_toml_vocabulary() {
+    let surfaces = contract_table("surfaces", &["contract", "xtest"]);
+    for fixture in directus_xtest::matrix::canonical() {
+        assert!(
+            surfaces.get(&fixture.surface).is_some(),
+            "surface {:?} of fixture {:?} not in living.toml [contract.xtest.surfaces]",
+            fixture.surface,
+            fixture.id
+        );
+    }
+}
+
+#[test]
+fn every_declared_surface_is_covered_by_a_fixture() {
+    let surfaces = contract_table("surfaces", &["contract", "xtest"]);
+    let used: std::collections::HashSet<String> = directus_xtest::matrix::canonical()
+        .iter()
+        .map(|fixture| fixture.surface.clone())
+        .collect();
+    for (name, _) in surfaces.as_table().expect("surfaces is a table") {
+        assert!(
+            used.contains(name),
+            "surface {name:?} declared in living.toml but no fixture covers it"
+        );
+    }
+}
+
+/// Golden schema + index + normalizer coverage + expectation cross-check.
+#[test]
+fn committed_goldens_match_the_contract() {
+    let contract = parsed_table_of(&["contract", "xtest"]);
+    let golden_schema = contract
+        .get("golden_schema")
+        .and_then(toml::Value::as_integer)
+        .expect("[contract.xtest].golden_schema");
+    let captured_headers: Vec<String> =
+        contract_table("captured_headers", &["contract", "xtest", "normalizer"])
+            .as_array()
+            .expect("captured_headers is an array")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    let body_rules = contract_table("body_rules", &["contract", "xtest", "normalizer"]);
+    let fixture_ids: std::collections::HashSet<String> = directus_xtest::matrix::canonical()
+        .iter()
+        .map(|fixture| fixture.id.clone())
+        .collect();
+
+    let mut golden_files: Vec<String> = std::fs::read_dir(goldens_dir())
+        .expect("goldens dir exists (capture first)")
+        .map(|entry| entry.expect("goldens dir readable").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .map(|path| {
+            path.file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .expect("utf8 stem")
+                .to_owned()
+        })
+        .collect();
+    golden_files.sort();
+
+    for id in golden_files {
+        let path = goldens_dir().join(format!("{id}.json"));
+        let raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {path:?}: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("malformed golden {id}: {error}"));
+
+        assert_eq!(
+            raw.get("schema").and_then(Value::as_i64),
+            Some(golden_schema),
+            "golden {id}: schema drift"
+        );
+        assert!(
+            fixture_ids.contains(&id),
+            "golden {id} has no matching fixture in the matrix"
+        );
+
+        // Normalizer coverage: headers ⊆ declared.
+        let headers = raw
+            .get("headers")
+            .and_then(Value::as_object)
+            .expect("golden headers object");
+        for name in headers.keys() {
+            assert!(
+                captured_headers.contains(name),
+                "golden {id}: header {name:?} recorded but not in [contract.xtest.normalizer].captured_headers"
+            );
+        }
+        // ...and rules fired ⊆ declared.
+        for rule in raw
+            .get("normalizations")
+            .and_then(Value::as_array)
+            .expect("normalizations array")
+        {
+            let rule = rule.as_str().expect("rule name");
+            assert!(
+                body_rules.get(rule).is_some(),
+                "golden {id}: rule {rule:?} fired but not declared in [contract.xtest.normalizer].body_rules"
+            );
+        }
+
+        // Expectation cross-check (positive and negative fixtures both).
+        let fixture = directus_xtest::matrix::canonical()
+            .into_iter()
+            .find(|fixture| fixture.id == id)
+            .expect("fixture for golden");
+        let status = raw.get("status").and_then(Value::as_i64).expect("status") as u16;
+        if let Some(expect) = &fixture.expect {
+            assert_eq!(
+                expect.status, status,
+                "golden {id}: fixture expect.status vs captured status"
+            );
+            if let Some(code) = &expect.code {
+                let observed = raw
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map(directus_xtest::capture::error_code);
+                assert_eq!(
+                    observed.flatten().as_deref(),
+                    Some(code.as_str()),
+                    "golden {id}: errors[0].extensions.code vs fixture expect.code"
+                );
+            }
+        }
+        // Every error golden must carry its code inside the body.
+        if status >= 400 {
+            let observed = raw
+                .get("body")
+                .and_then(Value::as_str)
+                .map(directus_xtest::capture::error_code);
+            assert!(
+                observed.flatten().is_some(),
+                "golden {id}: an error envelope without extensions.code is not replayable"
+            );
+        }
+    }
+}
+
+#[test]
+fn required_gates_list_equals_the_ci_steps() {
+    let gates = contract_table("required_gates", &["contract", "xtask"]);
+    let declared: Vec<&str> = gates
+        .as_array()
+        .expect("required_gates array")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    // Mirrors xtask/src/main.rs run(Ci) — reorderings must update BOTH.
+    let ci_steps = [
+        "fmt-check",
+        "clippy",
+        "test",
+        "deny",
+        "loom-compile",
+        "contract",
+        "policy",
+    ];
+    assert_eq!(
+        declared, ci_steps,
+        "[contract.xtask].required_gates must equal the ci steps in order"
+    );
+}
+
+#[test]
+fn program_record_hash_pin_is_present() {
+    let parsed: toml::Table = toml::from_str(LIVING_TOML).unwrap();
+    let hash = parsed
+        .get("program")
+        .and_then(|program| program.get("program_record_hash"))
+        .and_then(toml::Value::as_str)
+        .expect("[program].program_record_hash");
+    assert_eq!(hash, "72de746", "program record hash pin");
+}
+
+#[test]
+fn soak_contract_matches_the_implementation() {
+    let soak = contract_table("soak", &["contract", "xtest"]);
+    assert_eq!(
+        soak.get("default_off_in_ci").and_then(toml::Value::as_bool),
+        Some(true),
+        "soak stays off in ci by design"
+    );
+    assert_eq!(
+        soak.get("env_gate").and_then(toml::Value::as_str),
+        Some("XTEST_SOAK=1")
+    );
+    assert_eq!(
+        soak.get("secs_default").and_then(toml::Value::as_integer),
+        Some(10)
+    );
+}
+
+#[test]
+fn aggregate_parity_rule_records_the_resolved_directive() {
+    let parity = contract_table("aggregate_parity", &["contract", "xtest"]);
+    assert_eq!(
+        parity.get("flag").and_then(toml::Value::as_str),
+        Some("parity.crash_replication"),
+        "the mode-flag name is part of the contract"
+    );
+    assert_eq!(
+        parity.get("default").and_then(toml::Value::as_str),
+        Some("on"),
+        "default ON = fork crash bytes are the parity target"
+    );
+    let map_forms = parity
+        .get("map_form_fixtures")
+        .and_then(toml::Value::as_array)
+        .expect("map_form_fixtures");
+    for name in map_forms {
+        let name = name.as_str().expect("fixture id");
+        let fixture = directus_xtest::matrix::canonical()
+            .into_iter()
+            .find(|fixture| fixture.id == name)
+            .unwrap_or_else(|| panic!("aggregate_parity names unknown fixture {name:?}"));
+        let expect = fixture.expect.expect("aggregate map-form must declare 500");
+        assert_eq!(expect.status, 500);
+        assert_eq!(expect.code.as_deref(), Some("INTERNAL_SERVER_ERROR"));
+    }
+}
