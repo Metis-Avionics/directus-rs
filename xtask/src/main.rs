@@ -2,7 +2,12 @@
 //! `.cargo/config.toml` alias: `cargo xtask <task>`.
 //!
 //! `cargo xtask ci` is **the** gate every commit must pass, locally and in CI
-//! (.github/workflows/ci.yml). Its steps, in order (fail-fast):
+//! (.github/workflows/ci.yml). The gate is declared ONCE (GATE_FULL) and the
+//! `--fast` scope is derived from that same declaration, so the hooks and CI
+//! cannot drift — see gate_steps().
+//!
+//! The full scope — the seven-step program gate (CI on push/PR, `pre-push`
+//! hook) — runs, in order (fail-fast):
 //!
 //! 1. `fmt-check` — cargo fmt --all -- --check
 //! 2. `clippy` — cargo clippy --workspace --all-targets -- -D warnings
@@ -18,9 +23,17 @@
 //! 7. `policy` — in-process Rust port of the program's
 //!    xtask_validate.py living.toml gate (src/policy.rs)
 //!
-//! `--loom` extends step 5 to ALSO run the loom model tests (full scheduling
-//! enumeration). `soak` is a separate duration-bounded subcommand, default OFF
-//! in ci (machine load is shared; see docs/CONFORMANCE.md §6).
+//! The fast scope — `ci --fast`, the pre-commit lane — is the compilation
+//! prefix of the same list: slots 1–2 verbatim (fmt-check, clippy) and slot 3
+//! in its compilation-only form (`cargo check --workspace --all-targets` —
+//! the build the full `test` slot would then run). This is what makes
+//! "hooks mirror CI" structural: both lanes are projections of one
+//! declaration, machine-checked against the hook scripts and ci.yml in the
+//! tests below.
+//!
+//! `--loom` extends the full scope to ALSO run the loom model tests (full
+//! scheduling enumeration). `soak` is a separate duration-bounded subcommand,
+//! default OFF in ci (machine load is shared; see docs/CONFORMANCE.md §6).
 
 mod policy;
 
@@ -44,6 +57,9 @@ enum Task {
     Contract,
     /// living.toml policy gate (port of xtask_validate.py semantics).
     Policy,
+    /// The workspace compile gate — the fast scope's third slot: the build
+    /// the full `test` slot runs, verified without executing tests.
+    Check,
     /// The gate: fmt-check → clippy → test → deny → loom-compile → contract → policy.
     Ci,
     /// Duration-bounded capture+diff drift loop (default OFF in ci).
@@ -64,9 +80,11 @@ impl Task {
                 "loom-compile" if named.is_none() => named = Some(Self::LoomCompile),
                 "contract" if named.is_none() => named = Some(Self::Contract),
                 "policy" if named.is_none() => named = Some(Self::Policy),
+                "check" if named.is_none() => named = Some(Self::Check),
                 "ci" if named.is_none() => named = Some(Self::Ci),
                 "soak" if named.is_none() => named = Some(Self::Soak),
                 "--loom" => options.loom = true,
+                "--fast" => options.fast = true,
                 "--keep-alive" => options.keep_alive = true,
                 "--secs" => options.secs_pending = true,
                 other => {
@@ -82,6 +100,16 @@ impl Task {
             }
         }
         let task = named.ok_or("no task given")?;
+        if options.fast && task != Self::Ci {
+            return Err("--fast is a scope of the ci gate (the pre-commit lane)".to_owned());
+        }
+        if options.fast && options.loom {
+            return Err(
+                "ci --fast is the compilation prefix; `--loom` belongs to the full \
+                 gate: cargo xtask ci --loom"
+                    .to_owned(),
+            );
+        }
         Ok((task, options))
     }
 
@@ -121,13 +149,17 @@ impl Task {
             // runs in-process; `soak` delegates to the xtest binary.
             Self::Ci => ("ci", &[]),
             Self::Policy | Self::Soak => ("", &[]),
+            Self::Check => ("check", &["check", "--workspace", "--all-targets"]),
         }
     }
 }
 
-/// Flags accepted alongside a task (`ci --loom`, `soak --secs N`).
+/// Flags accepted alongside a task (`ci --fast`, `ci --loom`, `soak --secs N`).
 #[derive(Debug, Default, Clone, Copy)]
 struct Options {
+    /// ci: run the compilation prefix (pre-commit lane) instead of the full
+    /// seven-step gate.
+    fast: bool,
     /// ci: run the loom model tests in addition to the compile gate.
     loom: bool,
     /// soak: reuse a running reference instead of booting a fresh one.
@@ -137,7 +169,7 @@ struct Options {
     secs_pending: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|clippy|test|deny|loom-compile|contract|policy|ci [--loom]|soak [--secs N] [--keep-alive]>";
+const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]>";
 
 fn cargo_command() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo")))
@@ -172,7 +204,74 @@ fn workspace_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
-/// The policy step, in-process (loud, exit-fail on violations).
+/// The gate is declared ONCE and both scopes are projections of this
+/// declaration — CI, pre-push, and pre-commit cannot drift. Slots run in
+/// order (fail-fast); the seven-step order/duty is pinned by
+/// `gate_order_is_seven_steps` and the living.toml [contract.xtask] gate.
+const GATE_FULL: [(&str, Task); 7] = [
+    ("fmt-check", Task::FmtCheck),
+    ("clippy", Task::Clippy),
+    ("test", Task::Test),
+    ("deny", Task::Deny),
+    ("loom-compile", Task::LoomCompile),
+    ("contract", Task::Contract),
+    ("policy", Task::Policy),
+];
+
+/// Gate scope: Full = the seven-step program gate (CI on push/PR + the
+/// pre-push hook); Fast = its compilation prefix (the pre-commit hook).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateScope {
+    Full,
+    Fast,
+}
+
+/// How many of the full gate's leading slots run verbatim in the fast scope
+/// (fmt-check, clippy), and how many slots the fast scope runs altogether
+/// (…plus the test slot in its compilation-only form).
+const FAST_VERBATIM_SLOTS: usize = 2;
+const FAST_DEPTH: usize = 3;
+
+/// The compilation-only form of a full-gate slot, when one exists. `cargo
+/// test --workspace` must first build every target the fast scope verifies
+/// with `cargo check --workspace --all-targets` — one build, two scopes.
+fn compilation_substep(task: Task) -> Option<Task> {
+    match task {
+        Task::Test => Some(Task::Check),
+        _ => None,
+    }
+}
+
+/// The gate steps for a scope, derived from the one declaration:
+/// * Full — all seven slots verbatim;
+/// * Fast — slots 1–2 verbatim (fmt-check, clippy), slot 3 (`test`) as its
+///   compilation substep (`cargo check --workspace --all-targets`), and
+///   nothing beyond: the remaining slots verify things the compilation prefix
+///   cannot (tests actually run, dependency health, loom, contract, policy).
+fn gate_steps(scope: GateScope) -> Vec<(&'static str, Task)> {
+    match scope {
+        GateScope::Full => GATE_FULL.into_iter().collect(),
+        GateScope::Fast => GATE_FULL
+            .iter()
+            .take(FAST_DEPTH)
+            .enumerate()
+            .map(|(slot, (name, task))| {
+                if slot < FAST_VERBATIM_SLOTS {
+                    (*name, *task)
+                } else {
+                    let substep = compilation_substep(*task).unwrap_or_else(|| {
+                        panic!("fast prefix slot {name} has no compilation substep")
+                    });
+                    ("compile", substep)
+                }
+            })
+            .collect(),
+    }
+}
+
+/// The policy step, in-process (loud, exit-fail on violations). Notes —
+/// loudly typed but non-fatal findings, e.g. the nonhost path class — are
+/// printed on both outcomes: a note is still listed, never swallowed.
 fn run_policy() -> bool {
     let record = workspace_root().join("living.toml");
     let report = policy::validate_living_toml(&record);
@@ -180,11 +279,17 @@ fn run_policy() -> bool {
         println!(
             "[xtask] POLICY GATE: PASS — record coherent, statuses loud, evidence resolvable."
         );
+        for note in &report.notes {
+            println!("[xtask] POLICY NOTE: {note}");
+        }
         true
     } else {
         eprintln!("[xtask] POLICY GATE FAILED (living.toml):");
         for failure in &report.failures {
             eprintln!(" - {failure}");
+        }
+        for note in &report.notes {
+            eprintln!(" - note: {note}");
         }
         false
     }
@@ -246,18 +351,27 @@ fn run(task: Task, options: Options) -> bool {
         };
     }
 
-    // The gate: fail fast, loud.
-    for step in [
-        Task::FmtCheck,
-        Task::Clippy,
-        Task::Test,
-        Task::Deny,
-        Task::LoomCompile,
-        Task::Contract,
-        Task::Policy,
-    ] {
-        if !run(step, options) {
-            eprintln!("[xtask] CI gate FAILED at {step:?}");
+    // The gate: fail fast, loud. Both scopes are projections of the one
+    // GATE_FULL declaration (see gate_steps); hooks and CI invoke them by
+    // name — the invocation wiring is machine-checked in the tests.
+    let scope = if options.fast {
+        GateScope::Fast
+    } else {
+        GateScope::Full
+    };
+    let steps = gate_steps(scope);
+    let lane = match scope {
+        GateScope::Full => "full seven-step gate",
+        GateScope::Fast => "fast lane — compilation prefix (pre-commit)",
+    };
+    let names: Vec<&str> = steps.iter().map(|(name, _)| *name).collect();
+    println!(
+        "[xtask] gate scope: {scope:?} — {lane}: {}",
+        names.join(" → ")
+    );
+    for (name, task) in steps {
+        if !run(task, options) {
+            eprintln!("[xtask] CI gate ({lane}) FAILED at {name}");
             return false;
         }
     }
@@ -300,6 +414,7 @@ mod tests {
             (&["fmt-check"][..], Task::FmtCheck),
             (&["lint"][..], Task::Clippy),
             (&["clippy"][..], Task::Clippy),
+            (&["check"][..], Task::Check),
             (&["test"][..], Task::Test),
             (&["deny"][..], Task::Deny),
             (&["loom-compile"][..], Task::LoomCompile),
@@ -322,11 +437,18 @@ mod tests {
         let (task, options) = Task::parse(&args(&["ci", "--loom"])).unwrap();
         assert_eq!(task, Task::Ci);
         assert!(options.loom);
+        assert!(!options.fast);
+
+        let (task, options) = Task::parse(&args(&["ci", "--fast"])).unwrap();
+        assert_eq!(task, Task::Ci);
+        assert!(options.fast);
+        assert!(!options.loom);
 
         let (task, options) = Task::parse(&args(&["soak", "--secs", "60"])).unwrap();
         assert_eq!(task, Task::Soak);
         assert_eq!(options.secs, 60);
         assert!(!options.loom);
+        assert!(!options.fast);
     }
 
     #[test]
@@ -335,6 +457,10 @@ mod tests {
         assert!(Task::parse(&args(&[])).is_err());
         assert!(Task::parse(&args(&["test", "ci"])).is_err());
         assert!(Task::parse(&args(&["soak", "--secs", "abc"])).is_err());
+        // --fast is a scope of the ci gate only, and never with --loom (the
+        // loom model run belongs to the full gate).
+        assert!(Task::parse(&args(&["fmt", "--fast"])).is_err());
+        assert!(Task::parse(&args(&["ci", "--fast", "--loom"])).is_err());
         // ci parses soak flags but the gate ignores them (soak is OFF in ci by
         // design); the parse is permissive so `ci --loom` composes freely.
         let (_, options) = Task::parse(&args(&["ci", "--secs", "5"])).unwrap();
@@ -346,6 +472,7 @@ mod tests {
         for task in [
             Task::Fmt,
             Task::FmtCheck,
+            Task::Check,
             Task::Clippy,
             Task::Test,
             Task::Deny,
@@ -365,20 +492,126 @@ mod tests {
     }
 
     /// The gate runs the seven steps in conformance order; reordering is a
-    /// deliberate review event, not an accident.
+    /// deliberate review event, not an accident. Derived from the single
+    /// GATE_FULL declaration — the same list CI and pre-push invoke.
     #[test]
     fn gate_order_is_seven_steps() {
-        let gate = [
-            Task::FmtCheck,
-            Task::Clippy,
-            Task::Test,
-            Task::Deny,
-            Task::LoomCompile,
-            Task::Contract,
-            Task::Policy,
-        ];
-        assert_eq!(*gate.first().expect("non-empty"), Task::FmtCheck);
-        assert_eq!(gate[3], Task::Deny);
-        assert_eq!(*gate.last().expect("non-empty"), Task::Policy);
+        let names: Vec<&str> = GATE_FULL.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            [
+                "fmt-check",
+                "clippy",
+                "test",
+                "deny",
+                "loom-compile",
+                "contract",
+                "policy"
+            ]
+        );
+        let tasks: Vec<Task> = GATE_FULL.iter().map(|(_, task)| *task).collect();
+        assert_eq!(tasks.first().expect("non-empty"), &Task::FmtCheck);
+        assert_eq!(tasks[3], Task::Deny);
+        assert_eq!(tasks.last().expect("non-empty"), &Task::Policy);
+    }
+
+    /// The fast scope is the compilation prefix of the full gate, derived
+    /// from the same declaration: slots 1–2 verbatim, slot 3 in its
+    /// compilation-only form (`cargo check --workspace --all-targets` — the
+    /// build the full `test` slot runs). This relation is what makes
+    /// pre-commit a CI mirror structurally rather than by promise.
+    #[test]
+    fn fast_scope_is_the_compilation_prefix_of_the_full_gate() {
+        let full = gate_steps(GateScope::Full);
+        let fast = gate_steps(GateScope::Fast);
+        assert_eq!(full.len(), 7, "the full gate is the seven-step gate");
+        assert_eq!(fast.len(), FAST_DEPTH, "fast runs only the prefix");
+        assert_eq!(
+            fast[..FAST_VERBATIM_SLOTS],
+            full[..FAST_VERBATIM_SLOTS],
+            "fmt-check and clippy run verbatim in both scopes"
+        );
+        assert_eq!(
+            full[FAST_VERBATIM_SLOTS],
+            ("test", Task::Test),
+            "slot 3 of the full gate is the test slot"
+        );
+        assert_eq!(
+            fast[FAST_VERBATIM_SLOTS],
+            ("compile", Task::Check),
+            "the fast scope's third slot is the test slot's compilation-only form"
+        );
+    }
+
+    /// Hooks and CI invoke the declared gates by NAME — never a re-listed
+    /// step sequence. The invocations are pinned against the actual hook
+    /// scripts, .github/workflows/ci.yml, and the living.toml
+    /// [contract.githooks] declaration: one gate, three invocation sites,
+    /// zero drifting copies.
+    #[test]
+    fn hooks_and_ci_invoke_the_declared_gates() {
+        let root = workspace_root();
+        let read = |relative: &str| -> String {
+            std::fs::read_to_string(root.join(relative))
+                .unwrap_or_else(|error| panic!("cannot read {relative}: {error}"))
+        };
+        let pre_commit = read(".githooks/pre-commit");
+        let pre_push = read(".githooks/pre-push");
+        let ci_yml = read(".github/workflows/ci.yml");
+        let living = read("living.toml");
+
+        // The living.toml [contract.githooks] declaration is the record of
+        // what each site must invoke.
+        let parsed: toml::Table = toml::from_str(&living).expect("living.toml parses as TOML");
+        let hooks = parsed
+            .get("contract")
+            .and_then(|c| c.get("githooks"))
+            .and_then(toml::Value::as_table)
+            .expect("living.toml declares [contract.githooks]");
+        let declared = |field: &str| -> String {
+            hooks
+                .get(field)
+                .and_then(toml::Value::as_str)
+                .unwrap_or_else(|| panic!("[contract.githooks].{field} must be a string"))
+                .to_owned()
+        };
+        assert_eq!(declared("pre_commit"), "cargo xtask ci --fast");
+        assert_eq!(declared("pre_push"), "cargo xtask ci");
+        assert_eq!(declared("ci"), "cargo xtask ci");
+
+        // pre-commit = the fast lane (and never the full gate as its lane).
+        assert!(
+            pre_commit.contains("cargo xtask ci --fast"),
+            "pre-commit must invoke the fast gate verbatim"
+        );
+        for line in pre_commit.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("cargo xtask ci") {
+                assert!(
+                    trimmed.contains("--fast"),
+                    "pre-commit execution lines must run the fast lane, found: {trimmed:?}"
+                );
+            }
+        }
+
+        // pre-push = the full gate, never the fast scope.
+        assert!(
+            pre_push.contains("cargo xtask ci"),
+            "pre-push must invoke the full gate verbatim"
+        );
+        assert!(
+            !pre_push.contains("--fast"),
+            "pre-push runs the FULL seven-step gate; the fast scope is pre-commit's lane"
+        );
+
+        // CI = the full gate (same as pre-push; the remote cannot drift).
+        assert!(
+            ci_yml.contains("cargo xtask ci"),
+            "ci.yml must invoke the cargo xtask ci gate"
+        );
+        assert!(
+            !ci_yml.contains("--fast"),
+            "CI runs the full gate; the fast scope is never the CI lane"
+        );
     }
 }

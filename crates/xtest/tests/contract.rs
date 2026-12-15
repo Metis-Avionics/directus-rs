@@ -14,12 +14,22 @@
 //! * the normalizer's declared coverage actually covers the recorded data
 //!   (headers seen in goldens ⊆ captured_headers; rules fired ⊆ body_rules);
 //! * [contract.xtask].required_gates equals the xtask ci steps, in order;
-//! * the [program].program_record_hash pin (72de746) is present.
+//! * the [program].program_record_hash pin (72de746) is present;
+//! * [contract.githooks]: the git hooks invoke the declared gates verbatim —
+//!   pre-commit the fast scope (`cargo xtask ci --fast`), pre-push the full
+//!   gate (`cargo xtask ci`) — pinned at compile time via include_str!, so a
+//!   hook script and its contract record cannot drift apart.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const LIVING_TOML: &str = include_str!("../../../living.toml");
+
+/// The hook scripts, pinned at compile time: the [contract.githooks]
+/// declarations below are proven against THESE bytes, not against a live
+/// read (include_str! makes the tie-in a compile error if a file moves).
+const PRE_COMMIT_HOOK: &str = include_str!("../../../.githooks/pre-commit");
+const PRE_PUSH_HOOK: &str = include_str!("../../../.githooks/pre-push");
 
 /// Repo root relative to this test file: crates/xtest/tests → ../../..
 fn repo_root() -> PathBuf {
@@ -307,4 +317,60 @@ fn aggregate_parity_rule_records_the_resolved_directive() {
         assert_eq!(expect.status, 500);
         assert_eq!(expect.code.as_deref(), Some("INTERNAL_SERVER_ERROR"));
     }
+}
+
+/// [contract.githooks] — the git hooks are the same gate at different scopes:
+/// pre-commit invokes the fast scope (`cargo xtask ci --fast`), pre-push the
+/// full gate (`cargo xtask ci`). The declarations below are proven against
+/// the hook files compiled INTO this test — the invocation sites cannot drift
+/// from the record without breaking this gate.
+#[test]
+fn githooks_invoke_the_declared_gate_scopes() {
+    let hooks = contract_table("githooks", &["contract"]);
+    let declared = |field: &str| -> String {
+        hooks
+            .get(field)
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("[contract.githooks].{field} must be a string"))
+            .to_owned()
+    };
+
+    // The record declares exactly which gate each lane invokes.
+    let pre_commit_invocation = declared("pre_commit");
+    let pre_push_invocation = declared("pre_push");
+    let ci_invocation = declared("ci");
+    assert_eq!(pre_commit_invocation, "cargo xtask ci --fast");
+    assert_eq!(pre_push_invocation, "cargo xtask ci");
+    assert_eq!(ci_invocation, "cargo xtask ci");
+
+    // The hook files carry those invocations verbatim.
+    assert!(
+        PRE_COMMIT_HOOK.contains(&pre_commit_invocation),
+        "pre-commit must invoke the fast scope verbatim: {pre_commit_invocation:?}"
+    );
+    assert!(
+        PRE_PUSH_HOOK.contains(&pre_push_invocation),
+        "pre-push must invoke the full gate verbatim: {pre_push_invocation:?}"
+    );
+    assert!(
+        !PRE_PUSH_HOOK.contains("--fast"),
+        "pre-push runs the FULL seven-step gate; the fast scope is pre-commit's lane"
+    );
+
+    // The pre-commit tetanus quick-greps are additive (after the lane steps),
+    // per the record: theDAF power_of_ten_rust.py 7/1 quick mirror.
+    let addon = declared("pre_commit_addon");
+    assert!(
+        PRE_COMMIT_HOOK.contains("unwrap") && PRE_COMMIT_HOOK.contains("unsafe"),
+        "pre-commit carries the tetanus quick-greps declared in {addon:?}"
+    );
+
+    // The bypass stays documented in the record — it is not a secret path.
+    assert!(
+        hooks
+            .get("bypass")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|bypass| bypass.contains("--no-verify")),
+        "[contract.githooks].bypass must document the --no-verify emergency path"
+    );
 }

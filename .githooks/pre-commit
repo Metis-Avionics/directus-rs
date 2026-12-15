@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────────────────
+# pre-commit — the CI-mirror fast lane + tetanus quick-greps.
+#
+# Lane model (AGENTS.md §7, [contract.githooks] in living.toml): the hooks and
+# CI are the SAME gate at different scopes. The gate is declared once in
+# xtask/src/main.rs (GATE_FULL); every lane is a projection of that one list:
+#
+#   pre-commit → cargo xtask ci --fast     (compilation prefix: fmt-check +
+#                                           clippy verbatim, then the test
+#                                           slot in its compilation-only form:
+#                                           cargo check --workspace --all-targets)
+#   pre-push   → cargo xtask ci            (the full seven-step gate)
+#   CI         → cargo xtask ci            (.github/workflows/ci.yml)
+#
+# The invocation is machine-checked against this script by the contract gate
+# (crates/xtest/tests/contract.rs, include_str!) and the xtask tests — do not
+# paraphrase it here.
+#
+# AFTER the lane steps, this hook adds the cheap tetanus quick-greps on ADDED
+# lines of the staged diff — the grep-level mirror of theDAF
+# scripts/power_of_ten_rust.py, rules 7 and 1:
+#   rule 7 — no `.unwrap()` added in crates/ app code outside tests/ffi
+#            (exempt paths, exactly the DAF matcher's scopes: any path
+#            containing "test" or "ffi"; comment lines are inert);
+#   rule 1 — no `unsafe {` added outside crates/*ffi* (the ffi boundary; any
+#            .rs path containing "ffi" is the boundary).
+# Violations are denied with file:line and exit 1. The full power_of_ten_rust.py
+# battery remains the complete tool; these are the rules cheap enough to run
+# per commit.
+#
+# Commit-message authorship is enforced by .githooks/commit-msg, NOT here.
+#
+# Emergency bypass: `git commit --no-verify`. See AGENTS.md §7 — bypassed
+# pushes are escalated to the user.
+# ─────────────────────────────────────────────────────────────────────────────
+set -u
+
+deny() { echo "pre-commit: $*" >&2; exit 1; }
+
+REPO_ROOT="$(git rev-parse --show-toplevel)" \
+    || deny "not inside a git repository (hooks are wired via core.hooksPath .githooks)"
+cd "$REPO_ROOT" || deny "cannot cd to repo root $REPO_ROOT"
+
+# ── Lane steps: the same gate CI runs, fast scope (rustfmt, clippy, compile) ─
+cargo xtask ci --fast \
+    || deny "cargo xtask ci --fast (the pre-commit lane: rustfmt + clippy + compilation, mirroring CI) failed — fix and restage. The full gate still runs at pre-push."
+
+# ── Additive: tetanus quick-rules on the staged diff (cheap, grep-level) ─────
+# Records of ADDED lines as "path:newline:text" (hunk headers carried the new
+# line numbers; only '+' lines advance them).
+violations=$(
+    git diff --cached --unified=0 --no-color -- \
+      | awk '
+          /^diff --git/ { next }
+          /^--- /       { next }
+          /^\+\+\+ /    { file = substr($0, 7); next }
+          /^@@ / {
+              if (match($0, /[+][0-9]+(,[0-9]+)?/)) {
+                  start = substr($0, RSTART + 1, RLENGTH - 1)
+                  sub(/,.*/, "", start)
+                  newln = start - 1
+              }
+              next
+          }
+          /^\\/ { next }
+          /^\+/ { newln++; print file ":" newln ":" substr($0, 2) }
+                { newln++ }
+        ' \
+      | awk '
+          {
+              first  = index($0, ":")
+              file   = substr($0, 1, first - 1)
+              rest   = substr($0, first + 1)
+              second = index(rest, ":")
+              lineno = substr(rest, 1, second - 1) + 0
+              text   = substr(rest, second + 1)
+              path   = tolower(file)
+              # theDAF matcher scopes: test files and ffi-boundary files are
+              # exempt from rule 7; ffi files from rule 1. Comments are inert.
+              exempt = (index(path, "test") || index(path, "ffi"))
+              bare   = text !~ /^[[:space:]]*\/\//
+              if (!exempt && bare && index(path, "crates/") == 1 && text ~ /\.unwrap\(\)/) {
+                  printf "%s:%d: rule 7 — no .unwrap() on added lines in crates/ app code outside tests/ffi\n", file, lineno
+                  bad = 1
+              }
+              if (bare && !index(path, "ffi") && path ~ /\.rs$/ && text ~ /unsafe[[:space:]]*\{/) {
+                  printf "%s:%d: rule 1 — no unsafe { outside crates/*ffi*\n", file, lineno
+                  bad = 1
+              }
+          }
+          END { exit (bad ? 1 : 0) }
+        '
+) || {
+    printf '%s\n' "$violations" >&2
+    deny "tetanus quick-rules (power_of_ten_rust.py 1/7 quick mirror): the staged diff adds violations — fix them or route the code through the ffi/test exemption honestly."
+}
+
+exit 0

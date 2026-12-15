@@ -24,6 +24,7 @@ record_authority = "/home/mint/directus-rs/living.toml"
 program_record = "/home/mint/metis-program/living.toml"
 program_record_hash = "72de746"
 rule = "No agent may claim a status it cannot link evidence to. Escalate, never fake."
+host_awareness = "Absolute paths in this record (repos.*, program_record, record_authority) name the dev workstation host. The policy gate resolves them wherever it can and demotes non-resolvable absolute paths to the listed, non-fatal note class 'path-unresolvable-nonhost' (xtask/src/policy.rs), so CI hosts pass while the dev host still proves every enforced link. Relative paths stay loud everywhere: they must resolve from the repo root on every host."
 
 [repos]
 [repos.self]
@@ -118,9 +119,9 @@ evidence = "crates/xtest/tests"
 
 [[domains.conformance]]
 name = "policy gate (living.toml validator)"
-guarantee = "This record is not prose: a Rust port of the program xtask_validate.py enforces schema, loud statuses, evidence resolvability, repo paths, handover presence — and the 72de746 program-record hash pin."
+guarantee = "This record is not prose: a Rust port of the program xtask_validate.py enforces schema, loud statuses, evidence resolvability, repo paths, handover presence — and the 72de746 program-record hash pin. Host-aware by design: absolute paths that cannot resolve on the running host degrade to the loudly-typed note class 'path-unresolvable-nonhost' (listed in gate output, never fatal on CI), while relative paths stay loud on every host."
 owner = "directus_rs/xtask/policy"
-spec = "same loud vocabulary {planned, in-progress, enforced}; enforced ⇒ evidence exists on disk (repo-root-relative or absolute)"
+spec = "same loud vocabulary {planned, in-progress, enforced}; enforced ⇒ evidence resolves (repo-root-relative or absolute-as-is); absolute paths missing on this host ⇒ note PATH_UNRESOLVABLE_NONHOST, not failure"
 enforcement = "cargo xtask policy (step 7 of ci)"
 status = "enforced"
 evidence = "xtask/src/policy.rs"
@@ -203,6 +204,23 @@ required_gates = ["fmt-check", "clippy", "test", "deny", "loom-compile", "contra
 loom_default = "compile-only (full model run behind ci --loom)"
 soak_default = "off in ci; cargo xtask soak --secs N"
 
+# [contract.githooks] — the git hooks are the SAME gate at different scopes.
+# Machine-checked two ways: crates/xtest/tests/contract.rs pins the hook files
+# with include_str! and asserts the declarations below appear verbatim, and the
+# xtask gate tests assert the --fast scope is derived from the same GATE_FULL
+# declaration CI and the hooks invoke. Scripts invoke the gate by name; they
+# never re-enumerate its steps.
+[contract.githooks]
+lane_model = "hooks and CI are the same gate at different scopes: pre-commit = fast scope (compilation prefix), pre-push = full scope, CI = full scope; the scopes are projections of one declaration in xtask/src/main.rs (GATE_FULL), so there is no step list to drift"
+wire = "git config core.hooksPath .githooks (per clone — git config is not tracked)"
+pre_commit = "cargo xtask ci --fast"
+pre_commit_scope = "compilation prefix of the seven-step gate: fmt-check + clippy verbatim, then the test slot in its compilation-only form (cargo check --workspace --all-targets)"
+pre_commit_addon = "tetanus quick-greps on staged ADDED lines, additive AFTER the lane steps (theDAF power_of_ten_rust.py 7/1 quick mirror: no .unwrap() added in crates/ outside tests/ffi paths; no unsafe { added outside crates/*ffi* paths); deny with file:line"
+pre_push = "cargo xtask ci"
+ci = "cargo xtask ci"
+commit_msg = "authorship gate (theSix [verification.attribution] parity): rejects trailer lines whose key normalizes to 'coauthoredby', any generated-with/by trailer, any robot marker (U+1F916); banned values are never echoed"
+bypass = "git commit --no-verify / git push --no-verify — emergencies only; bypassed pushes are escalated to the user"
+
 # ─────────────────────────────────────────────────────────────
 # Compliance frameworks (registry of controls relevant to this repo).
 # ─────────────────────────────────────────────────────────────
@@ -232,6 +250,7 @@ controls = [
 [changelog]
 [changelog.entries]
 "2026-12-15" = "W2 xtest wave: conformance harness crate (fixture matrix + goldens + shadow-diff + negative + boot + soak); xtask ci extended (deny, loom-compile, contract, policy, soak subcommand); repo living.toml created against program record 72de746"
+"2026-12-15T15:40Z" = "W3 ci-repair + hooks wave: CI-host failure fixed at the root (policy gate: host-aware path semantics — declared absolute paths that cannot resolve on the running host degrade to the listed non-fatal note class path-unresolvable-nonhost; tests rebuilt on tempdir synthetic records with zero dev-host literals); git hooks .githooks/{pre-commit,commit-msg,pre-push} wired via core.hooksPath: pre-commit runs cargo xtask ci --fast (the compilation prefix of the same seven-step gate: fmt-check + clippy verbatim + cargo check --workspace --all-targets) then additive tetanus quick-greps, commit-msg is the authorship gate (theSix trailer-key parity), pre-push runs the full cargo xtask ci; [contract.githooks] added to this record and machine-checked via include_str! + xtask tests"
 
 [handover_log]
 next_agent_instructions = """
@@ -253,10 +272,17 @@ next_agent_instructions = """
    on api crates; keep migration docs coherent.
 6. Never push; the orchestrator pushes after merge review. Conventional commits,
    local main only.
+7. Git hooks (wire once per clone: `git config core.hooksPath .githooks`) are
+   the same gate at different scopes: pre-commit → `cargo xtask ci --fast`
+   (compilation prefix: fmt, clippy, workspace compile) + tetanus quick-greps
+   on staged lines; commit-msg → authorship gate (no attribution/machine
+   trailers, theSix parity); pre-push → full `cargo xtask ci`. Emergency bypass
+   is --no-verify; bypassed pushes are escalated to the user.
 """
 [handover_log.entries]
 "2026-12-15" = "W2 xtest wave dispatched (harness owner); M1 items engine wave in parallel worktree engine/m1-items (disjoint ownership)"
 "2026-12-15T14:00Z" = "ESCALATION: .github/workflows/ci.yml (outside xtest ownership) enumerates M0 steps explicitly — must adopt `cargo xtask ci` (or add contract/policy/loom-compile jobs) so CI mirrors the local 7-step gate; local gate is the source of truth until then"
+"2026-12-15T15:40Z" = "ci run 49545412705 failure root-caused and repaired: the policy test suite pinned the record's dev-host absolute repos paths — CI hosts cannot check those. Policy semantics are now host-aware (non-resolvable absolute paths = listed non-fatal note class path-unresolvable-nonhost; relative paths loud everywhere); tests rebuilt tempdir-first. .githooks/{pre-commit,commit-msg,pre-push} installed (core.hooksPath): CI mirror by construction — pre-commit = cargo xtask ci --fast (compilation prefix of the same GATE_FULL declaration) + tetanus quick-greps; commit-msg = authorship gate; pre-push = full gate."
 
 [session_log.entries]
 "2026-12-15T13:05Z" = "harness built: 36-fixture matrix (15 surfaces) derived from fork grammar + quirk ledger; 36 goldens captured against live fork :8060 after fresh bootstrap+seed; stack_dev_redaction verified (code stays last); negative suite 8/8 byte-parity vs goldens"

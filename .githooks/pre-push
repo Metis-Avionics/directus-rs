@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────────────────
+# pre-push — the FULL gate. Pushing runs the program gate, period.
+#
+# `cargo xtask ci` = fmt-check → clippy → test → deny → loom-compile →
+# contract → policy. A red gate blocks the push loudly. The remote CI runs
+# the same seven steps, so "green locally" and "green remotely" cannot drift
+# by more than the environment.
+#
+# --force pushes (there should be none) run the same gate and are blocked by
+# the same failure — nothing here special-cases force.
+#
+# Emergency bypass: `git push --no-verify`. See AGENTS.md §7 — bypassed
+# pushes are escalated to the user.
+# ─────────────────────────────────────────────────────────────────────────────
+set -u
+
+REPO_ROOT="$(git rev-parse --show-toplevel)" \
+    || { echo "pre-push: not inside a git repository" >&2; exit 1; }
+cd "$REPO_ROOT" || { echo "pre-push: cannot cd to repo root" >&2; exit 1; }
+
+exec cargo xtask ci
