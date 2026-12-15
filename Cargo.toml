@@ -41,6 +41,7 @@ directus-cache = { path = "crates/cache", version = "0.1.0" }
 directus-store = { path = "crates/store", version = "0.1.0" }
 directus-agents = { path = "crates/agents", version = "0.1.0" }
 directus-router = { path = "crates/router", version = "0.1.0" }
+directus-web = { path = "crates/web", version = "0.1.0" }
 directus-testkit = { path = "testkit", version = "0.1.0" }
 directus-xtest = { path = "crates/xtest", version = "0.1.0" }
 

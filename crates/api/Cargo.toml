@@ -21,6 +21,7 @@ directus-db = { workspace = true }
 directus-permissions = { workspace = true }
 directus-query = { workspace = true }
 directus-schema = { workspace = true }
+directus-web = { workspace = true, optional = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -31,6 +32,15 @@ serde_json = { workspace = true }
 [features]
 # Heavier integration tests (shadow selftest drives the router in-process).
 loom-tests = []
+# Track C console seam (server.rs::merge_console — the scaffold's documented
+# one-call merge): the Dioxus console rides this process under `/console`.
+# DEFAULT ON — the dev posture serves the console from the api binary.
+# Production posture: an API-only deployment builds `--no-default-features`
+# (the merge compiles out; /console requests then fall to the api's
+# ROUTE_NOT_FOUND fallback — fork-exact bytes, zero new routes) or serves the
+# console from a separate host (docs/TRACK_C.md §9).
+console = ["dep:directus-web"]
+default = ["console"]
 
 [lints]
 workspace = true

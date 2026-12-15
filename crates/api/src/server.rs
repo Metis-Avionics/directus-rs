@@ -1,6 +1,30 @@
 //! Route table + the middleware stack in the fork's effective order
 //! (`api/src/app.ts`): extract-token → authenticate → schema → sanitize-query
 //! (route-level within handlers) → routes → notFound → errorHandler.
+//!
+//! # The Track C console seam (router-seam integration point)
+//!
+//! The console (`directus_web::router()`, one nested scope under `/console`)
+//! merges into THIS router — the scaffold-documented one-call hook. The merge
+//! happens after the api's state/middleware close, which is the intended
+//! posture, not an accident:
+//!
+//! * **Additive by construction.** The scoped nest cannot collide with any
+//!   route here; the `ROUTE_NOT_FOUND` fallback stays intact outside the
+//!   scope and the console renders its own 404 shell inside it.
+//! * **The UI does not ride the api's auth middleware.** The console is a
+//!   *direct API consumer* (crates/web/CONTRACT.toml `[consumer]`): it talks
+//!   HTTP to the api (its parity probes hit this process' own listen
+//!   address) and carries tokens itself — exactly like the fork, whose
+//!   Studio static app is served outside the authed api router. Riding
+//!   `auth_layer` would 401 the console shell itself and double-authenticate
+//!   the UI's probe traffic; merging after `with_state` keeps the fork's
+//!   express shape (authenticated router + unauthenticated app host) in one
+//!   process.
+//! * **Feature posture.** `console` is a default-ON feature (dev serves the
+//!   console from this binary); API-only builds compile the merge out with
+//!   `--no-default-features` and nothing changes below the seam (see the
+//!   feature docs in Cargo.toml).
 
 use crate::items;
 use crate::ladder::resolve_valve;
@@ -18,7 +42,7 @@ use directus_permissions::Accountability;
 use directus_query::qs::parse_qs;
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/server/ping", get(ping))
         .route("/server/info", get(info))
         // items read/write slice; POST /items/:collection/query is NOT routed
@@ -34,7 +58,25 @@ pub fn router(state: AppState) -> Router {
         .route("/server/health", get(health))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
-        .with_state(state)
+        .with_state(state);
+
+    // ── Track C console seam (router-seam integration point) ──────────
+    merge_console(app)
+}
+
+/// The scaffold-documented ONE-CALL merge (`crates/web/src/router.rs`):
+/// `app.merge(directus_web::router())`. Feature-gated: `console` default-ON,
+/// API-only builds compile this out entirely (see the module docs).
+#[cfg(feature = "console")]
+fn merge_console(app: Router) -> Router {
+    app.merge(directus_web::router())
+}
+
+/// API-only posture: the router leaves this seam byte-identical to the
+/// pre-console router (no new routes, no middleware change).
+#[cfg(not(feature = "console"))]
+fn merge_console(app: Router) -> Router {
+    app
 }
 
 /// `/server/ping` — byte-identical to the fork (body `pong`, text/html).
