@@ -115,6 +115,24 @@ tower = { version = "=0.5.3", features = ["util"] }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 loom = { version = "=0.7.3" }
 
+# ── perf-wave bench battery (dev-only consumers) ─────────────────
+# Criterion rides [[bench]] targets only — never the shipped binaries.
+# default-features OFF: no plotters/criterion-internal rayon (lean dep tree,
+# one rayon in the lock — ours, below). Async stages drive their own tokio
+# current-thread runtime via block_on (documented in the bench module docs).
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# E2E router-bench transport: a raw hyper client so the measurement sees the
+# protocol stack, not convenience-shape overhead (crates/api bench targets).
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
+http-body-util = "=0.1.5"
+# TokioIo adapter for the bench client connections (hyper 1.x rt integration).
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+# rayon — the load dispatcher's CPU fan-out consumer. The rayon-boundary rule
+# ([contract.rayon_boundary] + `cargo xtask lint-rayon`) binds every consumer:
+# rayon must never touch an async fn body EXCEPT textually inside a
+# `spawn_blocking` closure (crates/xtest/src/loadgen.rs is the proven pattern).
+rayon = { version = "=1.12.0", default-features = false }
+
 [profile.release]
 strip = "debuginfo"
 lto = "thin"

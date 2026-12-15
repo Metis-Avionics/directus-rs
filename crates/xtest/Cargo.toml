@@ -11,6 +11,12 @@ publish = false
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# loadgen.rs — the loadgen/differential-fuzz dispatchers (perf wave): the
+# spawn_blocking + rayon::scope boundary pattern ([contract.rayon_boundary]).
+# tokio rides `rt` only (spawn_blocking pool); rayon stays out of every
+# engine crate — the xtask lint-rayon gate holds the line (xtask/src/lint_rayon.rs).
+tokio = { workspace = true, features = ["rt"] }
+rayon = { workspace = true }
 
 [dev-dependencies]
 proptest.workspace = true
