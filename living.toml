@@ -1,0 +1,265 @@
+# living.toml — directus-rs point of record (machine-readable handover document)
+#
+# Conventions inherited from the Metis program record
+# (/home/mint/metis-program/living.toml, commit 72de746 — the commit that
+# ingested the testing-discipline mandate: loom adversarial scheduling
+# (cfg-gated), proptest at trust boundaries, negative-case suites, soak
+# testing, machine-checked contracts via xtask) and from theSix (contract
+# discipline, living.toml + xtask gates).
+#
+# MACHINE-CHECKED BY: `cargo xtask ci` —
+#   * policy gate  (xtask/src/policy.rs — loud statuses, evidence resolvable,
+#                   schema sections, program-record hash pin)
+#   * contract gate (crates/xtest/tests/contract.rs — the [contract.xtest]
+#                   rules below are proven against the crate tree: fixture
+#                   matrix bytes, golden schema, normalizer coverage)
+# Every claim carries a status; statuses are loud: planned | in-progress |
+# enforced. `enforced` always links on-disk evidence. Escalate, never fake.
+
+[program]
+name = "directus-rs"
+date_started = "2026-12-15"
+record_version = 1
+record_authority = "/home/mint/directus-rs/living.toml"
+program_record = "/home/mint/metis-program/living.toml"
+program_record_hash = "72de746"
+rule = "No agent may claim a status it cannot link evidence to. Escalate, never fake."
+
+[repos]
+[repos.self]
+path = "/home/mint/directus-rs"
+role = "strangler Rust implementation (M1 items engine onward); xtest conformance harness lives here"
+
+[repos.reference_fork]
+path = "/home/mint/directus"
+role = "Node behavioral reference (REBORN fork); quirk ledger at docs/PARITY_HARNESS.md; parity-seed.py fixture seeder"
+state = "quirk ledger committed 9f20c8b; sqlite dev profile; capture instance on :8060, program instance on :8055"
+
+[repos.engine_worktree]
+path = "/home/mint/directus-rs-engine"
+role = "parallel wave: M1 items read engine (branch engine/m1-items) — disjoint ownership from the xtest wave"
+state = "in progress"
+
+[repos.program_record]
+path = "/home/mint/metis-program"
+role = "Metis strangler program governance record + its xtask_validate.py policy gate"
+
+[repos.the_six_reference]
+path = "/home/mint/theSix"
+role = "gate-pattern reference (xtask/contract/loom-tests/testkit conventions), read-only"
+
+# ─────────────────────────────────────────────────────────────
+# Conformance domains. Every row = machine-checked by a named gate.
+# ─────────────────────────────────────────────────────────────
+
+[[domains.conformance]]
+name = "fixture matrix"
+guarantee = "One canonical request per query-engine surface, derived from the fork grammar (api/src/controllers/items.ts + api/src/utils/sanitize-query.ts) and the REBORN quirk ledger, persisted as JSON, and byte-frozen: files on disk equal the code declaration."
+owner = "directus_rs/xtest/matrix"
+spec = "36 fixtures across 15 surfaces (see [contract.xtest.surfaces]); every fixture carries a provenance doc naming its fork reference/ledger row"
+enforcement = "cargo xtest contract gate: regenerated matrix == persisted JSON, surfaces == TOML vocabulary"
+status = "enforced"
+evidence = "crates/xtest/fixtures"
+
+[[domains.conformance]]
+name = "golden capture"
+guarantee = "Exact response bytes (status + selected headers + normalized body) captured from the live fork against a FRESH bootstrap + deterministic seed; NODE_ENV-stability normalization is exact and audited per golden (rules recorded on the record itself)."
+owner = "directus_rs/xtest/capture"
+spec = "36 goldens; normalizer rules: header selection subset + stack_dev_redaction on error envelopes only"
+enforcement = "cargo xtest contract gate validates every committed golden (schema, selected headers subset, normalization vocabulary); negative runner replays live-vs-golden byte parity"
+status = "enforced"
+evidence = "crates/xtest/goldens"
+
+[[domains.conformance]]
+name = "shadow-diff runner"
+guarantee = "Identical dispatch to Node and Rust over the full matrix with first-divergence reporting and offending bytes; report order is completion-order independent (stable sort by fixture id)."
+owner = "directus_rs/xtest/shadow"
+spec = "status → declared headers → body byte diff; missing candidate is a loud refusal, never equality"
+enforcement = "cargo xtest unit tests + offline property battery (differential: same bytes in → same report)"
+status = "enforced"
+evidence = "crates/xtest/src/shadow.rs"
+
+[[domains.conformance]]
+name = "negative error envelopes"
+guarantee = "The fork's error shapes (FORBIDDEN 403 trio incl. system-tables-through-items and m2m through-filter, ROUTE_NOT_FOUND 404 shape incl. the removed POST /items/:collection/query, meta-restriction 400, aggregate 500, invalid-credentials 401) are byte-pinned."
+owner = "directus_rs/xtest/negative"
+spec = "expect.status + expect.code machine-checked against committed goldens and the live reference"
+enforcement = "cargo run -p directus-xtest -- negative; replay-drift = loud failure"
+status = "enforced"
+evidence = "crates/xtest/src/negative.rs"
+
+[[domains.conformance]]
+name = "boot/bootstrap/seed reproducibility"
+guarantee = "capture runs boot the fork per docs/PARITY_HARNESS.md (fresh sqlite file, env-only flags, bootstrap BEFORE dev — the dev server refuses an uninstalled database), then seed via scripts/parity-seed.py."
+owner = "directus_rs/xtest/boot"
+spec = "kill-on-drop process guard; reuse path when a reference already pongs; bootstrap output logged to /tmp/opencode/xtest-bootstrap-<port>.log"
+enforcement = "capture against one fresh boot twice ⇒ identical goldens (no-drift evidence in the next session log)"
+status = "enforced"
+evidence = "crates/xtest/src/boot.rs"
+evidence_note = "PROVEN live: 36/36 goldens field-identical (status+headers+body) across two independent fresh boots on 2026-12-15"
+
+[[domains.conformance]]
+name = "soak driver"
+guarantee = "Duration-bounded capture+diff loops detect reference drift (nondeterminism leaking into bytes) even when every single capture looks correct."
+owner = "directus_rs/xtest/soak"
+spec = "default OFF in ci (shared machine load); `cargo xtask soak --secs N`; test-side env-gated variant min(XTEST_SOAK_SECS, backstop) iterations"
+enforcement = "cargo xtest --test soak (skips loudly when env unset or reference down)"
+status = "enforced"
+evidence = "crates/xtest/src/soak.rs"
+
+[[domains.conformance]]
+name = "harness test battery"
+guarantee = "The harness itself obeys the testing-discipline mandate: proptest at the normalizer/differ trust boundaries, negative-case suite for malformed fixtures/servers/bodies, machine-checked contract against living.toml, cfg-gated loom, soak loop."
+owner = "directus_rs/xtest/tests"
+spec = "tests/property.rs (proptest), tests/negative.rs, tests/contract.rs (include_str! living.toml), tests/loom.rs (loom-tests feature), tests/soak.rs"
+enforcement = "cargo xtask ci (loom-compile + property + negative + contract all in the default gate path)"
+status = "enforced"
+evidence = "crates/xtest/tests"
+
+[[domains.conformance]]
+name = "policy gate (living.toml validator)"
+guarantee = "This record is not prose: a Rust port of the program xtask_validate.py enforces schema, loud statuses, evidence resolvability, repo paths, handover presence — and the 72de746 program-record hash pin."
+owner = "directus_rs/xtask/policy"
+spec = "same loud vocabulary {planned, in-progress, enforced}; enforced ⇒ evidence exists on disk (repo-root-relative or absolute)"
+enforcement = "cargo xtask policy (step 7 of ci)"
+status = "enforced"
+evidence = "xtask/src/policy.rs"
+
+[[domains.conformance]]
+name = "M1 items engine parity"
+guarantee = "The M1 items read engine (engine/m1-items worktree wave) is judged against THIS harness: full-matrix shadow-diff green, every negative envelope byte-parity, aggregate map-form bytes under parity.crash_replication=ON, and a no-drift soak above the floor."
+owner = "directus_rs/engine + xtest"
+spec = "shadow-diff PASS on all 36 fixtures; negative suite 0 failures; soak 0 drifts. Aggregate mode rule: see [contract.xtest.aggregate_parity]."
+enforcement = "cargo run -p directus-xtest -- shadow --rust-url <engine base>; negative --rust-url <engine base>; cargo xtask soak --secs N"
+status = "planned"
+evidence = "docs/CONFORMANCE.md"
+
+[[domains.platform]]
+name = "cache sealing (SEAL EVERY TIER, resolved program-wide)"
+guarantee = "The three waived theSix pqc integrity clauses are RESOLVED as SEAL EVERY TIER: when daf-six/thesix integrates at the crates/cache seam, EVERY cache tier seals and verifies (read-path verify-before-serve, loud Corrupted on stale integrity). Sealing is NOT optional at any rung; its throughput cost is measured in the bench battery once the integration lands."
+owner = "directus_rs/cache (future daf-six integration)"
+spec = "crates/cache seam docs must not assume sealing is optional; criterion benches carry the sealing cost as a scheduled measurement"
+enforcement = "theSix 0.6.0 contract gates + this record's platform domain; crates/cache seam doc wording on next cache-touching wave"
+status = "in-progress"
+evidence = "docs/SESSION_NOTES.md"
+
+# ─────────────────────────────────────────────────────────────
+# [contract.xtest] — machine-checked rules about the harness itself.
+# Validated by crates/xtest/tests/contract.rs (reads this file via include_str!)
+# ─────────────────────────────────────────────────────────────
+
+[contract.xtest]
+schema = 1
+fixtures_dir = "crates/xtest/fixtures"
+goldens_dir = "crates/xtest/goldens"
+golden_schema = 1
+
+[contract.xtest.surfaces]
+aggregate = "sanitize-query.ts sanitizeAggregate; fork quirk: map-form crashes 500"
+alias = "sanitize-query.ts sanitizeAlias (values may not contain '.')"
+auth = "api/src/middleware/authenticate.ts; bad token → 401 envelope"
+deep = "sanitize-query.ts sanitizeDeep sub-query params on relations"
+envelope = "respond middleware: {data} without meta unless requested"
+fields = "items read handler + apply-query field grammar (wildcards, *.*, relational, alias)"
+filter_ops = "apply-query operator ladder over seeded authors/blog_posts/tags data"
+group = "sanitize-query.ts group (groupBy) parameter"
+meta = "quirk ledger: meta restricted to [total_count, filter_count]"
+page_offset_limit = "sanitize-query.ts limit/offset/page incl. limit=-1"
+permissions = "REBORN policy gate quirks (system-tables-through-items, through-filters, anonymous)"
+rest_form = "route forms from items.ts incl. the REMOVED POST /items/:collection/query"
+search = "items.ts router.search verb + search param"
+server = "/server/ping anonymous pong, /server/health REBORN-gated 403"
+sort = "sanitize-query.ts sanitizeSort incl. -field and relational paths"
+
+[contract.xtest.normalizer]
+captured_headers = ["allow", "cache-control", "content-type", "vary", "x-powered-by"]
+
+[contract.xtest.normalizer.body_rules]
+stack_dev_redaction = "NODE_ENV=development error envelopes carry extensions.stack with absolute host paths; the key is REMOVED from every errors[i].extensions object before any comparison (both sides); key order preserved so code stays last"
+
+[contract.xtest.aggregate_parity]
+rule = "RESOLVED (program directive): aggregate endpoints are BOTH, mode-flagged. The engine implements correct aggregate behavior as its primary path AND reproduces the fork's 500 'fields is not iterable' crash bytes behind parity.crash_replication (DEFAULT ON so this golden is the parity target; flipping is a deployment choice). With the flag OFF, only the aggregate map-form fixtures (aggregate_sum_field_form) legitimately diverge — that divergence is the flag's documented effect, covered by named proof tests in the engine crate for both modes."
+flag = "parity.crash_replication"
+default = "on"
+map_form_fixtures = ["aggregate_sum_field_form"]
+list_form_fixtures = ["aggregate_count_string_form", "aggregate_json_string_form"]
+
+[contract.xtest.error_codes]
+FORBIDDEN = "403 — REBORN policy gate (health, system-collection-through-items, through-filter, anonymous)"
+INVALID_CREDENTIALS = "401 — invalid bearer token (authenticate.ts)"
+INVALID_QUERY = "400 — meta-restriction (fork query-flag validation set)"
+INTERNAL_SERVER_ERROR = "500 — aggregate map-form crash (extract-paths-from-query.ts:61), mode-flagged"
+ROUTE_NOT_FOUND = "404 — removed POST /items/:collection/query (extensions.path present)"
+
+[contract.xtest.soak]
+default_off_in_ci = true
+env_gate = "XTEST_SOAK=1"
+secs_env = "XTEST_SOAK_SECS"
+secs_default = 10
+
+# [contract.xtask] — the xtask gates themselves (cross-checked by tests/contract.rs)
+[contract.xtask]
+required_gates = ["fmt-check", "clippy", "test", "deny", "loom-compile", "contract", "policy"]
+loom_default = "compile-only (full model run behind ci --loom)"
+soak_default = "off in ci; cargo xtask soak --secs N"
+
+# ─────────────────────────────────────────────────────────────
+# Compliance frameworks (registry of controls relevant to this repo).
+# ─────────────────────────────────────────────────────────────
+
+[[frameworks]]
+id = "program-testing-discipline"
+controls = [
+  { id = "loom-compile-gate", map = "loom adversarial scheduling (cfg-gated)", status = "enforced", evidence = "crates/xtest/tests/loom.rs" },
+  { id = "proptest-trust-boundaries", map = "proptest at the normalizer/differ boundary", status = "enforced", evidence = "crates/xtest/tests/property.rs" },
+  { id = "negative-case-suites", map = "malformed fixtures / missing server / bad tokens → typed errors", status = "enforced", evidence = "crates/xtest/tests/negative.rs" },
+  { id = "soak-testing", map = "duration-bounded capture+diff drift loop", status = "enforced", evidence = "crates/xtest/src/soak.rs" },
+  { id = "machine-checked-contracts", map = "living.toml [contract.xtest] rules via include_str!", status = "enforced", evidence = "crates/xtest/tests/contract.rs" },
+  { id = "living-toml-policy-gate", map = "= M1 items engine parity", status = "planned", evidence = "docs/CONFORMANCE.md" },
+]
+
+[[frameworks]]
+id = "NIST-800-53"
+controls = [
+  { id = "SA-11", map = "Conformance harness CI gates (xtask ci 7-step)", status = "enforced", evidence = "xtask/src/main.rs" },
+  { id = "AC-3",  map = "AuthZ parity via negative envelope goldens (403 shapes)", status = "in-progress", evidence = "crates/xtest/goldens" },
+]
+
+# ─────────────────────────────────────────────────────────────
+# Records
+# ─────────────────────────────────────────────────────────────
+
+[changelog]
+[changelog.entries]
+"2026-12-15" = "W2 xtest wave: conformance harness crate (fixture matrix + goldens + shadow-diff + negative + boot + soak); xtask ci extended (deny, loom-compile, contract, policy, soak subcommand); repo living.toml created against program record 72de746"
+
+[handover_log]
+next_agent_instructions = """
+1. Read this file first; trust statuses only where evidence links resolve
+   (cargo xtask policy proves both).
+2. Judging M1 engine conformance: boot/seed via `cargo run -p directus-xtest --
+   capture`, then `... -- shadow --rust-url <engine-base>` and
+   `... -- negative --rust-url <engine-base>`; a green pass is 36/36 equal +
+   8/8 negative byte-parity. Aggregate rule: [contract.xtest.aggregate_parity]
+   (parity.crash_replication default ON). Docs: docs/CONFORMANCE.md §6.
+3. The reference capture instance runs on :8060 (db /tmp/opencode/directus-dev-8060.db,
+   boot logs /tmp/opencode/xtest-{boot,bootstrap}-8060.log). The :8055 instance
+   belongs to the program/shared database — do not kill it.
+4. Fold into the next cache-touching wave (crates/cache seam docs, not this
+   wave's ownership): sealing at every cache tier is resolved program-wide —
+   read-path verify-before-serve, loud Corrupted on stale; NOT optional;
+   throughput cost is a bench-battery measurement once daf-six lands.
+5. Studio decision (M5): the Dioxus console replaces the Vue Studio — no impact
+   on api crates; keep migration docs coherent.
+6. Never push; the orchestrator pushes after merge review. Conventional commits,
+   local main only.
+"""
+[handover_log.entries]
+"2026-12-15" = "W2 xtest wave dispatched (harness owner); M1 items engine wave in parallel worktree engine/m1-items (disjoint ownership)"
+
+[session_log.entries]
+"2026-12-15T13:05Z" = "harness built: 36-fixture matrix (15 surfaces) derived from fork grammar + quirk ledger; 36 goldens captured against live fork :8060 after fresh bootstrap+seed; stack_dev_redaction verified (code stays last); negative suite 8/8 byte-parity vs goldens"
+"2026-12-15T13:10Z" = "boot ordering hard-won facts recorded: bootstrap BEFORE dev (fork dev refuses uninstalled db); fresh delete BEFORE bootstrap (else bootstrap skips admin creation); kill-on-drop guard for pnpm tree"
+"2026-12-15T13:15Z" = "aggregate-parity paradox resolved by user directive: mode-flagged both-behavior (parity.crash_replication default ON); contract rule + fixture doc updated"
+"2026-12-15T13:20Z" = "SEAL EVERY TIER resolution recorded (platform/cache_sealing domain): sealing at every tier is not optional; bench battery carries the cost once cache integration lands; cache seam doc wording deferred to next cache-touching wave (outside xtest ownership)"
+"2026-12-15T13:40Z" = "reproducibility proof: two independent fresh boots on :8060 → 36/36 goldens field-identical (status+headers+body); xtest battery 45 tests green; loom model (loom-tests feature) 2/2 in <0.1s"
