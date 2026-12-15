@@ -31,7 +31,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use deno_core::error::CoreError;
 use deno_core::url::Url;
+use deno_core::{
+    JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader,
+    ModuleResolveResponse, ModuleSource, ModuleSourceCode, ModuleType, OpState, ResolutionKind,
+    RuntimeOptions, op2,
+};
 use deno_error::JsErrorBox;
 use tokio::time::Duration;
 
@@ -80,11 +86,9 @@ fn scope_of(state: &OpState) -> Result<SandboxScope, JsErrorBox> {
 }
 
 fn transport_of(state: &OpState) -> Option<Arc<dyn RequestTransport>> {
-    state.try_borrow::<TransportSlot>().and_then(|slot| {
-        slot.transport
-            .as_ref()
-            .map(|transport| Arc::clone(transport))
-    })
+    state
+        .try_borrow::<TransportSlot>()
+        .and_then(|slot| slot.transport.as_ref().map(Arc::clone))
 }
 
 /// The uniform parity-failure → JS-error mapping: argument faults ride
@@ -216,14 +220,14 @@ impl VendorModuleLoader {
     }
 }
 
-impl deno_core::ModuleLoader for VendorModuleLoader {
+impl ModuleLoader for VendorModuleLoader {
     /// The resolve hook — THE import trust boundary (`policy.resolve`).
     fn resolve(
         &self,
         specifier: &str,
         referrer: &str,
-        kind: deno_core::ResolutionKind,
-    ) -> deno_core::ModuleResolveResponse {
+        kind: ResolutionKind,
+    ) -> ModuleResolveResponse {
         // Dynamic imports ride the SAME vendor-only decision — there is no
         // permissive lane to fall into.
         let _ = kind;
@@ -243,21 +247,18 @@ impl deno_core::ModuleLoader for VendorModuleLoader {
     fn load(
         &self,
         module_specifier: &deno_core::ModuleSpecifier,
-        _maybe_referrer: Option<&deno_core::ModuleLoadReferrer>,
-        _options: deno_core::ModuleLoadOptions,
-    ) -> deno_core::ModuleLoadResponse {
-        let response = self
-            .source_for(module_specifier)
-            .map(|code| {
-                deno_core::ModuleSource::new(
-                    deno_core::ModuleType::JavaScript,
-                    deno_core::ModuleSourceCode::String(code.into()),
-                    module_specifier,
-                    None,
-                )
-            })
-            .map_err(|error| error);
-        deno_core::ModuleLoadResponse::Sync(response)
+        _maybe_referrer: Option<&ModuleLoadReferrer>,
+        _options: ModuleLoadOptions,
+    ) -> ModuleLoadResponse {
+        let response = self.source_for(module_specifier).map(|code| {
+            ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(code.into()),
+                module_specifier,
+                None,
+            )
+        });
+        ModuleLoadResponse::Sync(response)
     }
 }
 
@@ -266,7 +267,7 @@ impl deno_core::ModuleLoader for VendorModuleLoader {
 pub enum HostError {
     /// A core-runtime failure surfaced as-is (never swallowed).
     #[error("extension-host core failure: {0}")]
-    Core(#[from] deno_core::CoreError),
+    Core(#[from] CoreError),
     /// The caller-supplied entrypoint name failed vendor URL grammar.
     #[error("extension entrypoint name {name:?} does not parse as a vendor URL: {reason}")]
     InvalidName { name: String, reason: String },
@@ -292,18 +293,17 @@ impl HostRuntime {
         caps: ResourceCaps,
         transport: Option<Arc<dyn RequestTransport>>,
         sources: Arc<VendoredSources>,
-    ) -> Result<Self, deno_core::CoreError> {
-        let mut runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions {
+    ) -> Result<Self, CoreError> {
+        let runtime = JsRuntime::new(RuntimeOptions {
             module_loader: Some(Rc::new(VendorModuleLoader { sources })),
-            extensions: vec![directus_api_sandbox::init_ops_and_esm()],
+            extensions: vec![directus_api_sandbox::init()],
             ..Default::default()
         });
         {
             let state = runtime.op_state();
-            let mut state = state.borrow_mut();
-            state.put(scope);
-            state.put(caps);
-            state.put(TransportSlot { transport });
+            state.borrow_mut().put(scope);
+            state.borrow_mut().put(caps);
+            state.borrow_mut().put(TransportSlot { transport });
         }
         Ok(Self { runtime })
     }

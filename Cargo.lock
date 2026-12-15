@@ -1865,6 +1865,7 @@ dependencies = [
  "daf-crypto",
  "daf-messaging",
  "deno_core",
+ "deno_error",
  "directus-agents",
  "directus-core",
  "directus-store",

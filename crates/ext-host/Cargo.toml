@@ -34,6 +34,8 @@ async-trait = { workspace = true }
 # sandbox class ships only when the feature is requested. Decision + probe
 # record: CONTRACT.toml [engine].
 deno_core = { workspace = true, optional = true }
+# The op-error type the deno_core 0.414 ops surface takes (JsErrorBox).
+deno_error = { workspace = true, optional = true }
 # Fork parity: `sleep` rides tokio time (the fork: node timers-promises). Only
 # needed when the engine feature is on; the pure-logic sleep instruction
 # (validation + clamped duration) compiles always (tests/sdk_scope.rs).
@@ -48,7 +50,7 @@ default = []
 # The deno_core-embedded V8 engine (src/engine.rs): module loader backed by the
 # vendor-only import policy, OpState carrying the SandboxScope + ResourceCaps,
 # directus:api parity ops. Off by default — documented in CONTRACT.toml [engine].
-host = ["dep:deno_core", "dep:tokio"]
+host = ["dep:deno_core", "dep:deno_error", "dep:tokio"]
 # Loom compile gate for the event-bridge hot path (`src/loom_model.rs`): the v1
 # dispatch protocol is single-owner (one mutex over the handler map), so the
 # gate is a small registration-order model, not a pool-wide exploration.

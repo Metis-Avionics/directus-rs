@@ -114,10 +114,12 @@ async-trait = "=0.1.92"
 # path dep with an exact pin per AGENTS §1. The post-publish flip (path →
 # registry `=0.3.4`) is the recorded row in crates/ext-host/CONTRACT.toml.
 daf-messaging = { path = "/home/mint/theDAF/crates/daf-messaging", version = "=0.3.4" }
-# daf-crypto: dev-side keyring construction for the ext-host envelope tests.
 # Same publishing line as daf-messaging (max stable on crates.io is behind the
 # local 0.3.4) — same path+exact-pin posture, same post-publish flip row.
 daf-crypto = { path = "/home/mint/theDAF/crates/daf-crypto", version = "=0.3.4" }
+# deno_error — the deno_core 0.414.0 op-error type (JsErrorBox); already in
+# the lock through deno_core's own =0.7.1 pin, so one exact version unifies.
+deno_error = "=0.7.1"
 
 # ── Track C: Dioxus console (crates/web) — user-signed-off pins ────────
 # =0.7.10 EXACT: the contract gate proves the pin three places at once

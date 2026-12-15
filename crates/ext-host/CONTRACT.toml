@@ -17,15 +17,15 @@ name = "crates/ext-host — M4 extension-host skeleton (deno_core-embedded, cont
 [engine]
 crate_pin = "deno_core =0.414.0 (crates.io max stable at stage time 2026-12-15; exact pin per AGENTS section 1)"
 io_verification = "crates.io fetched 2026-12-15: max_stable 0.414.0, newest 0.414.0, NOT yanked; the crate declares NO rust_version — MSRV (1.99.0 toolchain) compatibility is proven by the bounded compile probe logged in [engine.probe]"
-feature_decision = "default-OFF feature `host` (src/engine.rs behind it): the V8 static build is machine-heavy on the shared provisioning machine (8 cores / 15 GB, sibling gates interleave) — the pure-logic sandbox class (scope/policy/parity/event/platform) compiles ALWAYS; the engine glue ships only when `--features host` is requested. Loudly recorded either way; see [engine.probe] for the compile attempt."
+feature_decision = "default-OFF feature `host` (src/engine.rs behind it): the COMPILE PROBE settled the question — the V8 artifact arrives via the rusty_v8 prebuilt release archive (default; ~10s fetch) and the FULL deno_core 0.414.0 stack compiles green on the pinned 1.99.0 toolchain under bounded -j3; the machine-heavy path is V8_FROM_SOURCE=1 (gn/ninja) — the offline fallback. The pure-logic sandbox class (scope/policy/parity/event/platform) compiles ALWAYS; the engine glue ships when `--features host` is requested (0-warning under cargo clippy both ways)"
 jsr_npm_posture = "vendor-only: no npm resolution, no node stdlib in the host (doctrine Q1=C) — enforced by the resolver invariant below"
 
 [engine.probe]
 # The bounded compile probe for the `host` feature — outcome recorded here and
 # re-asserted by tests/contract.rs (this section is the machine's run log).
-status = "in-progress"
-command = "cargo check -p directus-ext-host --features host (isolated CARGO_TARGET_DIR + bounded jobs)"
-result = "see SESSION report; status flips to compiled|blocked with the byte evidence at wave close"
+status = "compiled"
+command = "cargo check -p directus-ext-host --features host --target-dir /tmp/opencode/ext-host-target --jobs 3 (isolated target dir, sccache rustc wrapper, bounded jobs)"
+result = "COMPILE GREEN in 3 bounded rounds (rustc 1.99.0). Round 1 (82s): typed finding — deno_core 0.414.0 REQUIRES a reactor (E0432 crate::reactor::DefaultReactor, runtime/jsrealm.rs:35, gated behind reactor-tokio); the workspace edge now carries [v8, reactor-tokio] (deno's default set minus the heavier v8_use_custom_libcxx). Round 2 (36s): the ext-host engine.rs surface corrected against the LIVE 0.414.0 API (21 errors: deno_error must be a direct dep — JsErrorBox; op2/serde/OpState imports; the extension! macro generates a struct with init()/lazy_init() — NOT init_ops_and_esm; CoreError lives at deno_core::error::CoreError). Round 3: exit 0 — deno_core 0.414.0 + serde_v8 0.323.0 + v8 158.1.0 + deno_error 0.7.1 + ext-host (host feature) all compile on the pinned toolchain. V8 artifact nuance (recorded, loud): the v8 crate DEFAULTS to fetching the prebuilt release archive (denoland/rusty_v8 release mirror, librusty_v8_release_x86_64-unknown-linux-gnu.a.gz → 209MB static lib, ~10s) — the MACHINE-HEAVY path anticipated by this decision is V8_FROM_SOURCE=1 (gn/ninja build); the prebuilt-mirror is the default availability path, the source build is the offline fallback. Host-feature clippy: 0 warnings."
 
 # ── daf-messaging publishing posture (the platform path dep) ─────────────────
 [platform]
