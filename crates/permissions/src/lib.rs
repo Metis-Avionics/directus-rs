@@ -6,7 +6,23 @@
 //!
 //! The eventual production wiring (policy caching, sealed permission tiers)
 //! rides on the `daf-six` platform dependency — see
-//! docs/PLATFORM_INTEGRATION.md. Nothing here assumes it yet.
+//! docs/PLATFORM_INTEGRATION.md.
+//!
+//! M1 scope (items-read engine): `policy` fetches the exact rows the fork
+//! writes (`directus_access` → `directus_policies` → `directus_permissions`
+//! with `$VARIABLE` substitution), `field_map` builds the processAst gate
+//! input with the fork's flat-dotted-key + relation-hop semantics, `gate`
+//! orchestrates existence/permission validation with byte-exact Forbidden
+//! reasons. Field-level masking merges permission filters at the query engine
+//! (M1 subset); the fork's per-row CASE/WHEN flag machinery (`inject-cases.ts`,
+//! `get-cases.ts`) is the documented seam for per-item conditional masking and
+//! lands with its first parity fixture that requires it.
+
+pub mod field_map;
+pub mod gate;
+pub mod policy;
+
+pub use directus_core::error::DirectusError;
 
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -51,6 +67,8 @@ pub struct Accountability {
     pub user: Option<String>,
     /// `directus_roles.id` — `None` for public requests.
     pub role: Option<String>,
+    /// `fetchRolesTree` result — root-first role ids the request resolves into.
+    pub roles: Vec<String>,
     pub admin: bool,
     pub app: bool,
     pub ip: String,
@@ -64,6 +82,7 @@ impl Accountability {
         Self {
             user: None,
             role: None,
+            roles: Vec::new(),
             admin: false,
             app: false,
             ip: ip.to_owned(),
@@ -71,16 +90,45 @@ impl Accountability {
         }
     }
 
-    /// Impersonation used by internal/scheduled flows only.
+    /// Internal admin accountability (`roles` from the resolved identity when
+    /// available; empty here — internal flows have no policy rows to fetch).
     pub fn admin(user: &str, ip: &str) -> Self {
         Self {
             user: Some(user.to_owned()),
             role: None,
+            roles: Vec::new(),
             admin: true,
             app: false,
             ip: ip.to_owned(),
             session: None,
         }
+    }
+
+    /// Full accountability from a verified identity (crates/auth mapping).
+    pub fn from_identity(
+        user: Option<String>,
+        role: Option<String>,
+        roles: Vec<String>,
+        admin: bool,
+        app: bool,
+        share_session: Option<String>,
+        ip: &str,
+    ) -> Self {
+        Self {
+            user,
+            role,
+            roles,
+            admin,
+            app,
+            ip: ip.to_owned(),
+            session: share_session,
+        }
+    }
+
+    /// `isAdmin` port (`api/src/middleware/is-admin.ts`): accountability null
+    /// or admin flag true.
+    pub fn is_admin(&self) -> bool {
+        self.admin
     }
 }
 
