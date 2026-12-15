@@ -120,8 +120,9 @@ pub enum ProbeExpectKind {
     ErrorEnvelope,
 }
 
-/// `[a11y]` — the WCAG 2.2 AA e2e contract (schema-enforced tag set today;
-/// driver wiring is the M2 seam).
+/// `[a11y]` — the WCAG 2.2 AA e2e contract: the wired axe gate (M2), the
+/// dual-driver scope, and the rule-bundle/tooling pins mirrored from
+/// `tests/web/package.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct A11yContract {
     pub standard: String,
@@ -129,6 +130,11 @@ pub struct A11yContract {
     pub ladybird_probe: String,
     pub tags: Vec<String>,
     pub schema_enforced_tags: Vec<String>,
+    /// The axe-core rule-bundle pin (`tests/web/package.json` mirror —
+    /// machine-checked by tests/contract.rs).
+    pub axe_core_pin: String,
+    /// The Playwright driver pin (same mirror).
+    pub playwright_pin: String,
     pub status: A11yStatusRows,
 }
 

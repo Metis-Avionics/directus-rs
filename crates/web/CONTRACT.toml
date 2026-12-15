@@ -82,18 +82,28 @@ record = "living.toml [contract.xtest.error_codes] FORBIDDEN"
 # Full WCAG 2.2 AA scope (user decision): the gate is the E2E layer, not a
 # unit-level lint. Dual driver: axe-core rules under the Playwright backstop
 # (chromium + webkit) and a Ladybird WebDriver probe as the primary's own
-# cross-check (axerc/axe-core placeholder — documented, NOT wired: the M2
-# skeleton ships the scenario schema + typed adapter stubs only).
+# cross-check (the Ladybird ENGINE is pending acquisition on the provisioning
+# machine — recorded, never faked: docs/TRACK_C.md §M2-stage log).
 standard = "WCAG 2.2 AA"
-axe_runner = "axe-core under playwright backstop drivers (chromium + webkit); placeholder documented in tests/web/e2e/src/a11y.rs — NOT wired in this scaffold (the M2 seam)"
-ladybird_probe = "Ladybird WebDriver (primary driver run carries its own a11y probe findings; divergences reported to the engine-compat matrix)"
+# WIRED at the M2 stage (was the scaffold's declared placeholder): axe-core is
+# injected per page and runs with [a11y].tags on every snapshot-a11y step of
+# every scenario, under both backstop engines; findings are reported
+# wholesale and the run fails only on violations the baseline lacks
+# (tests/web/.a11y/baseline.json — extend by reviewed commit only).
+axe_runner = "axe-core under playwright backstop drivers (chromium + webkit), injected per page; runner = tests/web/e2e (`web-e2e --run`); threshold policy = report all, fail only on violations the .a11y baseline lacks"
+ladybird_probe = "Ladybird WebDriver (primary driver run carries its own a11y probe findings; divergences reported to the engine-compat matrix) — engine NOT obtainable on the provisioning machine (checked PATH/WebDriver/packages): recorded as the documented next acquisition, never faked"
 tags = ["wcag2a", "wcag2aa", "wcag22aa", "best-practice"]
 # The e2e SCHEMA enforces the AA tag set on every snapshot-a11y step today.
 schema_enforced_tags = ["wcag2a", "wcag2aa", "wcag22aa"]
+# Rule-bundle / tooling pins (pin discipline, AGENTS §1): the a11y gate's
+# axe-core version and the Playwright driver version, mirrored from the
+# tooling manifest (tests/web/package.json) by tests/contract.rs.
+axe_core_pin = "4.14.1"
+playwright_pin = "1.66.0"
 
 [a11y.status]
 scenario_schema = "enforced"
-axe_wiring = "planned"
+axe_wiring = "enforced"
 ladybird_probe = "planned"
 
 [m5.parity_gate]

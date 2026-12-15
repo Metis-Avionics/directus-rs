@@ -207,11 +207,54 @@ fn the_a11y_contract_is_wcag_2_2_aa_with_a_dual_driver_gate() {
         scenario_file_count >= 3,
         "the parity-scenarios minimum is on disk"
     );
-    // The axe gate itself is declared, never half-wired.
+    // The axe gate is WIRED (M2 stage): the runner string names the wired
+    // surface, the wiring status row is enforced, and the rule-bundle/tooling
+    // pins mirror the real tooling manifest (tests/web/package.json).
     assert!(a11y.axe_runner.contains("playwright"));
     assert!(a11y.axe_runner.contains("chromium"));
     assert!(a11y.axe_runner.contains("webkit"));
-    assert!(a11y.axe_runner.contains("NOT wired"), "loud declaration");
+    assert_eq!(
+        a11y.status.axe_wiring, "enforced",
+        "the axe gate is wired (M2 stage) — a planned/dead status here would lie"
+    );
+    assert!(
+        !a11y.axe_runner.contains("NOT wired"),
+        "the scaffold's declared placeholder is replaced by the wired runner"
+    );
+    assert_eq!(
+        a11y.axe_core_pin,
+        tooling_pins()["axe-core"],
+        "the axe-core pin mirrors tests/web/package.json"
+    );
+    assert_eq!(
+        a11y.playwright_pin,
+        tooling_pins()["playwright"],
+        "the playwright pin mirrors tests/web/package.json"
+    );
+    assert_eq!(
+        a11y.status.ladybird_probe, "planned",
+        "the Ladybird engine is the recorded pending acquisition, never faked"
+    );
+}
+
+/// The tooling manifest pins (devDependencies of tests/web/package.json) —
+/// the single npm surface the axe gate and the Playwright backstop resolve.
+fn tooling_pins() -> std::collections::BTreeMap<String, String> {
+    const TOOLING_MANIFEST: &str = include_str!("../../../tests/web/package.json");
+    let value: Value =
+        serde_json::from_str(TOOLING_MANIFEST).expect("tests/web/package.json parses");
+    let dev = &value["devDependencies"];
+    let mut pins = std::collections::BTreeMap::new();
+    for key in ["axe-core", "playwright"] {
+        pins.insert(
+            key.to_owned(),
+            dev[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("tests/web/package.json devDependencies.{key}"))
+                .to_owned(),
+        );
+    }
+    pins
 }
 
 /// The M5 Studio-replacement gate is on the record with an OPEN definition.

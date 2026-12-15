@@ -60,7 +60,7 @@
 //! | `html`         | RSX element vocabulary (the envelope views render real elements)    |
 //! | `signals`      | reactive state for the parity-probe page                            |
 //! | `hooks`        | `use_hook` / `use_signal` style hooks used by the probe page        |
-//! | `document`     | SSR document handling (title/meta) — no css assets wired yet        |
+//! | `document`     | SSR document handling (title/meta) — the committed M2 shell (`public/index.html`) supplies the document skeleton when `DIOXUS_PUBLIC_PATH` names the dir |
 //! | `router`       | the console route tree (`Routable`/`Router`/`Link`)                 |
 //! | `fullstack`    | server-function plumbing (`#[server]` + `ServerFnError`)            |
 //! | `server`       | the SSR axum server, `DioxusRouterExt`, `ServeConfig`               |
@@ -68,9 +68,10 @@
 //!
 //! Deliberately OFF: `launch` (the api crate runs the router — no own
 //! binary), `logger` (the api crate owns tracing), `devtools` (dev-only
-//! websocket tooling), `asset`/`cli-config`/`mounted` (arrive with the M2
-//! static-asset/hydration wave), `web`/`desktop`/`mobile`/`native`
-//! (hydration targets of M2 and beyond).
+//! websocket tooling), `asset`/`cli-config`/`mounted` (client-side asset
+//! resolution rides the M2 hydration wave — the SERVER-side static walk is
+//! wired: `DIOXUS_PUBLIC_PATH` names the shell dir, see src/router.rs),
+//! `web`/`desktop`/`mobile`/`native` (hydration targets of M2 and beyond).
 //!
 //! # Module map
 //!

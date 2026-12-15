@@ -51,13 +51,34 @@ pub const DEFAULT_API_BASE: &str = "http://127.0.0.1:8055";
 pub const PROBE_TIMEOUT_SECS: u64 = 10;
 
 /// The API base the console consumes. Deployments point probes at the API
-/// through [`API_BASE_ENV`]; the default is the program dev instance.
+/// through [`API_BASE_ENV`]; when the serving binary provides an override
+/// ([`set_api_base_override`] — the one-process posture) it wins over the
+/// env, which wins over [`DEFAULT_API_BASE`].
+///
+/// The override exists because the server process cannot `set_var` at run
+/// time (the workspace forbids `unsafe`; edition 2024 made `set_var` unsafe)
+/// — the api binary wires its own listen address through this typed channel
+/// when [`API_BASE_ENV`] is unset (crates/api/src/main.rs, console feature).
 pub fn api_base() -> String {
+    if let Some(base) = API_BASE_OVERRIDE.get() {
+        return base.clone();
+    }
     match std::env::var(API_BASE_ENV) {
         Ok(value) if !value.trim().is_empty() => value,
         _ => DEFAULT_API_BASE.to_owned(),
     }
 }
+
+/// The one-process deployment override (TRACK_C.md §9: a deployment serving
+/// the API and console from one process points the console at its own listen
+/// address). First write wins; later writes are ignored — the override is
+/// process-lifetime configuration, not a mutable knob (no unsafe, no env
+/// mutation).
+pub fn set_api_base_override(base: String) {
+    let _ = API_BASE_OVERRIDE.set(base);
+}
+
+static API_BASE_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The failure payload of the probe server function — typed, not strung.
 #[derive(Debug, Clone, PartialEq)]

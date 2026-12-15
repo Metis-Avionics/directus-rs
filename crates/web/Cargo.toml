@@ -32,6 +32,9 @@ axum = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Loud degradation for a declared-but-unreadable DIOXUS_PUBLIC_PATH (the M2
+# asset mount decision warns instead of walking or silently skipping).
+tracing = { workspace = true }
 # Typed error payloads (the loud-degradation failures: ContractError,
 # ContractProbeFailure).
 thiserror = { workspace = true }

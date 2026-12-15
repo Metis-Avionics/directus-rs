@@ -34,23 +34,70 @@
 //! the scope (nested-fallback): a UI shell 404 is a UI concern; the fork's
 //! API 404 envelope shape belongs to API routes.
 //!
-//! # Static assets / index.html
+//! # Static assets / index.html — the M2 asset & hydration seam
 //!
-//! This router mounts the console with `serve_api_application` — SSR + the
-//! registered server-function routes, and deliberately NO static-asset walk:
-//! dioxus's `serve_static_assets` panics when the asset dir does not exist,
-//! and this scaffold has no asset dir yet (no wasm bundle to serve — it
-//! arrives with the M2 hydration wave). Note for the M2 wave: mount the
-//! asset dir when it exists (the env the CLI tooling expects, e.g.
-//! `DIOXUS_PUBLIC_PATH`, is the integration point, documented in
-//! docs/TRACK_C.md §roadmap). `ServeConfig::new()` already degrades safely
-//! without an index.html: it warns and serves the SSR-only document
-//! skeleton.
+//! The console mounts with `serve_dioxus_application` when the M2 asset
+//! convention is live: **`DIOXUS_PUBLIC_PATH` names the directory holding
+//! the console shell** (`index.html` + hashed client assets from the dioxus
+//! `dx build`). That is the env the dioxus CLI tooling itself resolves
+//! (`dioxus_server::public_path` reads the same variable), so the shell and
+//! the static walk stay one convention.
+//!
+//! * `DIOXUS_PUBLIC_PATH` set and readable → the static walk is mounted
+//!   (`serve_static_assets` walks the dir) and `index.html` becomes the SSR
+//!   document shell. The committed shell is `crates/web/public/index.html`
+//!   (`lang`, viewport, title) — the a11y contract holds the document shell
+//!   too (`axe html-has-lang` runs on the served document).
+//! * Unset (or unreadable) → the scaffold's `serve_api_application` path: NO
+//!   static-asset walk (dioxus's walk panics on an unreadable dir — the
+//!   scaffold note) and the SSR-only document skeleton. The dev binary
+//!   (`cargo run -p directus_api`) runs SSR-only unless the deployment sets
+//!   the env; the web-e2e runner boots the stack with the env set, so the
+//!   env-driven branch is exercised for real on every run (the unit suite
+//!   cannot mutate the process env — the workspace forbids `unsafe`).
+//!
+//! The env decides BOTH documents: only an explicit, readable directory is
+//! trusted. There is deliberately no implicit fallback (the dioxus
+//! exe-adjacent `public` default is never consulted by this crate's
+//! decision) — a mount the operator did not declare is exactly the silent
+//! fallback the repo bans. When files appear in the declared dir, dioxus
+//! mounts them at the root of the console router: nested under the console
+//! scope, so **static-file serving stays a console-scope concern** (the api
+//! crate's own route table never serves console assets).
+
+use std::path::PathBuf;
 
 use dioxus::prelude::{DioxusRouterExt, ServeConfig};
 
 use crate::api::console_scope_prefix;
 use crate::app::App;
+
+/// The M2 asset convention: the env naming the console shell directory
+/// (`index.html` + hashed client assets). One env, both the SSR shell and
+/// the static walk — the same variable the dioxus CLI tooling resolves.
+pub const PUBLIC_PATH_ENV: &str = "DIOXUS_PUBLIC_PATH";
+
+/// The M2 asset mount decision, from the raw env value:
+///
+/// * `None` (env unset) → no walk (SSR-only skeleton, scaffold posture).
+/// * `Some(value)` with a readable directory → walk mounted.
+/// * `Some(_)` pointing nowhere/readable-less → **no walk**, and dioxus's
+///   own walk would panic — the router therefore takes the
+///   `serve_api_application` path and emits a loud warn (a declared mount
+///   that does not resolve is a deployment error, never a silent skip).
+pub fn asset_mount_from_env(env_value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let value = env_value?;
+    let path = PathBuf::from(value);
+    if path.as_os_str().is_empty() || std::fs::read_dir(&path).is_err() {
+        tracing::warn!(
+            env = ?value,
+            "DIOXUS_PUBLIC_PATH declared but not a readable directory — console stays SSR-only \
+             (no static walk; nothing is silently mounted)"
+        );
+        return None;
+    }
+    Some(path)
+}
 
 /// Build the console router for the api crate to merge:
 ///
@@ -62,11 +109,22 @@ use crate::app::App;
 /// The router carries the nested console scope with
 /// * the dioxus application (SSR render fallback inside the scope),
 /// * the registered `#[server]` function routes (the parity probe battery),
+/// * the static console-shell assets when [`PUBLIC_PATH_ENV`] names a
+///   readable directory (the M2 asset/hydration seam — see the module docs),
 ///
 /// and nothing else — additive to the api crate by construction.
 pub fn router() -> axum::Router {
     let prefix = console_scope_prefix();
     let config = ServeConfig::new();
+    // The dioxus walk only happens through `serve_dioxus_application` — and
+    // it panics on an unreadable dir — so the mount decision runs FIRST,
+    // against the same env dioxus's walk consults (`dioxus_server::public_
+    // _path()` reads [`PUBLIC_PATH_ENV`] verbatim). No walk without a
+    // readable declared dir; no panic with one.
+    if asset_mount_from_env(std::env::var_os(PUBLIC_PATH_ENV).as_deref()).is_some() {
+        let console = axum::Router::new().serve_dioxus_application(config, App);
+        return axum::Router::new().nest(prefix.as_str(), console);
+    }
     let console = axum::Router::new().serve_api_application(config, App);
     axum::Router::new().nest(prefix.as_str(), console)
 }
@@ -74,6 +132,34 @@ pub fn router() -> axum::Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mount decision is total over the env value's shapes: unset, empty,
+    /// unreadable path, and a readable directory.
+    #[test]
+    fn asset_mount_decision_is_total() {
+        let tmp = std::env::temp_dir().join(format!("web-asset-mount-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("tmp asset dir");
+
+        // Unset → no mount.
+        assert_eq!(asset_mount_from_env(None), None);
+        // Empty value → no mount (an empty declaration is no declaration).
+        assert_eq!(asset_mount_from_env(Some(std::ffi::OsStr::new(""))), None);
+        // A path that does not exist → no mount + loud warn (no panic).
+        assert_eq!(
+            asset_mount_from_env(Some(std::ffi::OsStr::new(&format!(
+                "{}/does-not-exist",
+                tmp.display()
+            )))),
+            None
+        );
+        // A readable directory → mount.
+        assert_eq!(
+            asset_mount_from_env(Some(tmp.as_os_str())),
+            Some(tmp.clone())
+        );
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
 
     /// The router is scoped and additive: constructible, and the prefix it
     /// nests under is the contract's rooted path.
