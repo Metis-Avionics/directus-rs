@@ -1,0 +1,183 @@
+# healthcare-dc.toml — the standing healthcare-DC tenant fixture
+#
+# The record's standing tenant for the GRC control test
+# (/home/mint/metis-program/evidence/grc-control-test-brief.md: "the
+# healthcare-DC tenant as the standing fixture"): a healthcare data-center
+# operator running its entire GRC platform on directus-rs.
+#
+# Consumed by crates/api/tests/grc_control_test.rs (seeded after the pack
+# apply) and exposed as the quantitative/lean waves' seam input — the
+# economics wave's tenant fixture and the mitred interchange populate their
+# projections from the same data through the same permission-gated API.
+# Financial figures are whole dollars (integer dollars keep readback bytes
+# byte-stable across the sqlite/pg rungs — CONTRACT-grc.toml
+# [invariants.byte-shaped-readbacks]).
+#
+# Relations are declared by NAME reference (`asset_ref`, `risk_ref`,
+# `control_ref`); the seeder resolves them to the seeded primary keys.
+
+[tenant]
+name = "Northgate Medical Partners"
+sector = "healthcare data-center operator"
+sites = ["Harbor Campus DC-1", "Riverbend DC-2"]
+platform = "directus-rs (the entire GRC platform)"
+
+[[assets]]
+name = "EMR database cluster"
+asset_type = "clinical-system"
+criticality = "critical"
+environment = "production"
+location = "Harbor Campus DC-1"
+annual_revenue_impact = 12500000
+compliance_budget = 900000
+notes = "Epic-class patient records store; PHI at rest under HIPAA §164.312"
+
+[[assets]]
+name = "DC-1 HVAC controller"
+asset_type = "ot"
+criticality = "critical"
+environment = "ot"
+location = "Harbor Campus DC-1"
+annual_revenue_impact = 4200000
+compliance_budget = 220000
+notes = "BACnet OT segment; the CER Article 16 essential-service dependency"
+
+[[assets]]
+name = "Corporate identity provider"
+asset_type = "identity"
+criticality = "high"
+environment = "production"
+location = "Riverbend DC-2"
+annual_revenue_impact = 1800000
+compliance_budget = 310000
+notes = "SSO for all clinical and corporate apps"
+
+[[assets]]
+name = "MRI imaging archive"
+asset_type = "clinical-system"
+criticality = "high"
+environment = "production"
+location = "Riverbend DC-2"
+annual_revenue_impact = 2600000
+compliance_budget = 140000
+notes = "DICOM archive; PACS retrieval latency is a patient-care SLO"
+
+[[risks]]
+title = "Ransomware reaches the EMR database cluster"
+description = "Phishing-borne operator foothold laterializes into the clinical EMR subnet; PHI exfiltration plus encryption-at-drawdown."
+asset_ref = "EMR database cluster"
+likelihood = 3
+impact = 5
+risk_score = 15
+risk_treatment = "mitigate"
+status = "open"
+
+[[risks]]
+title = "OT compromise degrades DC-1 cooling"
+description = "Exposed BACnet/IP segment allows actor manipulation of setpoints; thermal runaway risk for clinical floors."
+asset_ref = "DC-1 HVAC controller"
+likelihood = 2
+impact = 5
+risk_score = 10
+risk_treatment = "mitigate"
+status = "open"
+
+[[risks]]
+title = "Credential stuffing against the identity provider"
+description = "Credential reuse exposes the SSO estate; session hijack pivots into clinical apps."
+asset_ref = "Corporate identity provider"
+likelihood = 4
+impact = 4
+risk_score = 16
+risk_treatment = "mitigate"
+status = "open"
+
+[[controls]]
+control_id = "AC-3"
+name = "Access Enforcement"
+description = "Approved authorizations for logical access, enforced in accordance with applicable policy."
+framework = "NIST-800-53"
+d3fend_technique = "D3-AZ"
+risk_ref = "Ransomware reaches the EMR database cluster"
+implementation_status = "in-progress"
+
+[[controls]]
+control_id = "SA-11"
+name = "Developer Testing and Evaluation"
+description = "Requirements, planning, and conformance gates for developer testing and evaluation."
+framework = "NIST-800-53"
+d3fend_technique = "D3-AZ"
+risk_ref = "Ransomware reaches the EMR database cluster"
+implementation_status = "enforced"
+
+[[controls]]
+control_id = "AC-3-NIS2-ART21"
+name = "Network segmentation and least-privilege (NIS2 Art. 21(2))"
+description = "Sector-agnostic risk-management measure: network security, segmentation and least privilege."
+framework = "NIS2"
+d3fend_technique = "D3-NTF"
+risk_ref = "OT compromise degrades DC-1 cooling"
+implementation_status = "planned"
+
+[[controls]]
+control_id = "IR-4-CER-ART16"
+name = "Incident handling and essential-entity notification (CER Art. 16)"
+description = "Incident handling capability plus the regulation's essential-duty notification chain."
+framework = "CER"
+d3fend_technique = "D3-SI"
+risk_ref = "Credential stuffing against the identity provider"
+implementation_status = "in-progress"
+
+[[assessments]]
+risk_ref = "Ransomware reaches the EMR database cluster"
+assessed_by = "internal audit — Q4 cycle"
+assessment_date = "2026-11-28T09:00:00Z"
+method = "inspection"
+controls_tested = 2
+score = 68
+
+[[assessment_note]]
+text = "AC-3 enforcement exists at the API gate (authZ parity negative goldens); residual gap is network-tier segmentation."
+
+[[control_tasks]]
+control_ref = "AC-3-NIS2-ART21"
+title = "Segment the BACnet OT segment from the clinical zone"
+description = "Enforce least-privilege network topology for the OT estate per NIS2 Art. 21(2) measure set."
+deadline_source = "NIS2"
+deadline_article = "NIS2 Art. 21(2)(g)"
+deadline_due = "2027-06-30T23:59:00Z"
+deadline_status = "open"
+assigned_to = "ot-engineering"
+priority = 1
+
+[[control_tasks]]
+control_ref = "IR-4-CER-ART16"
+title = "Stand up the 24h early-warning incident duty"
+description = "CER essential-entity incident notification: early warning within 24h, final report within one month."
+deadline_source = "CER"
+deadline_article = "CER Art. 16(2)"
+deadline_due = "2027-03-31T23:59:00Z"
+deadline_status = "open"
+assigned_to = "soc"
+priority = 1
+
+[[control_tasks]]
+control_ref = "AC-3"
+title = "Complete AC-3 network-tier residual"
+description = "Close the network-tier segmentation residual from the Q4 internal audit."
+deadline_source = "NIST-800-53"
+deadline_article = "NIST 800-53 AC-3"
+deadline_due = "2027-01-31T23:59:00Z"
+deadline_status = "overdue"
+assigned_to = "platform"
+priority = 2
+
+[[reports]]
+title = "Risk financial — healthcare DC Q4 posture"
+report_type = "risk-financial"
+generated_by = "mitred"
+financial_exposure = 15300000
+premium_delta = 740000
+summary = "mitred risk-financial over the hosted GRC platform: EMR cluster dominates exposure; OT segmentation is the efficient control backlog item."
+report_payload = "{\"report\":\"risk-financial\",\"exposure_total_dollars\":15300000,\"premium_delta_dollars\":740000,\"heatmap\":[{\"surface\":\"EMR database cluster\",\"likelihood\":3,\"impact\":5}]}"
+generated_at = "2026-12-15T18:30:00Z"
