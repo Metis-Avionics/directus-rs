@@ -30,9 +30,10 @@ loom-tests = []
 # Stage bench battery (perf wave): criterion stages over qs/params/selection/
 # lowering/row-shape/gate (see benches/stages.rs). `cargo test --workspace`
 # compiles it (`--all-targets`); only `cargo bench` RUNS it — the gate stays
-# hermetic and fast.
+# hermetic and fast. harness = false: criterion's generated main owns the run.
 [[bench]]
 name = "stages"
+harness = false
 path = "benches/stages.rs"
 
 [lints]
