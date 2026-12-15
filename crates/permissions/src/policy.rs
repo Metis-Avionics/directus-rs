@@ -36,6 +36,10 @@ pub async fn fetch_policies(db: &Db, identity: &Accountability) -> Result<Vec<St
     // fork: roleFilter = roles.length ? { role: { _in: roles } }
     //                            : { _and: [{role: {null}}, {user: {null}}] }
     //         filter = user ? { _or: [{user: {user}}, roleFilter] } : roleFilter
+    // directus_access.role/user and directus_policies.id are uuid columns; the
+    // text binds cast per dialect (cast_suffix — knex's untyped driver params).
+    let role_cast = directus_db::cast_suffix(db.dialect(), "uuid");
+    let user_cast = directus_db::cast_suffix(db.dialect(), "uuid");
     for role in &identity.roles {
         let mut query = directus_db::Sql::raw(
             "SELECT directus_policies.id AS policy_id, directus_policies.ip_access AS ip_access, \
@@ -44,6 +48,7 @@ pub async fn fetch_policies(db: &Db, identity: &Accountability) -> Result<Vec<St
              WHERE directus_access.role = ",
         );
         query.push_bind(serde_json::Value::String(role.clone()));
+        query.text.push_str(&role_cast);
         rows.extend(db.fetch_rows(&query).await?);
     }
 
@@ -68,6 +73,7 @@ pub async fn fetch_policies(db: &Db, identity: &Accountability) -> Result<Vec<St
              WHERE directus_access.user = ",
         );
         query.push_bind(serde_json::Value::String(user.clone()));
+        query.text.push_str(&user_cast);
         rows.extend(db.fetch_rows(&query).await?);
     }
 
@@ -145,9 +151,12 @@ pub async fn fetch_permissions(
 
     // fork reads one query with policy IN (...) and action = action; then sorts
     // by the policy order. We keep policy order per policy set (sqlite binds).
+    // directus_permissions.policy is a uuid column — dialect cast suffix.
+    let policy_cast = directus_db::cast_suffix(db.dialect(), "uuid");
     for policy in policies {
         let mut query = directus_db::Sql::raw("SELECT * FROM directus_permissions WHERE policy = ");
         query.push_bind(serde_json::Value::String(policy.clone()));
+        query.text.push_str(&policy_cast);
         query.text.push_str(" AND action = ");
         query.push_bind(serde_json::Value::String(action.to_owned()));
 

@@ -536,10 +536,19 @@ impl Engine<'_> {
         let sql = statement.into_sql();
         let rows = self.db.fetch_rows(&sql).await.map_err(db_error)?;
 
+        // fork meta.ts: `Number(records[0].count ?? 0)`. The count rides an
+        // int8 column: on postgres the driver surfaces it as text (a string at
+        // the fork), on sqlite as a number — both fold onto the JS number.
         let count = rows
             .first()
             .and_then(|row| row.get("count"))
-            .and_then(Value::as_i64)
+            .and_then(|value| match value {
+                Value::Number(number) => number
+                    .as_i64()
+                    .or_else(|| number.as_f64().map(|f| f as i64)),
+                Value::String(text) => text.parse::<i64>().ok(),
+                _ => None,
+            })
             .unwrap_or(0);
 
         Ok(count)

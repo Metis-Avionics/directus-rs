@@ -171,6 +171,9 @@ async fn verify_session_jwt(
     now_unix_ms: i64,
 ) -> Result<(), DirectusError> {
     // Knex `.where({ token, user, share })` compiles null bindings to IS NULL.
+    // uuid-family columns cast their text binds on postgres (`cast_suffix`:
+    // knex's driver params are untyped and pg infers; sqlx declares TEXT).
+    let casts = directus_db::cast_suffix(db.dialect(), "uuid");
     let mut query =
         directus_db::Sql::raw("SELECT oauth_client FROM \"directus_sessions\" WHERE \"token\" = ");
     query.push_bind(Value::String(session_token.to_owned()));
@@ -179,6 +182,7 @@ async fn verify_session_jwt(
         Some(user) => {
             query.text.push_str(" AND \"user\" = ");
             query.push_bind(Value::String(user.to_owned()));
+            query.text.push_str(&casts);
         }
         None => query.text.push_str(" AND \"user\" IS NULL"),
     }
@@ -187,12 +191,22 @@ async fn verify_session_jwt(
         Some(share) => {
             query.text.push_str(" AND \"share\" = ");
             query.push_bind(Value::String(share.to_owned()));
+            query.text.push_str(&casts);
         }
         None => query.text.push_str(" AND \"share\" IS NULL"),
     }
 
     query.text.push_str(" AND \"expires\" >= ");
-    query.push_bind(Value::Number(now_unix_ms.into()));
+
+    match db.dialect() {
+        // The fork binds `new Date()`; on postgres the driver serializes it
+        // straight into the timestamptz comparison. `now()` is the same
+        // "not expired at request time" filter — evaluated server-side at
+        // statement start, without a client-side timestamp serialization seam.
+        directus_db::Dialect::Postgres => query.text.push_str("now()"),
+        // The sqlite fixture stores unix milliseconds.
+        _ => query.push_bind(Value::Number(now_unix_ms.into())),
+    }
 
     let rows = db
         .fetch_rows(&query)
@@ -223,6 +237,10 @@ pub async fn fetch_roles_tree(db: &Db, start: Option<&str>) -> Result<Vec<String
         let mut query =
             directus_db::Sql::raw("SELECT id, parent FROM \"directus_roles\" WHERE id = ");
         query.push_bind(Value::String(id));
+        // directus_roles.id is a uuid PK; the text bind casts per dialect.
+        query
+            .text
+            .push_str(&directus_db::cast_suffix(db.dialect(), "uuid"));
 
         let rows = db.fetch_rows(&query).await?;
         let Some(row) = rows.first() else {
@@ -279,6 +297,8 @@ pub async fn fetch_global_access(
     let mut rows: Vec<RowMap> = Vec::new();
 
     // Roles pass (fetchGlobalAccessForRoles): WHERE role IN (roles)
+    let role_cast = directus_db::cast_suffix(db.dialect(), "uuid");
+    let user_cast = directus_db::cast_suffix(db.dialect(), "uuid");
     for role in roles {
         let mut query = directus_db::Sql::raw(
             "SELECT directus_policies.admin_access AS admin_access, directus_policies.app_access AS app_access, \
@@ -287,6 +307,7 @@ pub async fn fetch_global_access(
              WHERE directus_access.role = ",
         );
         query.push_bind(Value::String(role.clone()));
+        query.text.push_str(&role_cast);
         rows.extend(db.fetch_rows(&query).await?);
     }
 
@@ -299,6 +320,7 @@ pub async fn fetch_global_access(
              WHERE directus_access.user = ",
         );
         query.push_bind(Value::String(user.to_owned()));
+        query.text.push_str(&user_cast);
         rows.extend(db.fetch_rows(&query).await?);
     }
 
