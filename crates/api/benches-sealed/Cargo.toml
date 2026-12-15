@@ -1,0 +1,66 @@
+# The sealed-bench crate — STANDALONE, excluded from the workspace by design.
+#
+# The empty [workspace] table below detaches this manifest from the repo
+# workspace. Why: its sealed posture path-depends on /home/mint/theDAF — and a
+# path dep inside the workspace root manifest would enter Cargo.lock, breaking
+# foreign-host resolution (the policy gate's host-awareness lesson from the W3
+# ci repair). This crate is only ever built deliberately, on the dev host,
+# when the sealed ceiling is measured:
+#
+#   cd crates/api/benches-sealed && cargo run --release -- \
+#       --mode sealed --secs 10 --concurrency 8 --out sealed-e2e.json
+#
+# Platform pins (recorded here + in the living.toml session log; the
+# docs/PLATFORM_INTEGRATION.md file is doc-wave-owned):
+# * thesix =0.6.1 — crates.io (published; the seal plane authority: SealedEntry).
+# * daf-messaging — path pin into the reference DAF checkout
+#   (/home/mint/theDAF/crates/daf-messaging), version-guarded 0.3.4 (the theDAF
+#   workspace version): SecureMessaging = seal + ML-DSA sign + verify-before-open.
+# * daf-crypto — path pin (same checkout): Keyring + MlKemSuite types (the only
+#   public surface daf-messaging exposes them through).
+#
+# The plain counterpart of this measurement is the workspace bench
+# `crates/api/benches/e2e.rs` (module docs there); both drive the SAME
+# 56-matrix shapes at the same concurrency through the same raw-hyper load
+# generator (`#[path]`-included from crates/api/benches/loadgen.rs).
+
+[workspace]
+
+[package]
+name = "directus_api_sealed_bench"
+description = "Sealed-ceiling E2E bench: the plain router with per-payload theSealedEntry round-trips (thesix tier + daf-messaging fabric) behind the same 56-shape load driver."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "GPL-3.0-only"
+
+[dependencies]
+# The shipped api, default features (console ON — byte-matching the plain
+# bench's router posture).
+directus_api = { path = ".." }
+# boot.rs's seed surface + the boundary-pattern percentile dispatcher
+# (`#[path]`/path deps — the rayon boundary consumer lives in exactly one
+# place: crates/xtest/src/loadgen.rs).
+directus-core = { path = "../../../crates/core" }
+directus-db = { path = "../../../crates/db" }
+directus-auth = { path = "../../../crates/auth" }
+directus-schema = { path = "../../../crates/schema" }
+directus-xtest = { path = "../../../crates/xtest" }
+axum = "=0.8.9"
+tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+http-body-util = "=0.1.5"
+serde_json = "=1.0.157"
+# theSealedEntry round-trip surfaces:
+thesix = { version = "=0.6.1", default-features = false, features = ["pqc"] }
+daf-messaging = { path = "/home/mint/theDAF/crates/daf-messaging", version = "0.3.4" }
+daf-crypto = { path = "/home/mint/theDAF/crates/daf-crypto" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"

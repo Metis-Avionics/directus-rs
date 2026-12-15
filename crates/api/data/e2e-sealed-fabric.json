@@ -1,0 +1,18 @@
+{
+  "label": "e2e",
+  "duration_secs": 12.009042085,
+  "concurrency": 8,
+  "matrix_shapes": 56,
+  "requests": 8551,
+  "req_per_sec": 712.0,
+  "latency_ns": {
+    "p50": 6282561,
+    "p95": 12676109,
+    "p99": 18016718,
+    "max": 34860357
+  },
+  "mode": "sealed-fabric",
+  "seal_layer": "fabric: daf-messaging 0.3.4 SecureMessaging.send → receive (ML-KEM seal + ML-DSA-87 sign, verify-before-open)",
+  "matrix": "crates/api/tests/goldens/matrix.json (56 shapes)",
+  "db": "sqlite in-memory, shadow-selftest seed shape"
+}

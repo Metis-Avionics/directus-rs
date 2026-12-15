@@ -246,7 +246,9 @@ fn required_gates_list_equals_the_ci_steps() {
         .iter()
         .filter_map(toml::Value::as_str)
         .collect();
-    // Mirrors xtask/src/main.rs run(Ci) — reorderings must update BOTH.
+    // Mirrors xtask/src/main.rs GATE_FULL — reorderings must update BOTH.
+    // The rayon boundary joined as slot 7 (perf wave): a source-rule gate
+    // closes the record before the record gate itself runs (policy last).
     let ci_steps = [
         "fmt-check",
         "clippy",
@@ -255,11 +257,62 @@ fn required_gates_list_equals_the_ci_steps() {
         "deny",
         "loom-compile",
         "contract",
+        "lint-rayon",
         "policy",
     ];
     assert_eq!(
         declared, ci_steps,
         "[contract.xtask].required_gates must equal the ci steps in order"
+    );
+}
+
+/// [contract.rayon_boundary] — theDAF-style contract cross-check: the
+/// rayon/async rule, its enforcement slot, and its proven first consumer are
+/// pinned against the record (the perf-domain mandate made machine-checkable).
+#[test]
+fn rayon_boundary_contract_rows_are_present_and_coherent() {
+    let boundary = contract_table("rayon_boundary", &["contract"]);
+    let rule = boundary
+        .get("rule")
+        .and_then(toml::Value::as_str)
+        .expect("[contract.rayon_boundary].rule");
+    assert!(
+        rule.contains("spawn_blocking"),
+        "the recorded rule names the blocking boundary: {rule:?}"
+    );
+    assert!(
+        rule.contains("async fn"),
+        "the recorded rule binds async fn bodies: {rule:?}"
+    );
+
+    let machine_check = boundary
+        .get("machine_check")
+        .and_then(toml::Value::as_str)
+        .expect("[contract.rayon_boundary].machine_check");
+    assert!(
+        machine_check.contains("lint-rayon"),
+        "the enforcement slot is the ci gate's lint-rayon: {machine_check:?}"
+    );
+
+    let consumer = boundary
+        .get("first_legal_consumer")
+        .and_then(toml::Value::as_str)
+        .expect("[contract.rayon_boundary].first_legal_consumer");
+    assert!(
+        consumer.contains("crates/xtest/src/loadgen.rs"),
+        "the first legal consumer is the one the lint blesses: {consumer:?}"
+    );
+
+    let required = contract_table("required_gates", &["contract", "xtask"]);
+    let gates: Vec<&str> = required
+        .as_array()
+        .expect("required_gates array")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert!(
+        gates.contains(&"lint-rayon"),
+        "the boundary slot is IN the required gate list"
     );
 }
 

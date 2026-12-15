@@ -10,7 +10,7 @@
 #                                           clippy verbatim, then the test
 #                                           slot in its compilation-only form:
 #                                           cargo check --workspace --all-targets)
-#   pre-push   → cargo xtask ci            (the full eight-step gate)
+#   pre-push   → cargo xtask ci            (the full nine-step gate)
 #   CI         → cargo xtask ci            (.github/workflows/ci.yml)
 #
 # The invocation is machine-checked against this script by the contract gate

@@ -1,0 +1,18 @@
+{
+  "label": "e2e",
+  "duration_secs": 12.004478135,
+  "concurrency": 8,
+  "matrix_shapes": 56,
+  "requests": 51815,
+  "req_per_sec": 4316.0,
+  "latency_ns": {
+    "p50": 1081798,
+    "p95": 1918733,
+    "p99": 2510136,
+    "max": 7351147
+  },
+  "mode": "plain",
+  "seal_layer": "control: no sealing (like-for-like split headroom)",
+  "matrix": "crates/api/tests/goldens/matrix.json (56 shapes)",
+  "db": "sqlite in-memory, shadow-selftest seed shape"
+}

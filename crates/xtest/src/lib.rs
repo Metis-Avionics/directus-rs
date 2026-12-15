@@ -66,6 +66,7 @@ pub mod capture;
 pub mod diff;
 pub mod fixture;
 pub mod http;
+pub mod loadgen;
 pub mod matrix;
 pub mod negative;
 pub mod normalize;

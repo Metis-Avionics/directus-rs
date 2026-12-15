@@ -62,3 +62,21 @@ workspace = true
 
 [dev-dependencies]
 tower = { workspace = true }
+# Bench battery (perf wave): e2e + rss_capture harness targets. Raw hyper
+# client (the measurement transport), the xtest loadgen (bounded-concurrency
+# driver + boundary-pattern percentiles), and tokio time for pacing.
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+directus-xtest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+
+[[bench]]
+name = "e2e"
+harness = false
+path = "benches/e2e.rs"
+
+[[bench]]
+name = "rss_capture"
+harness = false
+path = "benches/rss_capture.rs"

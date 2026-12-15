@@ -1004,3 +1004,77 @@ never touching the main tree.
   Pool shape ever blocks; (d) the 15-min fork token expiry makes
   `RS_NODE_TOKEN` a session credential — the runbook §12 recipe includes
   the fresh-login step.
+## Session PERF-WAVE-1-2 (2026-12-15/16, agent: PERFORMANCE)
+
+Worktree `perf/wave-1` (branched from main @ 058c52d — cockroach merge + mysql
+rung). Scope per dispatch: bench battery, E2E/sealed-ceiling vehicle, RSS
+baseline capture, rayon-boundary lint. Conventional commits, no push. Full
+runbook + artifacts in `crates/api/benches/data/README.md`; the rollup is
+`crates/api/benches/data/sealed-ceiling-v1.json`.
+
+**Done**
+
+- **Stage battery** (`crates/query/benches/stages.rs`, criterion): qs parse,
+  params sanitize, selection parse/deep, SQL lowering (pg + sqlite, unmerged +
+  permission-merged, statement assembly through `into_sql` — no DB), row-shape
+  decode (LCG-seeded rows, 5/100/1000), permission-gate eval (admin floor 60µs
+  / non-admin 3.4ms per 4-shape matrix batch — the non-admin cost is the
+  sqlite permission fetch). Inputs loaded from the crates/xtest fixture
+  registry at bench startup. Deterministic seeds; bounded runs (3s/1s per
+  bench). Point estimates recorded in sealed-ceiling-v1.json
+  (`stage_battery_point_estimates`). Gate proves compile (`--all-targets`);
+  only `cargo bench` runs it.
+- **E2E + sealed-ceiling vehicle**: shared raw-hyper 56-shape load driver
+  (`crates/api/benches/loadgen.rs`) + shared in-process boot module. Plain
+  bench in-workspace; the SEALED posture lives in the STANDALONE excluded
+  crate `crates/api/benches-sealed` (empty `[workspace]` table) so the theDAF
+  path deps NEVER enter the workspace lock — the W3 foreign-host lesson.
+  Pins recorded: thesix =0.6.1 (crates.io), daf-messaging path 0.3.4
+  (version-guarded), daf-crypto path. Sealing rides an in-bench-crate axum
+  middleware; the shipped api carries NO sealing code.
+- **Sealed numbers, honest** (control 4316 req/s / p50 1.08ms):
+  * tier (thesix Keyring seal_self→open, ML-KEM-1024+AEAD per payload):
+    **1702 req/s — 2.53× slower, 61% of throughput gone** (p50 2.12ms).
+  * fabric (adds ML-DSA-87 sign + verify-before-open per payload):
+    **712 req/s — 6.06× slower** (p50 6.28ms). The strict all-tiers ceiling.
+- **RSS comparison** (identical external driver: same shapes, concurrency 8,
+  45s window, same fork-issued admin token, sqlite clones of one bootstrap +
+  seed): Node fork dev posture :8066 (per reference runbook) = **84 req/s,
+  p50 27.27ms, RSS median 283.7 MB, HWM 391.1 MB**; Rust release :8067 =
+  **26,185 req/s, p50 0.15ms, RSS median 13.6 MB, HWM 14.1 MB**. Cross-boot
+  auth verified live: the fork-issued token drives the Rust api (200s on all
+  read shapes).
+- **Rayon boundary lint** (`xtask/src/lint_rayon.rs`) wired as ci gate slot 7
+  (`lint-rayon`, between contract and policy; GATE_FULL seven→eight steps;
+  policy stays last; the planned doc slot is recorded as the append point).
+  Deterministic masked scan (comments/strings/raw-strings masked 1:1 with
+  lifetime-vs-char discrimination); async fn bodies brace-matched;
+  `spawn_blocking` closure interiors blessed; violations are loud file:line
+  findings; self-tested six ways incl. scanning itself clean. First legal
+  consumer: `crates/xtest/src/loadgen.rs` dispatchers (unit-tested boundary
+  proof). `[contract.rayon_boundary]` + `[contract.xtask].required_gates`
+  + xtest contract battery + AGENTS.md wording updated in the same commit.
+- **Gate changes**: required_gates now
+  `fmt-check, clippy, test, deny, loom-compile, contract, lint-rayon, policy`.
+
+**Claims vs reality (the honest deliverable)**: 100k req/s is not supported by
+any measured posture. Unsealed Rust-on-loopback (release, external driver):
+26k req/s — 3.8× BELOW the claim. In-process plain: 4.3–4.6k. Sealed
+(per-payload PQC on the serve path): 1.7k tier / 712 fabric — 59–140× below.
+A real deployment stack (proxy rung, network hop) lowers all of these
+further. Not-owned CONTRACT rows (crates/db, crates/api) NOT touched; the
+numbers live in the committed artifacts + this note.
+
+**Next**: a cache-touching wave that lands daf-six at the crates/cache seam
+should price per-ENTRY sealing (this wave priced the strict per-response-
+payload mandate); a loadgen/differential-fuzz wave can fan out via
+`xtest::loadgen::synth_variants`; RSS re-capture after each engine wave keeps
+the demonstrative comparison honest (`rust-rss-baseline.json` is re-recordable
+with the one rss_capture command).
+
+**Risks**: shared-machine noise (stage numbers carry criterion outliers
+warnings); criterion warns about slow sample sets on the 1000-row groups —
+targets may want flat sampling eventually; the fork fork-issued token expires
+(exp 4102444800 in the perf run; re-login needed for future Node reruns);
+raw-string masking covers multi-# strings; nested block comments (rare in
+this workspace) are skipped conservatively rather than parsed nested.

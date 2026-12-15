@@ -205,6 +205,23 @@ pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["h
 # axum 0.8.9 (=1.6.0); pinned explicitly so the mcp crate declares the types
 # it uses by name.
 http = "=1.6.0"
+# ── perf-wave bench battery (dev-only consumers) ─────────────────
+# Criterion rides [[bench]] targets only — never the shipped binaries.
+# default-features OFF: no plotters/criterion-internal rayon (lean dep tree,
+# one rayon in the lock — ours, below). Async stages drive their own tokio
+# current-thread runtime via block_on (documented in the bench module docs).
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# E2E router-bench transport: a raw hyper client so the measurement sees the
+# protocol stack, not convenience-shape overhead (crates/api bench targets).
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
+http-body-util = "=0.1.5"
+# TokioIo adapter for the bench client connections (hyper 1.x rt integration).
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+# rayon — the load dispatcher's CPU fan-out consumer. The rayon-boundary rule
+# ([contract.rayon_boundary] + `cargo xtask lint-rayon`) binds every consumer:
+# rayon must never touch an async fn body EXCEPT textually inside a
+# `spawn_blocking` closure (crates/xtest/src/loadgen.rs is the proven pattern).
+rayon = { version = "=1.12.0", default-features = false }
 
 # ── theDAF-internal thesix member → the pinned theSix source ──────
 # The six-tier cache authority on the theDAF 0.3.4 line is still resolved
@@ -220,3 +237,6 @@ http = "=1.6.0"
 [patch."https://github.com/Metis-Avionics/theDAF"]
 thesix = { git = "https://github.com/Metis-Avionics/theSix.git", rev = "7279d6226dbde1a9664dc5e855c1d507b78a3fb3", version = "=0.6.2" }
 
+[profile.release]
+strip = "debuginfo"
+lto = "thin"

@@ -27,3 +27,4 @@ tests/web/node_modules/
 tests/web/.bridge/
 tests/web/.webkit-deps/
 target/web-e2e/
+crates/api/benches-sealed/target/
