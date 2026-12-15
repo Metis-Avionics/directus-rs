@@ -1,0 +1,18 @@
+{
+  "label": "e2e plain",
+  "duration_secs": 12.004738385,
+  "concurrency": 8,
+  "matrix_shapes": 56,
+  "requests": 54799,
+  "req_per_sec": 4565.0,
+  "latency_ns": {
+    "p50": 1009890,
+    "p95": 1816584,
+    "p99": 2488515,
+    "max": 12648100
+  },
+  "mode": "plain",
+  "matrix": "crates/api/tests/goldens/matrix.json (56 shapes)",
+  "auth": "fork-shaped admin session JWT (in-process mint)",
+  "db": "sqlite in-memory, shadow-selftest seed shape"
+}

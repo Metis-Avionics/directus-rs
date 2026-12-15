@@ -1,0 +1,100 @@
+{
+  "artifact": "sealed-ceiling-v1",
+  "record": "the honest all-tiers cost measurement: SEAL EVERY TIER (living.toml [[domains.platform]] cache sealing) priced end-to-end, plus the Node-vs-Rust demonstrative comparison. Numbers are recorded, not best-cased; postures stated inline. The component run files in this directory are the source of truth.",
+  "machine": {
+    "host": "dev workstation, 8 cores, Linux",
+    "note": "shared machine — runs were sequential, bounded jobs"
+  },
+  "vehicle": {
+    "shapes": "crates/api/tests/goldens/matrix.json (56 shapes, committed rung matrix incl. 404-quirk + pinned-id create)",
+    "driver": "crates/api/benches/loadgen.rs — raw hyper, one HTTP/1.1 connection per worker, deterministic worker stride",
+    "concurrency": 8,
+    "duration_secs": 12,
+    "rust_posture": "in-process axum serve, sqlite in-memory (shadow-selftest seed), admin session JWT, bench/release profile",
+    "sealed_posture": "identical boot+shapes; per-response-payload theSealedEntry round-trip on the serve path via an axum middleware inside the standalone benches-sealed crate (thesix =0.6.1 tier; daf-messaging 0.3.4 fabric)"
+  },
+  "sealed_ceiling": {
+    "control_plain_bench_profile": {
+      "source": "e2e-plain-control.json",
+      "req_per_sec": 4316,
+      "p50_ms": 1.08,
+      "p95_ms": 1.92,
+      "p99_ms": 2.51
+    },
+    "sealed_tier": {
+      "source": "e2e-sealed.json",
+      "layer": "thesix 0.6.1 Keyring.seal_self -> open (ML-KEM-1024 + AEAD) per response payload",
+      "req_per_sec": 1702,
+      "p50_ms": 2.12,
+      "p95_ms": 7.61,
+      "p99_ms": 11.86,
+      "throughput_cost_vs_control": "2.53x slower (61% throughput lost)"
+    },
+    "sealed_fabric": {
+      "source": "e2e-sealed-fabric.json",
+      "layer": "daf-messaging 0.3.4 SecureMessaging send -> receive (ML-KEM seal + ML-DSA-87 sign + verify-before-open) per response payload",
+      "req_per_sec": 712,
+      "p50_ms": 6.28,
+      "p95_ms": 12.68,
+      "p99_ms": 18.02,
+      "throughput_cost_vs_control": "6.06x slower (84% throughput lost)"
+    },
+    "plain_in_process_reference": {
+      "source": "e2e-plain.json",
+      "note": "workspace bench-profile run of the same router; differs from the control only by build profile — kept for provenance",
+      "req_per_sec": 4565,
+      "p50_ms": 1.01,
+      "p95_ms": 1.82,
+      "p99_ms": 2.49
+    },
+    "honest_reading": "The mandated per-payload SealedEntry tier round-trip more than halves the served ceiling (2.5x); adding the fabric signature (ML-DSA-87 verify-before-open) makes it a 6x cost. This IS the all-tiers sealing cost made real. It prices per-PAYLOAD sealing; if the integration later seals cache ENTRIES at the tier seam instead of every response payload, the served-path cost lands somewhere at or below the tier figure. None of these postures approaches 100k req/s on this machine class."
+  },
+  "rss_comparison": {
+    "posture": "identical external driver: same 56 shapes, same concurrency (8), same 45s window, same fork-issued admin token, sqlite DB clones of the same bootstrap+seed; Node = reference fork dev posture (pnpm dev, NODE_ENV=development per docs/PARITY_HARNESS.md runbook in the reference clone) on :8066; Rust = release build on :8067 — loopback network in both cases",
+    "sources": ["node-rss-baseline.json", "rust-rss-baseline.json"],
+    "table": {
+      "req_per_sec": { "node_fork": 84, "rust_api": 26185 },
+      "p50_ms": { "node_fork": 27.27, "rust_api": 0.15 },
+      "p95_ms": { "node_fork": 240.16, "rust_api": 0.37 },
+      "p99_ms": { "node_fork": 474.08, "rust_api": 0.75 },
+      "rss_median_mb": { "node_fork": 283.7, "rust_api": 13.6 },
+      "rss_max_mb": { "node_fork": 290.3, "rust_api": 14.9 },
+      "vmhwm_mb": { "node_fork": 391.1, "rust_api": 14.1 },
+      "threads_final": { "node_fork": 19, "rust_api": 19 }
+    },
+    "honest_reading": "Rust serves 312x the fork's requests in this posture with 21x lower resident memory (14 MB vs 284 MB median RSS; HWM 14 vs 391 MB). Node latency at p95/p99 rides GC pauses and dev-mode overhead — the fork numbers are the reference floor as documented in the runbook posture, not a tuned deployment figure. The comparison is demonstrative: it states what the two PROFILES do under the identical driver, with postures recorded."
+  },
+  "stage_battery_point_estimates": {
+    "source": "target/criterion (cargo bench -p directus-query --bench stages), per-matrix-batch means",
+    "qs_parse_matrix_us": 63.71,
+    "params_sanitize_matrix_us": 60.07,
+    "flatten_filter_deep_or_us": 41.56,
+    "selection_parse_matrix_us": 266.26,
+    "apply_deep_selection_us": 201.61,
+    "lower_pg_us": 522.91,
+    "lower_sqlite_us": 330.25,
+    "lower_permission_merged_pg_us": 508.57,
+    "lower_permission_merged_sqlite_us": 654.91,
+    "rowshape_5_us": 22.91,
+    "rowshape_100_us": 664.13,
+    "rowshape_1000_us": 5392.0,
+    "shape_payload_json_1000_us": 7943.0,
+    "gate_admin_matrix_us": 60.01,
+    "gate_non_admin_matrix_us": 3384.0,
+    "note": "gate non-admin cost is the sqlite permission fetch (4 matrix shapes per batch); admin floor is 60us. Async stage timings ride block_on on a thread-local current-thread runtime (small constant overhead)."
+  },
+  "claims_vs_reality": {
+    "claim_100k_req_per_s": {
+      "unsealed_loopback_release": "26,185 req/s measured against the Rust release build (network driver; still below the claim by 3.8x)",
+      "sealed_tier": "1,702 req/s in-process (59x below)",
+      "sealed_fabric": "712 req/s in-process (140x below)",
+      "verdict": "the 100k claim is not supported by any measured posture in this wave; the honest ceiling sits at ~26k unsealed loopback and 0.7-4k sealed, and a real deployment stack (proxy rung, network hop, richer schema) lowers it further"
+    },
+    "caveats": [
+      "in-process vehicle numbers share the tokio runtime between client and server",
+      "sqlite in-memory is the fixture posture; real deployments ride networked DBs",
+      "Node fork measured in its dev posture per the reference runbook (tsx watch, development env)",
+      "sealed postures price per-RESPONSE-payload round-trips — the strict reading of the mandate"
+    ]
+  }
+}

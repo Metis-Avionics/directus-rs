@@ -70,10 +70,10 @@ fn parse_args(args: &[String]) -> Args {
                 "--token" => pending = Some('t'),
                 "--concurrency" => pending = Some('c'),
                 "--out" => pending = Some('o'),
-                other => panic!(
-                    "unknown arg {other:?} (usage: --port P --pid N --secs N --interval-ms MS \
-                     --label L --token T --concurrency C --out PATH)"
-                ),
+                // cargo bench forwards harness flags (e.g. --bench) into the
+                // argv of harness=false bench targets — ignore unknown flags
+                // loudly instead of failing the run.
+                other => eprintln!("[rss_capture] ignored argv {other:?}"),
             },
         }
     }

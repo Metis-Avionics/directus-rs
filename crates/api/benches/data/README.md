@@ -11,7 +11,8 @@ a stale artifact paired with a changed engine is a review failure, not a fact.
 
 ### e2e-plain.json
 `cargo bench -p directus_api --bench e2e -- --secs 12 --concurrency 8 --out
-crates/api/benches/data/e2e-plain.json` — the plain, shipped router served
+benches/data/e2e-plain.json` (cargo runs harness=false bench binaries with the
+PACKAGE dir as cwd — paths in --out are relative to crates/api) — the plain, shipped router served
 in-process (default features, console ON) on an ephemeral socket, driven by the
 raw-hyper 56-shape load driver (`../benches/loadgen.rs`). sqlite in-memory,
 shadow-selftest seed. This is the HEADLINE req/s figure for the read rung.

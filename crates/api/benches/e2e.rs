@@ -54,9 +54,10 @@ fn parse_args(args: &[String]) -> Args {
                 "--secs" => pending = Some('s'),
                 "--concurrency" => pending = Some('c'),
                 "--out" => pending = Some('o'),
-                other => {
-                    panic!("unknown arg {other:?} (usage: --secs N --concurrency C --out PATH)")
-                }
+                // cargo bench forwards harness flags (e.g. --bench) into the
+                // argv of harness=false bench targets — ignore unknown flags
+                // instead of failing the run.
+                other => eprintln!("[e2e] ignored argv {other:?}"),
             },
         }
     }

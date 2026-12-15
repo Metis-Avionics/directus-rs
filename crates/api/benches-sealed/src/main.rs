@@ -64,10 +64,9 @@ fn parse_args(args: &[String]) -> Args {
                 "--secs" => pending = Some('s'),
                 "--concurrency" => pending = Some('c'),
                 "--out" => pending = Some('o'),
-                other => panic!(
-                    "unknown arg {other:?} (usage: --mode plain|sealed|sealed-fabric \
-                     --secs N --concurrency C --out PATH)"
-                ),
+                // cargo run does not inject flags, but stay posture-identical
+                // with the other harnesses: ignore unknown flags loudly.
+                other => eprintln!("[sealed-bench] ignored argv {other:?}"),
             },
         }
     }
