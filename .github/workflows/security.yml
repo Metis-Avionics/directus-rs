@@ -121,14 +121,21 @@ jobs:
           fi
           echo "scan-target answered /server/ping: $(curl -fsS "$SCAN_TARGET_URL/server/ping")"
 
-      - name: Assert the published state artifacts
+      - name: Assert the published state artifacts (loud: -x + dumps)
         run: |
+          set -x
+          ls -la target/ 2>/dev/null || true
           test -f target/scan-target.state.json
           jq -e '.url == "http://127.0.0.1:8057"' target/scan-target.state.json
           jq -e '.token | length > 40' target/scan-target.state.json
           jq -e '.fixture_secret_committed == true' target/scan-target.state.json
           test -f target/scan-target.endpoints.json
           jq -e '.endpoints | length >= 30' target/scan-target.endpoints.json
+          if [ "${{ steps.scan-target.outcome || 'unknown' }}" != "success" ]; then
+            echo "::notice::boot-step outcome for triage:"
+            cat target/scan-target.state.json 2>/dev/null || true
+            cat target/scan-target.endpoints.json 2>/dev/null || true
+          fi
 
       # The boot window is bounded by scan-target itself (--secs 60): it exits
       # on its own, killing the api child and removing the throwaway tmpdir —
