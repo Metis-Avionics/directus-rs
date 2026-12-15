@@ -10,7 +10,7 @@ env:
 
 jobs:
   gate:
-    name: fmt + clippy + test + deny
+    name: cargo xtask ci (fmt + clippy + test + deny + loom-compile + contract + policy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,17 +23,11 @@ jobs:
       - name: Cache cargo state
         uses: Swatinem/rust-cache@v2
 
-      - name: Format check
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (warnings are errors)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace
-
-      - name: Install cargo-deny
+      - name: cargo-deny binary
         uses: taiki-e/install-action@cargo-deny
 
-      - name: cargo deny
-        run: cargo deny check
+      - name: Run the seven-step program gate
+        run: cargo xtask ci
+
+      - name: Loom model run (cheap, deterministic)
+        run: cargo xtask ci --loom
