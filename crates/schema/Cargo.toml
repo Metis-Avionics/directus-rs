@@ -9,6 +9,13 @@ license.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+directus-cache = { workspace = true }
+directus-db = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+directus-db = { workspace = true }
 
 [lints]
 workspace = true

@@ -468,8 +468,12 @@ dependencies = [
 name = "directus-schema"
 version = "0.1.0"
 dependencies = [
+ "directus-cache",
+ "directus-db",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
