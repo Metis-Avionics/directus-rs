@@ -119,7 +119,7 @@ jobs:
             tail -40 "$RUNNER_TEMP/scan-target-boot.log" >&2 || true
             exit 1
           fi
-          echo "scan-target answered /server/ping: $(curl -fsS "$SCAN_TARGET_URL/server/ping")"
+          echo "scan-target answered /server/ping: $(curl -fsS "$SCAN_TARGET_URL/server/ping" || echo ping-echo-raced)"
 
       - name: Assert the published state artifacts (loud -x + dumps)
         run: |
@@ -265,9 +265,25 @@ jobs:
             exit 1
           fi
 
-      - name: Read the minted fixture token from the boot state
+      - name: Read the minted fixture token (grace window + loud diagnostics)
         run: |
+          set -x
+          # Grace: the server answered ping, but the state write can land a beat
+          # later on a cold runner — poll briefly instead of assuming, and if it
+          # never appears, dump everything needed to locate where the writer put it.
+          found=""
+          for i in $(seq 1 20); do
+            if [ -f target/scan-target.state.json ]; then found=1; break; fi
+            sleep 0.5
+          done
+          if [ -z "$found" ]; then
+            echo "::error::state file missing 10s after pong — locating the writer:" >&2
+            ls -la target/ 2>/dev/null || true
+            find /home/runner/work -name 'scan-target.state.json' -o -name 'scan-target.endpoints.json' 2>/dev/null | head -5 || true
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" 2>/dev/null || true
+          fi
           test -f target/scan-target.state.json
+          jq -e '.token | length > 40' target/scan-target.state.json
           echo "SCAN_TARGET_TOKEN=$(jq -r .token target/scan-target.state.json)" >> "$GITHUB_ENV"
 
       - name: ZAP full scan (active — attacks the throwaway target)
@@ -352,9 +368,25 @@ jobs:
             exit 1
           fi
 
-      - name: Read the minted fixture token from the boot state
+      - name: Read the minted fixture token (grace window + loud diagnostics)
         run: |
+          set -x
+          # Grace: the server answered ping, but the state write can land a beat
+          # later on a cold runner — poll briefly instead of assuming, and if it
+          # never appears, dump everything needed to locate where the writer put it.
+          found=""
+          for i in $(seq 1 20); do
+            if [ -f target/scan-target.state.json ]; then found=1; break; fi
+            sleep 0.5
+          done
+          if [ -z "$found" ]; then
+            echo "::error::state file missing 10s after pong — locating the writer:" >&2
+            ls -la target/ 2>/dev/null || true
+            find /home/runner/work -name 'scan-target.state.json' -o -name 'scan-target.endpoints.json' 2>/dev/null | head -5 || true
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" 2>/dev/null || true
+          fi
           test -f target/scan-target.state.json
+          jq -e '.token | length > 40' target/scan-target.state.json
           echo "SCAN_TARGET_TOKEN=$(jq -r .token target/scan-target.state.json)" >> "$GITHUB_ENV"
 
       - name: Install pinned nuclei binary (sha256-verified)
@@ -468,9 +500,25 @@ jobs:
             exit 1
           fi
 
-      - name: Read the minted fixture token from the boot state
+      - name: Read the minted fixture token (grace window + loud diagnostics)
         run: |
+          set -x
+          # Grace: the server answered ping, but the state write can land a beat
+          # later on a cold runner — poll briefly instead of assuming, and if it
+          # never appears, dump everything needed to locate where the writer put it.
+          found=""
+          for i in $(seq 1 20); do
+            if [ -f target/scan-target.state.json ]; then found=1; break; fi
+            sleep 0.5
+          done
+          if [ -z "$found" ]; then
+            echo "::error::state file missing 10s after pong — locating the writer:" >&2
+            ls -la target/ 2>/dev/null || true
+            find /home/runner/work -name 'scan-target.state.json' -o -name 'scan-target.endpoints.json' 2>/dev/null | head -5 || true
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" 2>/dev/null || true
+          fi
           test -f target/scan-target.state.json
+          jq -e '.token | length > 40' target/scan-target.state.json
           echo "SCAN_TARGET_TOKEN=$(jq -r .token target/scan-target.state.json)" >> "$GITHUB_ENV"
 
       - name: Install pinned sqlmap ($SQLMAP_VERSION)
