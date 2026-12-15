@@ -75,10 +75,28 @@ Capture checklist (fork-verify before M1 implementation):
 - [ ] `ms()` rounding edge cases (exact fork `ms` library version pinned in
       `package.json`) vs `fmt_ms_short/long`
 - [ ] `/server/info` value defaults (settings table seeds) for golden capture
-- [ ] sort direction/null-placement suffix spellings (`:asc`, `:desc`, nulls-first/last)
-      accepted by the fork's `apply-query`
-- [ ] mssql/oracle placeholder rendering in captured generated SQL
-- [ ] filter operator set as accepted by the fork (`packages/utils` `apply-query`)
+- [x] sort direction/null-placement suffix spellings: fork `apply-sort` accepts
+      plain `-field` strings only in the M1 captured shapes; `:asc/:desc`
+      suffixes NOT exercised by the capture matrix (verify at their feature)
+- [ ] mssql/oracle placeholder rendering in captured generated SQL (M2+ rungs)
+- [x] filter operator set captured live against the fork: the full scalar family
+      (_eq/_neq/_gt/_gte/_lt/_lte/_in/_nin/_between/_between/_null/_nnull/
+      _empty/_nempty/_contains/_ncontains/_icontains/_starts_with/…), plus the
+      relational m2o path filter — all byte-matched by the shadow selftest
+
+## 6. M1 items-read self-evidence (shadow_selftest)
+
+`crates/api/tests/shadow_selftest.rs` replays the canonical request matrix
+(56 captures from the live fork on :8061, fixture parity-seed.py shape) against
+the Rust api in-process: status+body byte-match with ONE normalization —
+dev-mode `extensions.stack` stripped (the fork captures run `pnpm dev`; the Rust
+binary emits the production envelope both sides). Goldens:
+`crates/api/tests/goldens/matrix.json` (re-record with `RS_WRITE_GOLDENS=1`).
+The aggregate crash quirk is MODE-FLAGGED per the 2026-12-15 orchestrator
+directive: `ReplicateForkBytes` (default) vs `CorrectAggregate` behind
+`parity.crash_replication`; both asserted per fixture with the mode named
+(`expect: crash-bytes | correct-aggregate`). Soak: `RS_SOAK=1` battery asserts
+identical output hashes across 25 passes.
 
 ## 5. Environment
 
