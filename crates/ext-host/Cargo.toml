@@ -17,15 +17,16 @@ directus-agents = { workspace = true }
 directus-store = { workspace = true }
 # Workers seam (the directus:workers platform SDK): sealed job envelopes over
 # the daf-messaging worker substrate (JobTopic::Flow/Schedule lanes, DedupeKey,
-# JobEnvelope::seal). Path dep with exact pin — crates.io max stable (0.3.1) is
-# behind the theDAF line (0.3.4); recorded for the post-publish registry flip.
+# JobEnvelope::seal). Git+rev dep with exact pin — crates.io max stable
+# (0.3.1) is still behind the theDAF line (0.3.4); recorded for the
+# post-publish registry flip.
 daf-messaging = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
 # The keyring type for the workers seam (Arc<Keyring> seal authority) —
-# same publishing line as daf-messaging (crates.io max stable behind the
-# local 0.3.4) — same path+exact-pin posture, same post-publish flip row.
+# same publishing line as daf-messaging (crates.io max stable still behind
+# the 0.3.4 line) — same git+exact-pin posture, same post-publish flip row.
 daf-crypto = { workspace = true }
 # Object-safe async worker impls (the daf-messaging Worker contract).
 async-trait = { workspace = true }

@@ -56,21 +56,27 @@ fn deno_core_pin_and_optional_edge_agree() {
     );
 }
 
-/// daf-messaging: the path dep with the exact pin and the recorded
+/// daf-messaging: the git+rev dep with the exact pin and the recorded
 /// post-publish flip (crates.io max stable 0.3.1 < theDAF line 0.3.4).
 #[test]
-fn daf_messaging_path_pin_and_flip_row() {
+fn daf_messaging_git_pin_and_flip_row() {
     let workspace = workspace_manifest();
     let messaging = &workspace["workspace"]["dependencies"]["daf-messaging"];
     assert_eq!(
         messaging["version"].as_str().expect("version"),
         "=0.3.4",
-        "the exact pin rides the path dep (flip row: CONTRACT [platform])"
+        "the exact pin rides the git dep (flip row: CONTRACT [platform])"
     );
-    let path = messaging["path"].as_str().expect("path");
+    let git = messaging["git"].as_str().expect("git source");
     assert!(
-        path.ends_with("/theDAF/crates/daf-messaging"),
-        "path dep line: {path}"
+        git.ends_with("Metis-Avionics/theDAF.git"),
+        "the pinned platform source carries the org scope: {git}"
+    );
+    let rev = messaging["rev"].as_str().expect("rev");
+    assert_eq!(
+        rev.len(),
+        40,
+        "a full-commit pin (determinism over freshness, [watching]-style)"
     );
 
     let contract = contract();

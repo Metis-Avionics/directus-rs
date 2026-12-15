@@ -1037,6 +1037,7 @@ dependencies = [
 [[package]]
 name = "daf-crypto"
 version = "0.3.4"
+source = "git+https://github.com/Metis-Avionics/theDAF.git?rev=97a9a7981fa51ecc8af41c0e36722488117dc523#97a9a7981fa51ecc8af41c0e36722488117dc523"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1051,6 +1052,7 @@ dependencies = [
 [[package]]
 name = "daf-messaging"
 version = "0.3.4"
+source = "git+https://github.com/Metis-Avionics/theDAF.git?rev=97a9a7981fa51ecc8af41c0e36722488117dc523#97a9a7981fa51ecc8af41c0e36722488117dc523"
 dependencies = [
  "async-trait",
  "daf-crypto",
@@ -1062,6 +1064,7 @@ dependencies = [
 [[package]]
 name = "daf-resilience"
 version = "0.1.0"
+source = "git+https://github.com/Metis-Avionics/theDAF.git?rev=97a9a7981fa51ecc8af41c0e36722488117dc523#97a9a7981fa51ecc8af41c0e36722488117dc523"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -6002,6 +6005,7 @@ dependencies = [
 [[package]]
 name = "thesix"
 version = "0.6.2"
+source = "git+https://github.com/Metis-Avionics/theSix.git?rev=7279d6226dbde1a9664dc5e855c1d507b78a3fb3#7279d6226dbde1a9664dc5e855c1d507b78a3fb3"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",

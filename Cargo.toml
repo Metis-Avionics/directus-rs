@@ -143,10 +143,13 @@ deno_core = { version = "=0.414.0", default-features = false, features = ["v8", 
 deno_error = "=0.7.1"
 async-trait = "=0.1.92"
 # daf-messaging / daf-crypto (platform SDK deps): crates.io max stable 0.3.1
-# is behind the theDAF 0.3.4 line — path+exact-pin until the batch publishes
-# (post-publish flip row in ext-host CONTRACT.toml [platform]).
-daf-messaging = { path = "/home/mint/theDAF/crates/daf-messaging", version = "=0.3.4" }
-daf-crypto = { path = "/home/mint/theDAF/crates/daf-crypto", version = "=0.3.4" }
+# is behind the theDAF 0.3.4 line — git+rev exact-pin until the batch publishes
+# (post-publish flip row in ext-host CONTRACT.toml [platform]). The git source
+# replaces the former sibling path dep (…/theDAF/…), which only resolved where
+# both repos sit side-by-side: CI and every foreign clone died at workspace
+# manifest load (runs 49587057168, 49615654484).
+daf-messaging = { git = "https://github.com/Metis-Avionics/theDAF.git", rev = "97a9a7981fa51ecc8af41c0e36722488117dc523", version = "=0.3.4" }
+daf-crypto = { git = "https://github.com/Metis-Avionics/theDAF.git", rev = "97a9a7981fa51ecc8af41c0e36722488117dc523", version = "=0.3.4" }
 # ── flows `exec` op engine (doctrine Q7=B) ────────────────────────
 rquickjs = { version = "=0.15.0", features = ["futures"] }
 # ── Track C console (crates/web) ─────────────────────────────────
@@ -163,12 +166,12 @@ dioxus-fullstack = { version = "=0.7.10", default-features = false }
 # enabled (default-feature off; Annotations timestamps ride M4).
 rmcp = { version = "=3.15.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 # ── daf-resilience (MCP rate-limit seam) ─────────────────────────
-# The platform resilience authority (theDAF). Path+exact-pin until the
+# The platform resilience authority (theDAF). Git+rev exact-pin until the
 # daf-* batch publishes (same convention as daf-messaging/daf-crypto above —
 # the post-publish flip row updates this line). `token-bucket` is the
 # feature-gated FIXED-WINDOW limiter that reproduces the fork's
 # rate-limiter-flexible semantics (probed mapping: theDAF.toml [resilience]).
-daf-resilience = { path = "/home/mint/theDAF/crates/daf-resilience", version = "=0.1.0", features = ["token-bucket"] }
+daf-resilience = { git = "https://github.com/Metis-Avionics/theDAF.git", rev = "97a9a7981fa51ecc8af41c0e36722488117dc523", version = "=0.1.0", features = ["token-bucket"] }
 # ── GitHub Pages artifact task (xtask `pages`) ───────────────────
 # Markdown → static HTML renderer for the public-identity Pages site
 # (COMPATIBILITY.md + quirk ledger + README architecture summary). Verified
@@ -180,4 +183,18 @@ pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["h
 # axum 0.8.9 (=1.6.0); pinned explicitly so the mcp crate declares the types
 # it uses by name.
 http = "=1.6.0"
+
+# ── theDAF-internal thesix member → the pinned theSix source ──────
+# The six-tier cache authority on the theDAF 0.3.4 line is still resolved
+# INSIDE the theDAF checkout as a sibling path (../theSix) — a member OF the
+# theDAF git source, so the consumer [patch] table targets that source and
+# repoints the member at the pinned theSix line the local sibling posture
+# rode (7279d62, =0.6.2 — theDAF's declared thesix spec verbatim). NOTE:
+# feature selection rides the theDAF row (default-features off + pqc) —
+# patch entries don't accept feature keys, so none are declared here. No
+# direct consumer edge here; it exists only inside the theDAF source's
+# build graph, and dies with post_publish_flip (ext-host CONTRACT.toml
+# [platform]).
+[patch."https://github.com/Metis-Avionics/theDAF"]
+thesix = { git = "https://github.com/Metis-Avionics/theSix.git", rev = "7279d6226dbde1a9664dc5e855c1d507b78a3fb3", version = "=0.6.2" }
 

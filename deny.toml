@@ -39,3 +39,7 @@ wildcards = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The pinned platform-sdk sources (the daf-* git+rev rows in the workspace
+# manifest — ext-host CONTRACT.toml [platform]): org-hosted git sources are
+# the only git source class allowed.
+allow-org.github = ["Metis-Avionics"]
