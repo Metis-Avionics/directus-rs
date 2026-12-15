@@ -10,6 +10,11 @@ publish = false
 [dependencies]
 # living.toml policy gate (Rust port of the program's xtask_validate.py).
 toml.workspace = true
+# `pages`: the GitHub Pages static-site generator renders COMPATIBILITY.md +
+# the quirk ledger + the README architecture summary with the crate's pinned
+# pure-Rust markdown renderer (workspace `pulldown-cmark` pin, default
+# featureless — html renderer, no client code anywhere).
+pulldown-cmark.workspace = true
 # scan-target: throwaway seeded sqlite via the SAME fixture APIs the selftest
 # uses (Db::connect + Sql::raw + execute_in_transaction; never network
 # mutation) and the fork-shaped session JWT mint (sign_access_jwt). All

@@ -77,6 +77,9 @@ enum Task {
     /// directus_api on `127.0.0.1:<port>` against a fixture-seeded sqlite,
     /// bounded hold, cleanup on every exit path.
     ScanTarget,
+    /// Render the GitHub Pages static site (README architecture summary,
+    /// COMPATIBILITY.md + quirk ledger, Track C M5 checklist progress).
+    Pages,
     /// Emit the live attack-surface interchange (mitred.interchange.v1):
     /// open a sqlx pool DIRECTLY against the scan target's seeded sqlite
     /// (crates/schema registry introspection reads a live DB — no api boot),
@@ -106,6 +109,7 @@ impl Task {
                 "soak" if named.is_none() => named = Some(Self::Soak),
                 "scan-target" if named.is_none() => named = Some(Self::ScanTarget),
                 "emit-interchange" if named.is_none() => named = Some(Self::EmitInterchange),
+                "pages" if named.is_none() => named = Some(Self::Pages),
                 "--loom" => options.loom = true,
                 "--fast" => options.fast = true,
                 "--keep-alive" => options.keep_alive = true,
@@ -114,6 +118,7 @@ impl Task {
                 "--binary" => options.binary_pending = true,
                 "--db" => options.db_pending = true,
                 "--out" => options.out_pending = true,
+                "--out-pages" => options.out_pending_pages = true,
                 "--base-url" => options.base_url_pending = true,
                 "--generated-by" => options.generated_by_pending = true,
                 other => {
@@ -161,6 +166,12 @@ impl Task {
                         }
                         options.emit_generated_by = Some(other.to_owned());
                         options.generated_by_pending = false;
+                    } else if options.out_pending_pages {
+                        if other.starts_with('-') {
+                            return Err(format!("--out-pages expects a path before {other:?}"));
+                        }
+                        options.pages_out = Some(other.to_owned());
+                        options.out_pending_pages = false;
                     } else {
                         return Err(format!("unknown task or flag: {other}"));
                     }
@@ -176,7 +187,10 @@ impl Task {
             || options.base_url_pending
             || options.generated_by_pending
         {
-            return Err("a trailing --secs/--port/--binary/--db/--out/--base-url/--generated-by has no value".to_owned());
+            return Err(
+            "a trailing --secs/--port/--binary/--db/--out/--out-pages/--base-url/--generated-by has no value"
+                .to_owned(),
+        );
         }
         if options.fast && task != Self::Ci {
             return Err("--fast is a scope of the ci gate (the pre-commit lane)".to_owned());
@@ -229,7 +243,9 @@ impl Task {
             // `scan-target` boots + owns the api child (tasks/scan_target.rs);
             // `emit-interchange` opens the pool directly (tasks/emit_interchange.rs).
             Self::Ci => ("ci", &[]),
-            Self::Policy | Self::Soak | Self::ScanTarget | Self::EmitInterchange => ("", &[]),
+            Self::Policy | Self::Soak | Self::ScanTarget | Self::EmitInterchange | Self::Pages => {
+                ("", &[])
+            }
             Self::Check => ("check", &["check", "--workspace", "--all-targets"]),
         }
     }
@@ -270,13 +286,24 @@ struct Options {
     /// (`None` → `EMIT_INTERCHANGE_BASE_URL` env → the documented target).
     emit_base_url: Option<String>,
     base_url_pending: bool,
+    /// pages: `--out PATH` — artifact destination
+    /// (`None` → `target/pages-site`).
+    pages_out: Option<String>,
+    out_pending_pages: bool,
     /// emit-interchange: `--generated-by STR` — the document's run identity
     /// (`None` → the fixture golden's identity, the graduation default).
     emit_generated_by: Option<String>,
     generated_by_pending: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]|emit-interchange --db PATH [--out PATH] [--base-url URL] [--generated-by STR]>";
+const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom-compile|contract|policy|pages [--out-pages PATH]|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]|emit-interchange --db PATH [--out PATH] [--base-url URL] [--generated-by STR]>";
+
+impl Options {
+    /// The pages artifact destination override (`--out-pages PATH`).
+    fn pages_out(&self) -> Option<&str> {
+        self.pages_out.as_deref()
+    }
+}
 
 fn cargo_command() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo")))
@@ -472,6 +499,7 @@ fn run(task: Task, options: &Options) -> bool {
             Task::Soak => run_soak(options),
             Task::ScanTarget => tasks::scan_target::run(options, &workspace_root()),
             Task::EmitInterchange => tasks::emit_interchange::run(options, &workspace_root()),
+            Task::Pages => tasks::pages::run(options.pages_out(), &workspace_root()),
             _ => execute(task, args),
         };
     }
@@ -548,6 +576,7 @@ mod tests {
             (&["ci"][..], Task::Ci),
             (&["soak"][..], Task::Soak),
             (&["emit-interchange"][..], Task::EmitInterchange),
+            (&["pages"][..], Task::Pages),
         ];
         for (raw, expected) in pairs {
             assert_eq!(
@@ -617,6 +646,7 @@ mod tests {
             Task::Soak,
             Task::ScanTarget,
             Task::EmitInterchange,
+            Task::Pages,
         ] {
             assert_eq!(task.cargo_args().1, &[] as &[&str], "{task:?}");
         }

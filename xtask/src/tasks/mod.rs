@@ -7,4 +7,5 @@
 //! AGENTS.md and living.toml).
 
 pub mod emit_interchange;
+pub mod pages;
 pub mod scan_target;

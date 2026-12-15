@@ -1,0 +1,48 @@
+[package]
+name = "directus-mcp"
+description = "MCP parity lane: the fork's /mcp tool surface mirrored onto rmcp, tools through the permission-gated DataAccess seam."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Protocol authority for the parity lane (workspace pin =3.15.0; see the
+# workspace comment for the version verification and the body-generic tower
+# service that nests into the workspace's single axum instance).
+rmcp = { workspace = true }
+
+# Router seam: crates/mcp::router() returns this exact axum type; the api
+# crate merges it (server.rs merge_mcp) under the fork's `MCP_ENABLED`
+# mount rule. One axum instance workspace-wide (=0.8.9).
+axum = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+http = { workspace = true }
+
+# The data invariant: tool code reaches data ONLY through `directus-store`'s
+# DataAccess repositories behind the permission gate.
+directus-core = { workspace = true }
+directus-store = { workspace = true }
+directus-permissions = { workspace = true }
+# Token/accountability resolution for the transport (verify_token over the
+# directus database — the same resolution the api's auth layer performs; the
+# fork's MCP controller sits behind `app.use(authenticate)` too).
+directus-auth = { workspace = true }
+directus-db = { workspace = true }
+
+# Rate-limit seam: the FIXED-WINDOW TokenBucket (daf-resilience, token-bucket
+# feature) reproducing the fork's rate-limiter-flexible semantics.
+daf-resilience = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# CONTRACT.toml is parsed at test time (compile-time-embedded bytes) to pin
+# the machine-checked rows; the workspace `toml` pin (parse + serde) is the
+# one authority.
+toml = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }

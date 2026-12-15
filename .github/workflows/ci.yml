@@ -31,3 +31,49 @@ jobs:
 
       - name: Loom model run (cheap, deterministic)
         run: cargo xtask ci --loom
+
+  # Public identity (governance: metis-program living.toml — "PUBLIC
+  # IDENTITY = GitHub Pages"): render the STATIC Pages site from repo docs
+  # (README architecture summary, COMPATIBILITY.md + quirk ledger, living.toml
+  # Track C M5 checklist progress). No new workflow — this job lives in the
+  # CI file; the artifact builds on every run, the gh-pages branch publishes
+  # on main pushes only. Repo setting (one flip, orchestrator): Settings →
+  # Pages → "Deploy from a branch" → branch `gh-pages`, path `/ (root)`.
+  # The site is static: no JavaScript, no client code, no branding beyond
+  # the MIT notice and a nominative Directus reference.
+  pages:
+    name: pages artifacts (static site from repo docs; publishes on main)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain (1.99.0)
+        uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Render the static Pages site
+        run: cargo run -q -p xtask -- pages --out-pages target/pages-site
+
+      - name: Upload pages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-site
+          path: target/pages-site
+
+      - name: Publish to gh-pages (main pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          cp -a target/pages-site "${RUNNER_TEMP}/pages-site"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan gh-pages
+          git rm -rf --cached . -q
+          git clean -fdq
+          cp -a "${RUNNER_TEMP}/pages-site/." .
+          git add -A
+          git commit -m "pages: publish ${GITHUB_SHA}"
+          git push -f origin gh-pages

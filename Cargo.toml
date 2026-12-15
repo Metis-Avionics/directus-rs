@@ -16,6 +16,7 @@ members = [
     "crates/flows",
     "crates/xtest",
     "crates/web",
+    "crates/mcp",
     "tests/web/e2e",
     "xtask",
     "testkit",
@@ -52,9 +53,10 @@ directus-flows = { path = "crates/flows", version = "0.1.0" }
 directus-web = { path = "crates/web", version = "0.1.0" }
 directus-testkit = { path = "testkit", version = "0.1.0" }
 directus-xtest = { path = "crates/xtest", version = "0.1.0" }
+directus-mcp = { path = "crates/mcp", version = "0.1.0" }
 
 # ── external, exact pins (convention: see AGENTS.md) ─────────────
-tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time"] }
 axum = { version = "=0.8.9", features = ["macros"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 # preserve_order keeps JSON object insertion order, which the wire parity work
@@ -101,6 +103,14 @@ rig-core = "=0.48.0-rc.2"
 # at trust boundaries, loom behind the loom-tests cfg feature.
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 loom = { version = "=0.7.3" }
+# ── M4 auth LOGIN side (crates/auth/login.rs) ─────────────────────
+# RustCrypto argon2 — password verification in the fork's PHC format
+# (`$argon2id$v=19$m=65536,t=3,p=4$…`, the node-argon2@0.44 defaults the fork's
+# users were hashed with). Verify-only: the salt/m/t/p parameters ride the
+# PHC string of each stored hash. Transitive pins already at the lock's exact
+# versions: password-hash 0.5.0, blake2 0.10.6, base64ct 1.8.3,
+# rand_core 0.6.4, digest 0.10.7, cpufeatures 0.2.17.
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 # Dev-only integration glue (tower Server util used in the api harness).
 tower = { version = "=0.5.3", features = ["util"] }
 # ── M4 extension host (crates/ext-host) ───────────────────────────
@@ -123,4 +133,30 @@ rquickjs = { version = "=0.15.0", features = ["futures"] }
 # fullstack server mode; the axum 0.8.9 unification is the router-merge seam.
 dioxus = { version = "=0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "document", "warnings", "router", "fullstack", "server"] }
 dioxus-fullstack = { version = "=0.7.10", default-features = false }
+# ── MCP parity lane (crates/mcp) ─────────────────────────────────
+# Official Rust SDK for the Model Context Protocol. Version verified against
+# crates.io at stage time (max stable 3.15.0, rust_version 1.88, edition 2024,
+# license Apache-2.0). The `transport-streamable-http-server` tower service is
+# body-generic (http_body::Body), so it nests into THIS workspace's axum
+# =0.8.9 Router without a second axum instance. chrono is deliberately NOT
+# enabled (default-feature off; Annotations timestamps ride M4).
+rmcp = { version = "=3.15.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+# ── daf-resilience (MCP rate-limit seam) ─────────────────────────
+# The platform resilience authority (theDAF). Path+exact-pin until the
+# daf-* batch publishes (same convention as daf-messaging/daf-crypto above —
+# the post-publish flip row updates this line). `token-bucket` is the
+# feature-gated FIXED-WINDOW limiter that reproduces the fork's
+# rate-limiter-flexible semantics (probed mapping: theDAF.toml [resilience]).
+daf-resilience = { path = "/home/mint/theDAF/crates/daf-resilience", version = "=0.1.0", features = ["token-bucket"] }
+# ── GitHub Pages artifact task (xtask `pages`) ───────────────────
+# Markdown → static HTML renderer for the public-identity Pages site
+# (COMPATIBILITY.md + quirk ledger + README architecture summary). Verified
+# against crates.io at stage time (max stable 0.13.6, rust_version 1.71).
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
+# ── http types for the MCP lane ──────────────────────────────────
+# `http::request::Parts` is what rmcp injects into RequestContext extensions
+# (tool mode query / accountability reads). Already resolved in the lock via
+# axum 0.8.9 (=1.6.0); pinned explicitly so the mcp crate declares the types
+# it uses by name.
+http = "=1.6.0"
 

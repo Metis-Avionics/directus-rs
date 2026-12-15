@@ -1,0 +1,72 @@
+# directus-mcp — CONTRACT.toml (machine-checked rows; tests/contract.rs reads this file)
+
+# ── doctrine ─────────────────────────────────────────────────────
+[doctrine]
+# The extension doctrine (user 2026-12-15): MCP = parity-only lane; the
+# native daf-agents surface is the primary agentic transport. This crate
+# exists to mirror the fork's MCP wire surface, never to invent on it.
+role = "parity-only-lane"
+primary_agentic_surface = "daf-agents (crates/agents, native)"
+
+[consumer]
+# The SAME invariant the agents hold: tool code reaches data ONLY through
+# directus-store's DataAccess repositories behind the permission gate.
+data_rule = "tools-call-DataAccess-only"
+machine_check = "tests/contract.rs (#data_access_is_the_only_tool_data_path)"
+storage_clients = "none"
+
+# ── fork route inventory (api/src/controllers/mcp + app.ts) ──────
+[routes]
+scope = "/mcp"
+methods = "GET+POST"
+mount_guard_env = "MCP_ENABLED"
+settings_gate = "mcp_enabled (settings table read arrives M4 — env scaffold today)"
+unauthorized = "401 + WWW-Authenticate: Bearer resource_metadata=… scope=mcp:access (RFC 6750/9728)"
+method_restrict = "405 Allow: POST for non-POST, 405 for non-JSON Accept"
+rate_limit_seam = "daf-resilience TokenBucket (fixed window, fork mapping)"
+oauth_lane = "scaffold seam — scope mcp:access / audience PUBLIC_URL/mcp / header-only transport; M4 login endpoint lands it"
+discovery = "/.well-known/oauth-protected-resource + /oauth-authorization-server (fork-side; Rust mirror planned M4)"
+admin_clients = "/mcp-oauth/clients (fork-side admin CRUD; Rust mirror planned M4)"
+
+[routes.tool_count]
+fork_legacy = 12
+scaffold_legacy = 12
+fork_registry_root = 3
+scaffold_registry_root = 3
+
+[routes.protocol]
+sdk = "rmcp 3.15.0 (workspace pin)"
+transport = "StreamableHttpService, stateless (NeverSessionManager, json_response)"
+deviation = "fork speaks JSON-RPC over a simplified single-POST transport with notifications → 202; rmcp is spec-conformant. Byte-parity of the MCP wire shape is the M4 MCP-row gate, not this scaffold."
+
+# ── pin mirrors (machine-checked against workspace Cargo.toml) ───
+[pins.rmcp]
+crate = "rmcp"
+version = "=3.15.0"
+
+[pins.daf-resilience]
+crate = "daf-resilience"
+version = "=0.1.0"
+feature = "token-bucket"
+
+# ── gates carried from the fork's ToolRegistry ───────────────────
+[gates.admin]
+message = "You must be an admin to access this tool"
+fork_ref = "api/src/ai/mcp/server.ts (legacy CallToolRequestSchema handler)"
+
+[gates.deletes]
+rule = "allowDeletes === false && args.action === 'delete' → loud refusal"
+fork_ref = "api/src/ai/tools/registry.ts (#executeTool)"
+
+[gates.system_prompt]
+rule = "systemPromptEnabled === false → the system-prompt tool does not exist in the toolset"
+fork_ref = "api/src/ai/mcp/server.ts (call_tool legacy branch)"
+
+[gates.prompts]
+rule = "A prompts collection must be set in settings"
+fork_ref = "api/src/ai/mcp/server.ts (ListPromptsRequestSchema)"
+
+# ── honest deviations recorded before they ship ──────────────────
+[deviations.legacy_instructions]
+fork = "legacy mode renders tool.instructions (prompt.md) as the description"
+scaffold = "descriptions only; prompt.md extraction is a planned M4 schema-surface row"

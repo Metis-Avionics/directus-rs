@@ -45,9 +45,10 @@ method (`blackbox` suite, shadow-diff harness, golden capture) in
 | `crates/cache` | Six-tier sealed cache seam + generation rebind | documented seam |
 | `crates/store` | `DataAccess` / `CasRepository` (daf-repository semantics) | documented seam |
 | `crates/agents` | rig-based tool trait + NoopAgent valve | scaffold |
+| `crates/mcp` | MCP parity lane (rmcp =3.15.0): the fork's `/mcp` tool table on the workspace's own axum router — TokenBucket rate limit, static-token auth + OAuth seam, tools through the permission-gated `DataAccess` seam (MCP = parity-only lane; native daf-agents is primary) | scaffold (tools = loud valves until store wiring) |
 | `crates/router` | Governor rung ladder + `NotImplemented` valve dispatch | ready for M1 |
 | `crates/api` | axum binary: `/server/ping`, `/server/info`, error wire contract, middleware wiring point | ready for M1 |
-| `xtask` | `cargo xtask ci` (fmt + clippy + test gate) | ready |
+| `xtask` | `cargo xtask ci` (fmt + clippy + test gate); `pages` renders the static GitHub-Public-Identity site (README + COMPATIBILITY + quirk ledger + Track C M5 progress — no JS) | ready |
 | `testkit` | Fault-injection stub, dev-only | ready |
 
 ## Platform integration (pending wave — do NOT add these path deps yet)

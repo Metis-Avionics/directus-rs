@@ -22,6 +22,7 @@ directus-permissions = { workspace = true }
 directus-query = { workspace = true }
 directus-schema = { workspace = true }
 directus-web = { workspace = true, optional = true }
+directus-mcp = { workspace = true, optional = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -40,7 +41,12 @@ loom-tests = []
 # ROUTE_NOT_FOUND fallback — fork-exact bytes, zero new routes) or serves the
 # console from a separate host (docs/TRACK_C.md §9).
 console = ["dep:directus-web"]
-default = ["console"]
+# MCP parity lane (crates/mcp): the fork's /mcp route rides this process
+# under the fork's MCP_ENABLED mount rule. DEFAULT ON (dev posture serves
+# the lane); API-only builds compile the merge out with
+# --no-default-features and nothing changes below the seam.
+mcp = ["dep:directus-mcp"]
+default = ["console", "mcp"]
 
 [lints]
 workspace = true
