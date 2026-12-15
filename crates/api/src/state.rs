@@ -81,6 +81,21 @@ impl AppState {
                 // parity runs (`tls-none`), socket protocol otherwise.
                 format!("mysql://{user}:{password}@{host}:{port}/{db}")
             }
+            // oracle rung (`CONTRACT.toml [rung.oracle]`): the fork's knex-
+            // oracledb posture is `DB_HOST:DB_PORT/DB_DATABASE` as a TNS
+            // service-name connect string (`resolveConnectString` in knex
+            // lib/dialects/oracledb/index.js) with user/password credentials.
+            // The engine URL carries the same components; the runbook stack is
+            // 127.0.0.1:5104 service FREEPDB1 (gvenzl/oracle-free:23-slim).
+            directus_db::Dialect::Oracle => {
+                let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+                let port = std::env::var("DB_PORT").unwrap_or_else(|_| "1521".into());
+                let service = std::env::var("DB_DATABASE")
+                    .map_err(|_| "DB_DATABASE is required for oracledb".to_owned())?;
+                let user = std::env::var("DB_USER").unwrap_or_default();
+                let password = std::env::var("DB_PASSWORD").unwrap_or_default();
+                format!("oracle://{user}:{password}@{host}:{port}/{service}")
+            }
             other => {
                 return Err(format!(
                     "dialect {other} arrives with its rung (docs/PARITY_HARNESS.md §5)"

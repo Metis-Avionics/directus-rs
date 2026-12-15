@@ -41,6 +41,10 @@ loom-tests = []
 # console from a separate host (docs/TRACK_C.md §9).
 console = ["dep:directus-web"]
 default = ["console"]
+# oracle rung (CONTRACT.toml [rung.oracle]): chains the schema (→ db) TNS
+# feature so `--features oracle` enables the full variant chain; the state.rs
+# DB_CLIENT=oracledb env arm is dialect-vocabulary (Dialect enum, ungated).
+oracle = ["directus-schema/oracle"]
 
 [lints]
 workspace = true

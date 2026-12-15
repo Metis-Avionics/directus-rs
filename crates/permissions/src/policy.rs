@@ -8,6 +8,7 @@
 
 use crate::{Accountability, Variable};
 use directus_core::error::DirectusError;
+use directus_db::SqlDialect;
 use directus_db::{Db, DbError, RowMap};
 use serde_json::Value;
 
@@ -41,15 +42,39 @@ pub async fn fetch_policies(db: &Db, identity: &Accountability) -> Result<Vec<St
     //         filter = user ? { _or: [{user: {user}}, roleFilter] } : roleFilter
     // directus_access.role/user and directus_policies.id are uuid columns; the
     // text binds cast per dialect (cast_suffix — knex's untyped driver params).
+    // Identifiers quote per dialect (oracle rung: unquoted `user` case-folds
+    // to a USER function-word miss against the stored quoted-lowercase
+    // column; knex quotes every identifier on oracle — same posture as the
+    // fetchGlobalAccess queries in directus-auth).
     let role_cast = directus_db::cast_suffix(db.dialect(), "uuid");
     let user_cast = directus_db::cast_suffix(db.dialect(), "uuid");
+    let q = db.dialect();
+    let qid = |name: &str| q.quote_identifier(name);
+
     for role in &identity.roles {
-        let mut query = directus_db::Sql::raw(
-            "SELECT directus_policies.id AS policy_id, directus_policies.ip_access AS ip_access, \
-             directus_access.role AS role \
-             FROM directus_access LEFT JOIN directus_policies ON directus_policies.id = directus_access.policy \
-             WHERE directus_access.role = ",
-        );
+        let mut query = directus_db::Sql::raw(format!(
+            "SELECT {}.{} AS {}, {}.{} AS {}, \
+             {}.{} AS {} \
+             FROM {} LEFT JOIN {} ON {}.{} = {}.{} \
+             WHERE {}.{} = ",
+            qid("directus_policies"),
+            qid("id"),
+            qid("policy_id"),
+            qid("directus_policies"),
+            qid("ip_access"),
+            qid("ip_access"),
+            qid("directus_access"),
+            qid("role"),
+            qid("role"),
+            qid("directus_access"),
+            qid("directus_policies"),
+            qid("directus_policies"),
+            qid("id"),
+            qid("directus_access"),
+            qid("policy"),
+            qid("directus_access"),
+            qid("role"),
+        ));
         query.push_bind(serde_json::Value::String(role.clone()));
         query.text.push_str(&role_cast);
         rows.extend(db.fetch_rows(&query).await?);
@@ -58,23 +83,59 @@ pub async fn fetch_policies(db: &Db, identity: &Accountability) -> Result<Vec<St
     if identity.roles.is_empty() {
         // Public rows: both role and user unset.
         let public_rows = db
-            .fetch_rows(&directus_db::Sql::raw(
-                "SELECT directus_policies.id AS policy_id, directus_policies.ip_access AS ip_access, \
-                 directus_access.role AS role \
-                 FROM directus_access LEFT JOIN directus_policies ON directus_policies.id = directus_access.policy \
-                 WHERE directus_access.role IS NULL AND directus_access.user IS NULL",
-            ))
+            .fetch_rows(&directus_db::Sql::raw(format!(
+                "SELECT {}.{} AS {}, {}.{} AS {}, \
+                 {}.{} AS {} \
+                 FROM {} LEFT JOIN {} ON {}.{} = {}.{} \
+                 WHERE {}.{} IS NULL AND {}.{} IS NULL",
+                qid("directus_policies"),
+                qid("id"),
+                qid("policy_id"),
+                qid("directus_policies"),
+                qid("ip_access"),
+                qid("ip_access"),
+                qid("directus_access"),
+                qid("role"),
+                qid("role"),
+                qid("directus_access"),
+                qid("directus_policies"),
+                qid("directus_policies"),
+                qid("id"),
+                qid("directus_access"),
+                qid("policy"),
+                qid("directus_access"),
+                qid("role"),
+                qid("directus_access"),
+                qid("user"),
+            )))
             .await?;
         rows.extend(public_rows);
     }
 
     if let Some(user) = &identity.user {
-        let mut query = directus_db::Sql::raw(
-            "SELECT directus_policies.id AS policy_id, directus_policies.ip_access AS ip_access, \
-             directus_access.role AS role \
-             FROM directus_access LEFT JOIN directus_policies ON directus_policies.id = directus_access.policy \
-             WHERE directus_access.user = ",
-        );
+        let mut query = directus_db::Sql::raw(format!(
+            "SELECT {}.{} AS {}, {}.{} AS {}, \
+             {}.{} AS {} \
+             FROM {} LEFT JOIN {} ON {}.{} = {}.{} \
+             WHERE {}.{} = ",
+            qid("directus_policies"),
+            qid("id"),
+            qid("policy_id"),
+            qid("directus_policies"),
+            qid("ip_access"),
+            qid("ip_access"),
+            qid("directus_access"),
+            qid("role"),
+            qid("role"),
+            qid("directus_access"),
+            qid("directus_policies"),
+            qid("directus_policies"),
+            qid("id"),
+            qid("directus_access"),
+            qid("policy"),
+            qid("directus_access"),
+            qid("user"),
+        ));
         query.push_bind(serde_json::Value::String(user.clone()));
         query.text.push_str(&user_cast);
         rows.extend(db.fetch_rows(&query).await?);

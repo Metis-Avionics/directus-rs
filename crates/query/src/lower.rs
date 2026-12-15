@@ -227,8 +227,19 @@ impl Statement {
 
     /// Final assembly: `SELECT … FROM … [joins] [WHERE …] [GROUP BY …]
     /// [ORDER BY …] [LIMIT … OFFSET …]` with binds in marker order.
+    ///
+    /// oracle (knex-oracle `_surroundQueryWithLimitAndOffset` lowering — the
+    /// fork's ROWNUM duality, `node_modules/knex lib/dialects/oracle/query/
+    /// oracle-querycompiler.js`): limit-only (or zero-offset) wraps
+    /// `select * from (<inner>) where rownum <= ?`; an offset wraps
+    /// `select * from (select row_.*, ROWNUM rownum_ from (<inner>) row_
+    /// where rownum <= ?) where rownum_ > ?` with `endRow = offset + limit`
+    /// (offset-only rides the fork's `10000000000000` sentinel as the bound
+    /// endRow). The wrap binds ride AFTER the inner binds, exactly where
+    /// knex's late `_getValueOrParameterFromAttribute` calls bind them.
     pub fn into_sql(mut self) -> Sql {
         let debug = std::env::var("RS_DEBUG_SQL").is_ok();
+        let is_oracle = self.dialect == Dialect::Oracle;
         let mut sql = String::from("SELECT ");
         sql.push_str(&self.columns);
         sql.push_str(" FROM ");
@@ -258,6 +269,47 @@ impl Statement {
                     .collect::<Vec<_>>()
                     .join(", "),
             );
+        }
+
+        if is_oracle {
+            let has_limit = self.limit.is_some_and(|limit| limit >= 0);
+            let offset = match self.offset {
+                Some(offset) if offset > 0 => Some(offset),
+                // fork: `if (hasLimit && !offset)` — a zero/absent offset is
+                // javascript-falsy and rides the limit-only branch.
+                _ => None,
+            };
+
+            match (offset, self.limit, has_limit) {
+                // offset present: endRow = offset + limit[or the fork's
+                // offset-only sentinel]; two wrap binds after the inner set.
+                (Some(offset), _, _) => {
+                    let end_row = offset
+                        + self
+                            .limit
+                            .filter(|_| has_limit)
+                            .unwrap_or(10_000_000_000_000);
+                    sql = format!(
+                        "select * from (select row_.*, ROWNUM rownum_ from ({sql}) row_ where rownum <= ?) where rownum_ > ?"
+                    );
+                    binds.push(Value::Number(end_row.into()));
+                    binds.push(Value::Number(offset.into()));
+                }
+                // limit-only (zero offset): single rownum wrap.
+                (_, Some(limit), true) => {
+                    sql = format!("select * from ({sql}) where rownum <= ?");
+                    binds.push(Value::Number(limit.into()));
+                }
+                _ => {}
+            }
+
+            if debug {
+                eprintln!("SQL: {sql} | binds: {:?}", binds);
+            }
+
+            // Wrap binds ride after the inner (where) binds — text order ==
+            // bind order, the shared convention.
+            return Sql { text: sql, binds };
         }
 
         if let Some(limit) = self.limit {

@@ -14,6 +14,12 @@ directus-db = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+[features]
+# mssql-rung pattern (CONTRACT.toml [rung.oracle]): dialect introspection that
+# dispatches on the feature-gated `Db::Oracle` arm must compile with the
+# engine feature enabled; chained by the api crate's `oracle` feature.
+oracle = ["directus-db/oracle"]
+
 [dev-dependencies]
 directus-db = { workspace = true }
 toml = { workspace = true }

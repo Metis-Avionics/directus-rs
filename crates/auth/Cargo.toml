@@ -15,6 +15,10 @@ tokio = { workspace = true }
 [features]
 # Cross-boot selftest support (sign fork-shaped tokens for the fixture DB).
 loom-tests = []
+# oracle rung (CONTRACT.toml [rung.oracle]): chains the db TNS feature so the
+# auth cross-boot battery can boot an engine pool; the runtime verify.rs arms
+# are dialect-vocabulary (Dialect enum, ungated).
+oracle = ["directus-db/oracle"]
 
 [lints]
 workspace = true
