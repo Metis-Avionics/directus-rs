@@ -317,3 +317,64 @@ ends without an entry here is unfinished.
   ledger. Staged-diff check: zero `.unwrap()` adds in `src/` paths; the only
   remaining unwrap adds are under `tests/` paths (the hook's path exemption).
   The orchestrator completes the merge commit.
+
+## Session PG-RUNG-postgres-conformance (2026-12-15, agent: POSTGRES-RUNG)
+
+First rung of the dialect ladder (PARITY_HARNESS.md §5): the merged M1 engine
+(HEAD 08fed7e) proved byte-conformance against **real Postgres 18** (runbook
+stack, `directus_dev_pg` @ 127.0.0.1:5100) with the fork as the only oracle.
+
+- **Headline: 56/56 byte-match** — engine bytes vs live fork bytes on pg,
+  normalized by dev-mode `extensions.stack` strip ONLY (`diff.py`:
+  stack-strip + compact re-serialize, nothing else). Evidence chain:
+  1. `crates/api/tests/goldens/pg/matrix.json` — Node-pg capture (live fork
+     :8056, raw bytes, same wire encoding as the sqlite goldens).
+  2. `crates/api/tests/pg_replay.rs` (`DIRECTUS_PG_TEST=1` + `RS_NODE_TOKEN`)
+     — in-process router replays the committed goldens against the SAME pg;
+     green live (also proven via the capture diff before goldens were frozen).
+  3. `crates/auth/tests/cross_boot.rs` pg variant — the fork-issued token
+     resolves its FULL identity against the fork's uuid-bearing pg schema
+     (roles tree ⋈ policies), live-green.
+- **Dialect delta (sqlite vs pg), 12/56, two byte families** — documented with
+  the per-fixture table in `crates/api/tests/goldens/pg/DIALECT_DELTA.md`:
+  (1) boolean typing 1/0 → true/false (8 fixtures); (2) int8-as-string
+  aggregates (3 fixtures); `post_create` id 6→7 is a capture artifact.
+- **Engine gaps pg exposed — all fixed inside crates (no normalization beyond
+  stack-strip), per-crate:**
+  * `crates/db` (engine.rs): pg cell decode now mirrors node-pg — uuid →
+    canonical text, **int8 → string** (node-pg keeps text; meta counts alone
+    re-number per fork `meta.ts` Number()), int4/int2 → numbers, NUMERIC →
+    `numeric_out` canonical text decoded from the binary wire format (avg →
+    `"30.0000000000000000"`, wire decoder unit-tested), json/jsonb → parsed
+    values, float4/float8 → numbers. sqlx features `uuid`+`json` enabled (both
+    already in the lock via rig-core); `uuid =1.29.3` pinned workspace-wide.
+  * `crates/db` (fragment.rs): `cast_suffix(dialect, column_type)` — knex/pg
+    sends **untyped** params (server infers), sqlx declares TEXT (`uuid =
+    text` is a type error) → uuid-family comparisons append `::uuid` etc.
+    server-side, sqlite stays bare.
+  * `crates/auth` (verify.rs): uuid casts on roles-tree/access binds; session
+    `expires >= now()` on pg (fork binds `new Date()`; same request-time
+    semantics), sqlite keeps the unix-ms bind.
+  * `crates/permissions` (policy.rs): uuid casts on access.role/user and
+    permissions.policy binds.
+  * `crates/query` (engine.rs): `filter_count` folds the int8-as-text count
+    back to a number (fork meta.ts port).
+- **Escalations (sqlite-only behaviors pg exposed — engine gaps that would
+  have been silent forever otherwise):**
+  * typed-bind vs untyped-bind: THE systemic sqlx/knex divergence; surfaced
+    as `operator does not exist: uuid = text` (the `at line N` in sqlx error
+    strings is pg's *server source* line — never a client-visible byte).
+  * node-pg hands int8 as strings: any Rust path assuming Number on bigint
+    silently 0-folds (`as_i64` on "5" → None) unless the meta boundary
+    re-numbers like the fork does.
+  * pg `information_schema` introspection + registry reads already worked —
+    but `SELECT *` decode would have garbled jsonb (`translations`) without
+    the Json decode branch (node-pg parses json/jsonb automatically).
+  * pg prepared statements reject multi-command text (42601) where sqlite exec
+    allows it — `tidy_fixture` documents the split-statement pattern.
+- **Contract**: `crates/db/CONTRACT.toml` gained the `[rung.pg]` row
+  (captured-at, parity, dialect_delta, engine_pg_surface, known_gaps).
+- Live-stack notes: fork token TTL is 15 min (cross-boot tests need a fresh
+  login per battery); node aggregate int8 bytes are strings (`{"count":"5"}`),
+  the `aggregate[avg][views]=…` bracket shape crashes the fork identically on
+  pg (same 500 bytes as the sqlite capture).
