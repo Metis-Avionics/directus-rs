@@ -96,4 +96,16 @@ violations=$(
     deny "tetanus quick-rules (power_of_ten_rust.py 1/7 quick mirror): the staged diff adds violations — fix them or route the code through the ffi/test exemption honestly."
 }
 
+
+# ── Additive: workflow YAML parse gate (GitHub "workflow file issue" class) ──
+if git diff --cached --name-only | grep -q "^\.github/workflows/.*\.yml$"; then
+  for f in $(git diff --cached --name-only | grep "^\.github/workflows/.*\.yml$"); do
+    python3 -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$f" || {
+      echo "$f: YAML parse failure (GitHub would reject this workflow file)" >&2
+      exit 1
+    }
+    echo "yaml-ok: $f"
+  done
+fi
+
 exit 0
