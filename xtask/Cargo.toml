@@ -17,7 +17,12 @@ toml.workspace = true
 directus-db.workspace = true
 directus-auth.workspace = true
 serde_json.workspace = true
-# scan-target seeding runs the async db calls on a current-thread runtime.
+# emit-interchange: the live-DB bridge to the hypergraph emitter
+# (interchange_live::emit_interchange_from_live_db) — the registry merge and
+# the mitred.interchange.v1 document, no api boot. Path dep, read-use only.
+directus-schema.workspace = true
+# scan-target seeding / emit-interchange run the async db calls on a
+# current-thread runtime.
 tokio.workspace = true
 
 [lints]

@@ -5253,7 +5253,7 @@ dependencies = [
 
 [[package]]
 name = "thesix"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -6468,6 +6468,7 @@ version = "0.1.0"
 dependencies = [
  "directus-auth",
  "directus-db",
+ "directus-schema",
  "serde_json",
  "tokio",
  "toml",

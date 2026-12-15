@@ -77,6 +77,13 @@ enum Task {
     /// directus_api on `127.0.0.1:<port>` against a fixture-seeded sqlite,
     /// bounded hold, cleanup on every exit path.
     ScanTarget,
+    /// Emit the live attack-surface interchange (mitred.interchange.v1):
+    /// open a sqlx pool DIRECTLY against the scan target's seeded sqlite
+    /// (crates/schema registry introspection reads a live DB — no api boot),
+    /// build the schema + governance snapshot, feed the pure interchange
+    /// emitter, write the document. Deterministic; the fixture graduation
+    /// test byte-matches the committed golden.
+    EmitInterchange,
 }
 
 impl Task {
@@ -98,12 +105,17 @@ impl Task {
                 "ci" if named.is_none() => named = Some(Self::Ci),
                 "soak" if named.is_none() => named = Some(Self::Soak),
                 "scan-target" if named.is_none() => named = Some(Self::ScanTarget),
+                "emit-interchange" if named.is_none() => named = Some(Self::EmitInterchange),
                 "--loom" => options.loom = true,
                 "--fast" => options.fast = true,
                 "--keep-alive" => options.keep_alive = true,
                 "--secs" => options.secs_pending = true,
                 "--port" => options.port_pending = true,
                 "--binary" => options.binary_pending = true,
+                "--db" => options.db_pending = true,
+                "--out" => options.out_pending = true,
+                "--base-url" => options.base_url_pending = true,
+                "--generated-by" => options.generated_by_pending = true,
                 other => {
                     if options.secs_pending {
                         options.secs = other
@@ -123,6 +135,32 @@ impl Task {
                         }
                         options.scan_binary = Some(other.to_owned());
                         options.binary_pending = false;
+                    } else if options.db_pending {
+                        if other.starts_with('-') {
+                            return Err(format!("--db expects a path before {other:?}"));
+                        }
+                        options.emit_db = Some(other.to_owned());
+                        options.db_pending = false;
+                    } else if options.out_pending {
+                        if other.starts_with('-') {
+                            return Err(format!("--out expects a path before {other:?}"));
+                        }
+                        options.emit_out = Some(other.to_owned());
+                        options.out_pending = false;
+                    } else if options.base_url_pending {
+                        if other.starts_with('-') {
+                            return Err(format!("--base-url expects a url before {other:?}"));
+                        }
+                        options.emit_base_url = Some(other.to_owned());
+                        options.base_url_pending = false;
+                    } else if options.generated_by_pending {
+                        if other.starts_with('-') {
+                            return Err(format!(
+                                "--generated-by expects a string before {other:?}"
+                            ));
+                        }
+                        options.emit_generated_by = Some(other.to_owned());
+                        options.generated_by_pending = false;
                     } else {
                         return Err(format!("unknown task or flag: {other}"));
                     }
@@ -130,8 +168,15 @@ impl Task {
             }
         }
         let task = named.ok_or("no task given")?;
-        if options.secs_pending || options.port_pending || options.binary_pending {
-            return Err("a trailing --secs/--port/--binary has no value".to_owned());
+        if options.secs_pending
+            || options.port_pending
+            || options.binary_pending
+            || options.db_pending
+            || options.out_pending
+            || options.base_url_pending
+            || options.generated_by_pending
+        {
+            return Err("a trailing --secs/--port/--binary/--db/--out/--base-url/--generated-by has no value".to_owned());
         }
         if options.fast && task != Self::Ci {
             return Err("--fast is a scope of the ci gate (the pre-commit lane)".to_owned());
@@ -181,9 +226,10 @@ impl Task {
             ),
             // `ci` is the composite gate (name sentinel in run()); `policy`
             // runs in-process; `soak` delegates to the xtest binary;
-            // `scan-target` boots + owns the api child (tasks/scan_target.rs).
+            // `scan-target` boots + owns the api child (tasks/scan_target.rs);
+            // `emit-interchange` opens the pool directly (tasks/emit_interchange.rs).
             Self::Ci => ("ci", &[]),
-            Self::Policy | Self::Soak | Self::ScanTarget => ("", &[]),
+            Self::Policy | Self::Soak | Self::ScanTarget | Self::EmitInterchange => ("", &[]),
             Self::Check => ("check", &["check", "--workspace", "--all-targets"]),
         }
     }
@@ -212,9 +258,25 @@ struct Options {
     /// instead of `cargo run -p directus_api` (CI artifact fast path).
     scan_binary: Option<String>,
     binary_pending: bool,
+    /// emit-interchange: `--db PATH` — the sqlite file to open directly
+    /// (`None` → `EMIT_INTERCHANGE_DB` env fallback → loud refusal).
+    emit_db: Option<String>,
+    db_pending: bool,
+    /// emit-interchange: `--out PATH` — artifact destination
+    /// (`None` → `EMIT_INTERCHANGE_OUT` env → `target/interchange.json`).
+    emit_out: Option<String>,
+    out_pending: bool,
+    /// emit-interchange: `--base-url URL` — loud provenance only
+    /// (`None` → `EMIT_INTERCHANGE_BASE_URL` env → the documented target).
+    emit_base_url: Option<String>,
+    base_url_pending: bool,
+    /// emit-interchange: `--generated-by STR` — the document's run identity
+    /// (`None` → the fixture golden's identity, the graduation default).
+    emit_generated_by: Option<String>,
+    generated_by_pending: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]>";
+const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]|emit-interchange --db PATH [--out PATH] [--base-url URL] [--generated-by STR]>";
 
 fn cargo_command() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo")))
@@ -409,6 +471,7 @@ fn run(task: Task, options: &Options) -> bool {
             Task::Policy => run_policy(),
             Task::Soak => run_soak(options),
             Task::ScanTarget => tasks::scan_target::run(options, &workspace_root()),
+            Task::EmitInterchange => tasks::emit_interchange::run(options, &workspace_root()),
             _ => execute(task, args),
         };
     }
@@ -484,6 +547,7 @@ mod tests {
             (&["policy"][..], Task::Policy),
             (&["ci"][..], Task::Ci),
             (&["soak"][..], Task::Soak),
+            (&["emit-interchange"][..], Task::EmitInterchange),
         ];
         for (raw, expected) in pairs {
             assert_eq!(
@@ -548,7 +612,12 @@ mod tests {
             ("ci", &[] as &[&str]),
             "ci keeps its sentinel name"
         );
-        for task in [Task::Policy, Task::Soak, Task::ScanTarget] {
+        for task in [
+            Task::Policy,
+            Task::Soak,
+            Task::ScanTarget,
+            Task::EmitInterchange,
+        ] {
             assert_eq!(task.cargo_args().1, &[] as &[&str], "{task:?}");
         }
     }

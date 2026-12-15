@@ -37,6 +37,11 @@ id = "round-trip-gate"
 rule = "The emitted fixture-schema graph (shadow_selftest fixture registry shape: authors/blog_posts/tags/blog_posts_tags junction + policy-admin) validates under mitred's fail-closed consumer. Local pre-checks mirror the validator rules as the hermetic default; the authoritative gate is the flag-gated run of the built mitred binary (MITRED_VALIDATOR_BIN) rendering the attack-surface report from the emitted document"
 checked_by = "tests/interchange.rs: mitred_validator_round_trip_accepts_the_emitted_surface_graph (env-gated; loud skip when unset) + local mirror validate_hypergraph suite in src/interchange.rs"
 
+[[invariants]]
+id = "live-emission-graduates-against-the-golden"
+rule = "The live-database bridge (src/interchange_live.rs) emits the SAME bytes the pure emitter path does: run against the REAL scan-target fixture sqlite (registry introspection of a seeded DB + governance rows read from directus_policies/directus_permissions), the emitted document byte-matches the committed fixture golden — introspection-order and conversion posture (user-land filtering, type-string mapping) can never silently diverge from the emitter contract. The surface scope is user-land collections only (directus_* machinery excluded); a governance row naming a filtered/unknown collection fails typed, never silently drops"
+checked_by = "xtask/src/tasks/emit_interchange.rs: live_fixture_db_emit_byte_matches_the_committed_golden (seeds the mirrored scan-target fixture, runs the task core, byte-compares the committed golden) + src/interchange_live.rs unit suite (type mapping, surface filter, conversion/no-secrets, governance cells) + the seed-mirror containment test chaining the graduation seed to scan_target.rs's committed fixture text"
+
 # ── Known mitred-side contract gaps (feedback to the interchange owners) ─────
 # Recorded, not hidden: what interchange v1 demands that the schema registry
 # cannot populate yet.

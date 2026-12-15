@@ -7,8 +7,15 @@
 //! [`registry`]: per-dialect introspection, `directus_*` metadata readers and
 //! the generation-sealed cache seam (theSix/daf-six integration documented
 //! there, implementation deferred to wave 3).
+//!
+//! [`interchange_live`] is the live-database bridge to the [`interchange`]
+//! hypergraph emitter: resolve the registry snapshot + governance rows
+//! straight from a `Db` connection (no api boot) and emit the
+//! `mitred.interchange.v1` document — the entry the xtask
+//! `emit-interchange` task and the watch CI jobs drive.
 
 pub mod interchange;
+pub mod interchange_live;
 pub mod introspect;
 pub mod local_type;
 pub mod meta;
@@ -25,6 +32,10 @@ pub use interchange::{
     ContractLimits, GovernanceMetadata, INTERCHANGE_CONTRACT, INTERCHANGE_LICENSE,
     InterchangeDocument, InterchangeEdge, InterchangeEdgeKind, InterchangeError, InterchangeNode,
     InterchangeNodeKind,
+};
+pub use interchange_live::{
+    LiveEmitError, emit_interchange_from_live_db, emits_as_surface, overview_field_type,
+    registry_to_overview, snapshot_from_db,
 };
 pub use registry::{
     RegistryCollection, RegistryField, RegistryRelation, RegistrySchema, SchemaRegistry,
@@ -68,13 +79,14 @@ mod contract {
         assert!(!invariants.is_empty(), "the contract carries invariants");
 
         // The emitter wave's rows — every claim machine-checked by a named
-        // test below or in src/interchange.rs.
+        // test below or in src/interchange.rs / src/interchange_live.rs.
         let expected_ids = [
             "interchange-version-pin-v1",
             "emitter-determinism",
             "no-secrets",
             "fan-bounds-fail-closed",
             "round-trip-gate",
+            "live-emission-graduates-against-the-golden",
         ];
         for id in expected_ids {
             assert!(

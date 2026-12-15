@@ -1,0 +1,513 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Mitred watch — the continuous attack-surface readout (per-commit rescan).
+#
+# WHAT RUNS WHEN (the policy is pinned in living.toml [watching] + [scanning]):
+#   * push (main) / pull_request → the PER-COMMIT slice: scan-target boot →
+#     emit-interchange (+ golden-parity graduation) → PASSIVE scans (ZAP
+#     baseline + nuclei PR tag grammar, warnings-not-failures per the
+#     [scanning] PR posture) → findings v1 aggregate → mitred ingest-findings
+#     → mitred report attack-surface → artifacts + job summary.
+#   * weekly cron + workflow_dispatch → the STRICT (enforcement) posture:
+#     zap-full (strict vs committed baseline), nuclei --fail-on high,
+#     sqlmap, BEFORE the report — the weekly slice IS the enforcement
+#     posture; the report then renders the enforced readout.
+#   * ROLLING READOUT: after a green WATCH whose ref IS main (push/schedule/
+#     dispatch — never PR events), reports/latest.md + reports/interchange.json
+#     are committed to main fast-forward-only (retry loop, no force, no
+#     history rewrite). PR events upload artifacts ONLY.
+#
+# LOUD DEGRADATION (never silence): a broken/absent scan is evidence-shaped —
+#   a tool that produced no report is left out of the aggregate on purpose
+#   (the normalizer skips loudly) so aggregate_findings.py records it in
+#   scan_meta.missing_tools; the ingest of a zero-findings ledger still
+#   renders (the empty-ledger row); the report exists and carries the marks.
+#   Silence is a pipeline defect, never a posture. The ingest/report/summary
+#   steps run `if: always()` so a red scan never eats the readout.
+#
+# TARGET CONTRACT — READ BEFORE EDITING: every scanner targets ONLY the
+#   throwaway instance booted by `cargo xtask scan-target` (directus_api on
+#   127.0.0.1:8057 against a fixture-seeded sqlite destroyed on exit). The
+#   8055 program instance, the 8060 capture reference and any long-lived
+#   persistence are NEVER in scope. The interchange is emitted from the SAME
+#   throwaway sqlite by `cargo xtask emit-interchange` opening the pool
+#   DIRECTLY (crates/schema registry introspection; no api boot, no secrets).
+#
+# MITRED PIN — the consumer is Metis-Avionics/mitred at an exact commit,
+#   recorded in [watching].mitred (living.toml) and bumped on the reviewed
+#   cadence pinned there (like the nuclei-templates pin — determinism over
+#   freshness; the bump lands in [watching] + this env in ONE commit). Built
+#   once (locked), then `mitred ingest-findings` + `mitred report
+#   attack-surface` — the fail-closed consumers the emitter contract names.
+#
+# PINS (exact; [scanning] + [watching] hold the cadence duty): nuclei v3.11.1
+#   (sha256 ea63d4ae…), nuclei-templates @ c57c4bb2…, ZAP image
+#   ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1…, zaproxy/action-baseline v0.15.0,
+#   zaproxy/action-full-scan v0.13.0, sqlmap 1.10.12, toolchain 1.99.0.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: Mitred watch — attack-surface reporting
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "reports/**" # the rolling readout commits must not re-trigger watch ([skip ci] backs this up)
+  pull_request:
+  schedule:
+    - cron: "10 4 * * 3" # weekly strict posture (Wed 04:10 UTC — off-phase from security.yml's Mon run)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mitred-watch-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  SCAN_TARGET_URL: http://127.0.0.1:8057
+  NUCLEI_VERSION: 3.11.1
+  NUCLEI_SHA256: ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
+  NUCLEI_TEMPLATES_COMMIT: c57c4bb23c52adb11b48acdd986c830d02aca771
+  ZAP_IMAGE: ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+  SQLMAP_VERSION: "1.10.12"
+  NUCLEI_TAGS: cve,cve2024,cve2025,cve2026,exposure,misconfig
+  NUCLEI_EXCLUDE_PR: intrusive,dos,fuzz
+  NUCLEI_EXCLUDE_WEEKLY: dos,fuzz
+  # The pinned mitred consumer (living.toml [watching]; reviewed bump cadence).
+  MITRED_REPO: Metis-Avionics/mitred
+  MITRED_COMMIT: "12044db0408fb2187afdee6106cde30ed469e3d7760959665a25798ebeaf9f52"
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # WATCH — one bounded job: boot the target, emit the interchange, run this
+  # event's scan slice, ingest + render the attack-surface report. Posture
+  # selection is by event (per-commit passive vs weekly strict), pinned per
+  # living.toml [scanning].
+  # ───────────────────────────────────────────────────────────────────────────
+  watch:
+    name: WATCH — rescan · emit · ingest · report
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout the pinned mitred consumer (pin recorded in [watching])
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MITRED_REPO }}
+          ref: ${{ env.MITRED_COMMIT }}
+          path: mitred
+          fetch-depth: 1
+
+      - name: Install pinned toolchain (1.99.0)
+        uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the api
+        run: cargo build -p directus_api
+
+      - name: Build the mitred consumer binary (pinned, once, locked)
+        run: |
+          cargo build --release --locked -p mitred --manifest-path mitred/Cargo.toml
+          ./mitred/target/release/mitred --config mitred/mitred.toml scope || {
+            echo "::error::the pinned mitred consumer failed its own scope check (fail-closed config)" >&2
+            exit 1
+          }
+
+      - name: Boot the throwaway scan target (cargo xtask scan-target, bounded)
+        run: |
+          mkdir -p "$RUNNER_TEMP"
+          nohup cargo xtask scan-target --secs 3600 > "$RUNNER_TEMP/scan-target-boot.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/scan-target.pid"
+
+      - name: Wait for /server/ping (curl retry loop)
+        run: |
+          ok=""
+          for i in $(seq 1 150); do
+            if curl -fsS --max-time 2 "$SCAN_TARGET_URL/server/ping" | grep -q pong; then ok=1; break; fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "scan-target did not answer /server/ping — boot log tail:" >&2
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" >&2 || true
+            exit 1
+          fi
+
+      - name: Read the minted fixture token + db path (grace window + loud diagnostics)
+        run: |
+          set -x
+          found=""
+          for i in $(seq 1 20); do
+            if [ -f target/scan-target.state.json ]; then found=1; break; fi
+            sleep 0.5
+          done
+          if [ -z "$found" ]; then
+            echo "::error::state file missing 10s after pong — locating the writer:" >&2
+            ls -la target/ 2>/dev/null || true
+            find /home/runner/work -name 'scan-target.state.json' 2>/dev/null | head -5 || true
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" 2>/dev/null || true
+          fi
+          test -f target/scan-target.state.json
+          jq -e '.token | length > 40' target/scan-target.state.json
+          jq -e '.db_path | length > 0' target/scan-target.state.json
+          echo "SCAN_TARGET_TOKEN=$(jq -r .token target/scan-target.state.json)" >> "$GITHUB_ENV"
+          echo "SCAN_TARGET_DB=$(jq -r .db_path target/scan-target.state.json)" >> "$GITHUB_ENV"
+
+      # ── The interchange: a DIRECT pool emit, then the graduation proof ───
+      - name: Emit the interchange (cargo xtask emit-interchange — direct pool, no api boot)
+        run: |
+          mkdir -p watch
+          set -x
+          cargo xtask emit-interchange \
+            --db "$SCAN_TARGET_DB" \
+            --out watch/interchange.json \
+            --base-url "$SCAN_TARGET_URL"
+          jq -e '.contract == "mitred.interchange.v1"' watch/interchange.json
+          jq -e '.nodes | length > 15' watch/interchange.json
+          jq -e '.edges | length > 10' watch/interchange.json
+
+      # THE live-graduation proof, asserted on every run: the emitted
+      # document of the REAL seeded registry byte-matches the committed
+      # fixture-shaped golden (the fixture target ⇒ the fixture surface;
+      # any drift is a loud coordinate-with-the-owners failure).
+      - name: Golden parity — the graduation (live registry emit == committed fixture golden)
+        run: |
+          if ! diff -u crates/schema/tests/goldens/interchange/fixture-schema.v1.json watch/interchange.json; then
+            echo "::error::GRADUATION FAILURE: the live seeded-registry emit drifted from the committed fixture golden — the seeded surface, the emitter or the golden moved" >&2
+            exit 1
+          fi
+          echo "graduation: live seeded-registry emit == committed fixture golden (byte parity)"
+
+      # ── The scan slice (posture by event; [scanning] policies verbatim) ──
+      #
+      # ZAP: per-commit = baseline passive (fail_action false — warnings, not
+      # failures; exit 3/dead target still fails the step) / weekly = full
+      # active under the strict baseline-diff gate. Only one runs per event.
+      - name: ZAP baseline scan (per-commit passive slice — warnings only)
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        uses: zaproxy/action-baseline@v0.15.0
+        env:
+          ZAP_AUTH_HEADER: Authorization
+          ZAP_AUTH_HEADER_VALUE: Bearer ${{ env.SCAN_TARGET_TOKEN }}
+        with:
+          target: ${{ env.SCAN_TARGET_URL }}
+          docker_name: ${{ env.ZAP_IMAGE }}
+          rules_file_name: .zap/baseline-rules.conf
+          cmd_options: "-T 6"
+          fail_action: false
+          allow_issue_writing: false
+          artifact_name: zap-baseline-scan
+
+      - name: ZAP full scan (weekly strict — actively attacks the throwaway target)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: zaproxy/action-full-scan@v0.13.0
+        env:
+          ZAP_AUTH_HEADER: Authorization
+          ZAP_AUTH_HEADER_VALUE: Bearer ${{ env.SCAN_TARGET_TOKEN }}
+        with:
+          target: ${{ env.SCAN_TARGET_URL }}
+          docker_name: ${{ env.ZAP_IMAGE }}
+          rules_file_name: .zap/baseline-rules.conf
+          cmd_options: "-m 15 -T 6"
+          fail_action: false
+          allow_issue_writing: false
+          artifact_name: zap-full-scan
+
+      - name: ZAP normalize (per-commit passive slice)
+        if: always() && (github.event_name == 'push' || github.event_name == 'pull_request')
+        run: |
+          mkdir -p findings
+          if [ ! -f report_json.json ]; then
+            echo "ZAP produced no report_json.json (scan crashed or action failed) — zap stays MISSING in the aggregate (loud mark), report still renders" >&2
+            exit 0
+          fi
+          python3 scripts/security/normalize_findings.py \
+            --tool zap --input report_json.json \
+            --output findings/findings-zap.json --scan-kind passive \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"zap_image":"'"$ZAP_IMAGE"'","rules_file":".zap/baseline-rules.conf","posture":"baseline-passive-watch","baseline_note":"per-commit baseline scans warn and always publish; the STRICT gate stays the weekly full slice"}'
+          python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-zap.json
+
+      - name: ZAP normalize (weekly strict slice)
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: |
+          mkdir -p findings
+          if [ ! -f report_json.json ]; then
+            echo "ZAP full produced no report_json.json (scan crashed) — zap stays MISSING in the aggregate (loud mark)" >&2
+            exit 0
+          fi
+          python3 scripts/security/normalize_findings.py \
+            --tool zap --input report_json.json \
+            --output findings/findings-zap.json --scan-kind active \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"zap_image":"'"$ZAP_IMAGE"'","rules_file":".zap/baseline-rules.conf","posture":"full-weekly-strict"}'
+          python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-zap.json
+
+      - name: Strict gate — weekly ZAP full fails on NEW high-risk alerts vs the committed baseline
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: |
+          test -f report_json.json
+          # Shadow doc outside findings/ (the aggregate ingests only findings/findings-*.json).
+          python3 scripts/security/normalize_findings.py \
+            --tool zap --input report_json.json \
+            --output watch/zap-weekly-strict.json --scan-kind active \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"posture":"full-weekly-strict","note":"shadow doc for the strict diff only"}' >/dev/null
+          python3 scripts/security/baseline_diff.py --baseline .zap/baseline-full.json --findings watch/zap-weekly-strict.json --min-severity high
+
+      - name: Install pinned nuclei binary (sha256-verified)
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/nuclei.zip" \
+            "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_amd64.zip"
+          echo "${NUCLEI_SHA256}  $RUNNER_TEMP/nuclei.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/nuclei.zip" -d "$RUNNER_TEMP/nuclei-bin"
+          chmod +x "$RUNNER_TEMP/nuclei-bin/nuclei"
+          echo "$RUNNER_TEMP/nuclei-bin" >> "$GITHUB_PATH"
+
+      - name: Shallow-clone the pinned nuclei-templates commit
+        uses: actions/checkout@v4
+        with:
+          repository: projectdiscovery/nuclei-templates
+          ref: ${{ env.NUCLEI_TEMPLATES_COMMIT }}
+          path: nuclei-templates
+          fetch-depth: 1
+
+      - name: Template bundle sanity (pinned list is non-empty)
+        run: |
+          count="$(nuclei -tl -t nuclei-templates -silent | wc -l)"
+          echo "pinned bundle lists $count templates"
+          [ "$count" -gt 100 ]
+
+      - name: Nuclei scan (per-commit slice — non-intrusive tags only)
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: |
+          nuclei -t nuclei-templates -u "$SCAN_TARGET_URL" \
+            -tags "$NUCLEI_TAGS" -exclude-tags "$NUCLEI_EXCLUDE_PR" \
+            -H "Authorization: Bearer $SCAN_TARGET_TOKEN" \
+            -j -o nuclei-findings.jsonl -silent -stats
+
+      - name: Nuclei scan (weekly slice — intrusive allowed, 50 rps + bounds)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          nuclei -t nuclei-templates -u "$SCAN_TARGET_URL" \
+            -tags "$NUCLEI_TAGS" -exclude-tags "$NUCLEI_EXCLUDE_WEEKLY" \
+            -H "Authorization: Bearer $SCAN_TARGET_TOKEN" \
+            -rl 50 -rld 1s -timeout 10 -retries 1 \
+            -j -o nuclei-findings.jsonl -silent -stats
+
+      - name: Nuclei normalize (PR = warn posture; weekly = strict --fail-on high)
+        if: always()
+        run: |
+          mkdir -p findings
+          if [ ! -f nuclei-findings.jsonl ]; then
+            echo "nuclei produced no findings JSONL (scan crashed) — nuclei stays MISSING in the aggregate (loud mark), report still renders" >&2
+            exit 0
+          fi
+          posture="passive"
+          extra=()
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            posture="active"
+            extra=(--fail-on high)
+          fi
+          python3 scripts/security/normalize_findings.py \
+            --tool nuclei --input nuclei-findings.jsonl \
+            --output findings/findings-nuclei.json --scan-kind "$posture" \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"nuclei_version":"'"$NUCLEI_VERSION"'","templates_commit":"'"$NUCLEI_TEMPLATES_COMMIT"'","tag_filter":"'"$NUCLEI_TAGS"'","posture":"'"$posture"'"}' \
+            "${extra[@]}"
+          python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-nuclei.json
+
+      # sqlmap = weekly enforcement posture ONLY (never per-commit), before
+      # the report. Endpoints derive from the scan-target endpoint manifest.
+      - name: sqlmap (weekly slice ONLY — 10-minute budget on the whole run)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          pip install --disable-pip-version-check "sqlmap==${SQLMAP_VERSION}"
+          python3 scripts/security/sqlmap_targets.py \
+            --manifest target/scan-target.endpoints.json \
+            --base "$SCAN_TARGET_URL" \
+            --urls sqlmap-urls.txt --posts sqlmap-posts.tsv
+          bash scripts/security/run_sqlmap.sh \
+            "$SCAN_TARGET_URL" sqlmap-urls.txt sqlmap-posts.tsv \
+            "$SCAN_TARGET_TOKEN" "$RUNNER_TEMP/sqlmap-out" sqlmap-log.txt 600
+
+      - name: sqlmap normalize (weekly strict — confirmed injections floor at high)
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: |
+          mkdir -p findings
+          if [ ! -f sqlmap-log.txt ]; then
+            echo "sqlmap produced no log (driver crashed) — sqlmap stays MISSING in the aggregate (loud mark), report still renders" >&2
+            exit 0
+          fi
+          python3 scripts/security/normalize_findings.py \
+            --tool sqlmap --input sqlmap-log.txt \
+            --output findings/findings-sqlmap.json --scan-kind active \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"sqlmap_version":"'"$SQLMAP_VERSION"'","level":"2","risk":"2","budget_secs":"600","posture":"weekly-strict","note":"confirmed injections floor at high (policy mapping)"}' \
+            --fail-on high
+          python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-sqlmap.json
+
+      # ── FINDINGS: aggregate always (loud degradation), validate, consume ──
+      - name: Validate every per-tool findings file (machine-checked conformance)
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=(findings/findings-*.json)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no per-tool findings artifacts — every scan was skipped or crashed; the aggregate below will carry the MISSING marks loudly" >&2
+            exit 0
+          fi
+          python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json "${files[@]}"
+
+      - name: Aggregate findings (mitred.findings/v1; loud about every missing tool) + summary table
+        if: always()
+        run: |
+          mkdir -p findings
+          ls -la findings/ || true
+          python3 scripts/security/aggregate_findings.py \
+            --schema .scanning/findings-schema.json \
+            --findings-dir findings --output findings-all.json --step-summary
+
+      - name: Validate the aggregate (same contract — the zero-findings shape included)
+        if: always()
+        run: python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings-all.json
+
+      # The mitred consumer (pinned binary): findings v1 → ontology edges
+      # (TESTED_BY/EXPLOITS) + the consumer document the report renders. A
+      # zero-observation ledger still ingests — the empty-ledger line is the
+      # honest mark the contract renders.
+      - name: mitred ingest-findings (pinned consumer — findings v1 → edges)
+        if: always()
+        run: |
+          set -euo pipefail
+          ./mitred/target/release/mitred --config mitred/mitred.toml ingest-findings \
+            --interchange watch/interchange.json \
+            --graph-out watch/edges.json \
+            --out watch/findings-mitred.json \
+            --findings findings-all.json | tee watch/ingest-summary.txt
+          jq -e '.contract == "mitred.findings.v1"' watch/findings-mitred.json
+
+      - name: mitred report attack-surface (pinned consumer — the deterministic report)
+        if: always()
+        run: |
+          ./mitred/target/release/mitred --config mitred/mitred.toml report attack-surface \
+            --interchange watch/interchange.json \
+            --findings watch/findings-mitred.json \
+            --out watch/surface-report.md
+          test -s watch/surface-report.md
+
+      - name: Job summary — the readout lands in the run page
+        if: always()
+        run: |
+          {
+            echo "# Mitred watch — attack-surface readout"
+            echo
+            posture="passive"
+            if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then posture="strict"; fi
+            echo "- event: \`${{ github.event_name }}\` · posture: \`$posture\` · mitred pin: \`${MITRED_COMMIT:0:12}\`"
+            echo "- interchange: $(jq -r '.nodes | length' watch/interchange.json) nodes / $(jq -r '.edges | length' watch/interchange.json) edges (live seeded registry — golden-parity proved)"
+            echo
+            cat watch/ingest-summary.txt 2>/dev/null || echo "(ingest summary missing — pipeline defect)"
+            echo
+            jq -r '"- loud degradation marks: missing_tools = **" + (.scan_meta.missing_tools // "n/a") + "** · contributing = " + (.scan_meta.contributing_files // "none")' findings-all.json 2>/dev/null || true
+            echo
+            echo "## Attack-surface report (mitred report attack-surface)"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f watch/surface-report.md ]; then
+            cat watch/surface-report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo ":(THE REPORT DID NOT RENDER — that is the pipeline defect, not a posture)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Upload the watch artifacts (interchange + edges + findings + report)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mitred-watch
+          path: |
+            watch/interchange.json
+            watch/edges.json
+            watch/findings-mitred.json
+            watch/surface-report.md
+            watch/ingest-summary.txt
+            findings-all.json
+            findings/
+            nuclei-findings.jsonl
+          if-no-files-found: warn
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # ROLLING READOUT — the public evidence page. After a green WATCH whose ref
+  # IS main (push/schedule/dispatch — never PR events), publish
+  # reports/latest.md + reports/interchange.json to main, fast-forward-only
+  # (fetch/commit/push with retry; never a force, never a history rewrite).
+  # ───────────────────────────────────────────────────────────────────────────
+  rolling-readout:
+    name: rolling readout — commit reports/ to main (ff-only)
+    needs: watch
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      needs.watch.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the watch artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mitred-watch
+          path: artifact/
+
+      - name: Publish the readout to main (fetch/commit/push, ff-only, retry)
+        run: |
+          set -euo pipefail
+          test -s artifact/watch/surface-report.md
+          test -s artifact/watch/interchange.json
+          git config user.name "mitred-watch"
+          git config user.email "mitred-watch@users.noreply.github.com"
+
+          landed=""
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            mkdir -p reports
+            cp artifact/watch/surface-report.md reports/latest.md
+            cp artifact/watch/interchange.json reports/interchange.json
+            if [ -z "$(git status --porcelain reports/)" ]; then
+              echo "readout unchanged — nothing to publish"
+              landed="unchanged"
+              break
+            fi
+            git add reports/
+            set +e
+            git commit -m "docs(reports): live attack-surface readout — mitred-watch @ ${GITHUB_SHA::7} [skip ci]"
+            commit_rc=$?
+            if [ "$commit_rc" -eq 0 ]; then
+              if git push origin HEAD:main; then
+                echo "readout pushed (attempt $attempt)"
+                landed="published"
+              else
+                echo "push raced origin/main — retrying on the fresh fast-forward basis (attempt $attempt)" >&2
+                sleep 15
+              fi
+            else
+              echo "commit refused (raced checkout?) — retrying (attempt $attempt)" >&2
+              sleep 15
+            fi
+            set -e
+          done
+          if [ -z "$landed" ]; then
+            echo "::error::the rolling readout could not land fast-forward-only after 5 attempts — refusing to force" >&2
+            exit 1
+          fi
+          echo "rolling readout: $landed"

@@ -644,3 +644,68 @@ main tree.
   root-less provisioning on dev machines (CI uses real apt); the runner's
   battery budget is wall-clock bounded (`--secs`, CI 900) — axe coverage
   drift on future axe-core bumps fails typed via the TagCoverageDrift rule.
+
+## MITRED-WATCH wave (2026-12-16) — mitred as a live watcher: every commit rescans the app
+
+- **The live graduation (the proof this wave exists for)**: `cargo xtask emit-interchange`
+  opens a sqlx pool DIRECTLY against the throwaway seeded sqlite (no api boot — the
+  `crates/schema` registry per-dialect introspection reads a live DB), resolves
+  `SchemaOverview` + governance (`directus_policies`/`directus_permissions`, ids + action
+  verb only), and feeds the existing pure emitter (`interchange::emit_hypergraph`). The
+  graduation test (`xtask/src/tasks/emit_interchange.rs::live_fixture_db_emit_byte_matches_
+  the_committed_golden`) seeds a REAL fixture sqlite (statements mirrored from scan_target.rs
+  and pinned by source-text containment — the same mirror discipline, chained one level) and
+  byte-matches `crates/schema/tests/goldens/interchange/fixture-schema.v1.json` — FIRST TRY,
+  21 nodes / 19 edges. Emitter output on the real seeded registry == the committed
+  fixture-shaped golden: the emitter contract now holds against a live database, not just a
+  hand-built snapshot.
+- **Engine half (`crates/schema/src/interchange_live.rs`)**: `emit_interchange_from_live_db`,
+  `snapshot_from_db`, `registry_to_overview`, `overview_field_type`, `emits_as_surface`.
+  Surface scope = user-land collections only (`directus_*` machine tables and the 33 static
+  system rows are the registry's machinery, not the attacked surface — filter is loud-by-
+  construction: a governance row naming a filtered collection is the emitter's typed
+  unresolved-reference refusal, NEVER silently dropped). The registry's open-union `type`
+  strings map onto the overview vocabulary exactly (unmapped → `Other`, carried).
+- **Task half (`cargo xtask emit-interchange`)**: `--db/--out/--base-url/--generated-by` args
+  + `EMIT_INTERCHANGE_{DB,OUT,BASE_URL}` env fallbacks (argv > env > documented defaults;
+  `--db` has no silent default — refusal is loud). `--base-url` is PROVENANCE ONLY (the
+  interchange key envelope is contract-pinned; the URL rides the findings' `target_ref`) —
+  documented to stop a future reader from embedding dynamic values into byte-frozen docs.
+  The task proves determinism per run (double emit over one pool, drift = loud failure) and
+  writes emitter bytes verbatim (no trailing newline — golden parity). Default `--generated-by`
+  is the golden's own identity (compile-time `include_str!` pin test).
+- **Watcher (`.github/workflows/mitred-watch.yml`)**: push(main)+pull_request = PER-COMMIT
+  passive slice (ZAP baseline warn + nuclei PR tag grammar; [scanning] failure policy verbatim)
+  + FULL report; weekly cron `10 4 * * 3` + dispatch = STRICT slice (zap-full strict
+  baseline-diff, nuclei `--fail-on high`, sqlmap) BEFORE the report. The mitred consumer is
+  checked out at the PINNED commit (Metis-Avionics/mitred @ 12044db0, recorded in
+  [watching].mitred, bump cadence = reviewed, one-commit-with-workflow like nuclei templates),
+  built once `--locked`, then `mitred ingest-findings` → `mitred report attack-surface` —
+  the fail-closed consumers the interchange contract names. LOUD DEGRADATION is enforced
+  structurally: normalizers skip loudly when a scan produced no artifact (tool stays MISSING
+  so `aggregate_findings.py` records `scan_meta.missing_tools`), the aggregate always emits,
+  a zero-findings ledger still ingests (empty-ledger mark), and ingest/report/summary run
+  `if: always()` so a red scan never eats the readout — a broken scan is evidence-shaped,
+  never silence.
+- **Golden parity as an on-every-run gate**: the watch workflow diffs the live emit against
+  the committed golden before any scan runs — the graduation is not just a unit test, it is
+  the pipeline's first assertion after boot.
+- **Rolling readout**: after a green WATCH whose ref is main (push/schedule/dispatch — never
+  PR events), `reports/latest.md` + `reports/interchange.json` land on main via a
+  fast-forward-only retry loop (fetch/commit/push, 5 attempts, NEVER force; loop-guarded by
+  `paths-ignore reports/**` + `[skip ci]`). PR events upload artifacts only. COMPATIBILITY.md
+  links `reports/latest.md` as the live attack-surface readout (file is the docs wave's
+  untracked artifact — pointer appended, commit stays with its owner).
+- **First simulated run evidence (local dry-run, this machine)**: boot `scan-target` on :8057
+  → `emit-interchange` against the REAL booted DB → byte-diff vs golden = identical → the
+  locally-built mitred binary (`/home/mint/Downloads/mitred/target/release/mitred` @ 12044db0)
+  ingested (a) the empty aggregate ledger → consumer doc + edges with the empty-ledger stats,
+  and (b) a synthetic one-finding nuclei-doc ledger → TESTED_BY rows, and rendered the
+  deterministic attack-surface report for both (deterministic re-render verified mitred-side).
+  Evidence files under `/tmp/opencode/mitred-watch-dryrun/`.
+- **Gates**: `cargo test -p xtask` green (39 incl. the graduation), `cargo test -p
+  directus-schema` green (emitter suite + interchange_live unit suite), policy gate green
+  with [watching] appended; full `cargo xtask ci` run recorded below. Foreign-work note: the
+  tree carried a missing_docs sweep (staged Cargo.toml lint + unstaged doc hunks across
+  crates) — commits here add only MITRED-WATCH-owned files (new files + living.toml +
+  SESSION_NOTES) and leave the sweep untouched.
