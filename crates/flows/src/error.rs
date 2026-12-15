@@ -112,7 +112,7 @@ pub enum ExecFault {
         /// The serialization error (divergence-ledgered native wording).
         surface: ScriptError,
     },
-    /// The result marshal exceeded [`crate::exec::MARSHAL_MAX_DEPTH`]. Fork
+    /// The result marshal exceeded [`crate::marshal::MARSHAL_MAX_DEPTH`]. Fork
     /// has no guard (it would overflow the engine stack instead) — recorded
     /// in [exec.divergences] `depth_guard`.
     MarshalDepth,
@@ -127,7 +127,7 @@ pub enum ExecFault {
         cap: usize,
     },
     /// `FLOWS_RUN_SCRIPT_MAX_MEMORY` was not a number. FORK BYTE-PARITY:
-    /// "`memoryLimit` must be a number" (ivm ReadOption<double> →
+    /// "`memoryLimit` must be a number" (ivm `ReadOption<double>` →
     /// ParamIncorrect("a number")).
     /// `FLOWS_RUN_SCRIPT_MAX_MEMORY` failed the fork's number gate.
     EnvMemoryNotANumber {
