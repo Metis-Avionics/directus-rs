@@ -14,7 +14,9 @@ use serde_json::Value;
 /// One resolved permission (fork `Permission` subset the read gate uses).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PermissionRow {
+    /// `directus_policies.id` of the owning policy.
     pub policy: String,
+    /// The collection the permission row guards.
     pub collection: String,
     /// `create | read | update | delete | share`.
     pub action: String,
@@ -23,6 +25,7 @@ pub struct PermissionRow {
     /// The permission filter to merge — variable-substituted (see
     /// [`substitute_variables`]).
     pub permissions: Option<Value>,
+    /// The validation-filter variant, when the row carries one.
     pub validation: Option<Value>,
     /// Full raw row (key order preserved for fidelity).
     pub raw: RowMap,
@@ -266,6 +269,8 @@ pub fn substitute_variables(filter: Value, identity: &Accountability) -> Option<
     }
 }
 
+/// Maps a storage failure onto the fork's 503 `SERVICE_UNAVAILABLE` shape,
+/// naming the database service and the error's own wording.
 pub fn db_error_to_service(error: DbError) -> DirectusError {
     DirectusError::ServiceUnavailable {
         service: "database".into(),

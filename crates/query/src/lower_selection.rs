@@ -18,7 +18,9 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The relational shape of a selection child (served vs valve).
 pub enum RelationKind {
+    /// The served shape at M1: a many-side field resolved to its one-side.
     ManyToOne,
     /// Not natively served at M1 (valve).
     OneToMany,
@@ -29,16 +31,22 @@ pub enum RelationKind {
 /// A scalar leaf requested under `output` (alias-aware).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectionLeaf {
+    /// The SQL column (quoted/aliased at render).
     pub column: String,
+    /// The output key the response uses.
     pub output: String,
 }
 
 /// One relational child field with its child selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectionChild {
+    /// The relational field on the queried collection.
     pub field: String,
+    /// The collection the relation resolves into.
     pub related_collection: String,
+    /// The relation's shape.
     pub relation_kind: RelationKind,
+    /// The scalar selection under the child.
     pub children: Vec<SelectionLeaf>,
     /// Deep sub-parameters (`get-deep-query` output, keys without `_`).
     pub deep: Map<String, Value>,
@@ -47,7 +55,9 @@ pub struct SelectionChild {
 /// The root selection of a read.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Selection {
+    /// The root's scalar leaves.
     pub leaves: Vec<SelectionLeaf>,
+    /// The root's relational children.
     pub children: Vec<SelectionChild>,
     /// Requested-key order for output shaping (`trackRootFieldOrder` port):
     /// `Leaf(i)`/`Child(i)` reference the vecs in request order — for `*.*`
@@ -56,8 +66,12 @@ pub struct Selection {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// One requested-key, in request order (the shaper consumes it to output
+/// fields in the order the capture records).
 pub enum SelectionOrder {
+    /// Reference into [`Selection::leaves`].
     Leaf(usize),
+    /// Reference into [`Selection::children`].
     Child(usize),
 }
 

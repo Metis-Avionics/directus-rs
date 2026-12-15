@@ -21,9 +21,13 @@ use std::time::{Duration, Instant};
 /// Soak report: per-iteration first-drift (if any) + totals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoakReport {
+    /// Completed capture+diff iterations within the budget.
     pub iterations: usize,
+    /// Fixtures compared per iteration.
     pub fixtures_per_iteration: usize,
+    /// Total divergences observed across the run (drift detector).
     pub drifts: usize,
+    /// Wall-clock consumed (seconds).
     pub elapsed_secs: u64,
     /// First drift report, if any (fixture id + divergence line).
     pub first_drift: Option<String>,

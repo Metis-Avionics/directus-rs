@@ -31,9 +31,13 @@ use std::collections::BTreeSet;
 /// `packages/utils` interpolates these inside filter JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Variable {
+    /// `$CURRENT_USER` — the verified user id.
     CurrentUser,
+    /// `$CURRENT_ROLE` — the starting role id.
     CurrentRole,
+    /// `$CURRENT_ROLES` — the full role tree of the accountability.
     CurrentRoles,
+    /// `$CURRENT_FIELD` — the special in-filter field variable.
     CurrentField,
 }
 
@@ -69,8 +73,11 @@ pub struct Accountability {
     pub role: Option<String>,
     /// `fetchRolesTree` result — root-first role ids the request resolves into.
     pub roles: Vec<String>,
+    /// Admin accountability: every permission check auto-passes.
     pub admin: bool,
+    /// App-access accountability.
     pub app: bool,
+    /// The request ip the fork's accountability carries.
     pub ip: String,
     /// Share session id when the request rides a public share.
     pub session: Option<String>,
@@ -143,10 +150,13 @@ impl Accountability {
 pub struct PermissionFilter(Value);
 
 impl PermissionFilter {
+    /// Adopts a raw permission JSON as the filter payload.
     pub fn from_json(value: Value) -> Self {
         Self(value)
     }
 
+    /// The empty filter: an object with no keys, matching the fork's
+    /// all-allowing empty permission value.
     pub fn empty() -> Self {
         Self(Value::Object(Map::new()))
     }

@@ -18,7 +18,8 @@
 //! rig's `tool::ToolOutput`, so tools are rig-dispatchable as-is.
 //!
 //! [`NoopAgent`] demonstrates the valve posture every unimplemented feature
-//! takes during the migration: report [`DirectusError::NotImplemented`] so
+//! takes during the migration: report
+//! [`directus_core::error::DirectusError::NotImplemented`] so
 //! the router falls through to the next rung (native → proxy → node) instead
 //! of faking behavior.
 
@@ -30,10 +31,11 @@ pub use tool::{AgentTool, ToolOutput};
 /// Something that can carry a conversation/plan. The rig-backed agent
 /// implementation (completion loop, provider bindings) lands at M4.
 pub trait Agent {
+    /// The stable tool name the agent layer dispatches on.
     fn name(&self) -> &str;
 
     /// One step of the agent loop. Returning
-    /// [`DirectusError::NotImplemented`] is the *expected* M0 behavior: it is
+    /// [`directus_core::error::DirectusError::NotImplemented`] is the *expected* M0 behavior: it is
     /// the fallback-to-Node valve, not an error to swallow.
     fn step(&mut self, input: &str) -> directus_core::DirectusResult<String>;
 }

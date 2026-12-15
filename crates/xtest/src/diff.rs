@@ -21,6 +21,7 @@ pub const EXCERPT_MAX: usize = 400;
 /// A normalized capture: what the differ sees on both sides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Captured {
+    /// The response status code.
     pub status: u16,
     /// Selected headers, normalized (`normalize::select_headers`).
     pub headers: Vec<(String, String)>,
@@ -32,14 +33,18 @@ pub struct Captured {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
+    /// The status line diverged.
     Status,
+    /// The named header diverged.
     Header(&'static str),
+    /// The body bytes diverged.
     Body,
 }
 
 /// One divergence with the offending bytes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Divergence {
+    /// Which field disagreed.
     pub field: Field,
     /// Offending bytes on the oracle (Node) side, excerpted.
     pub expected: String,
@@ -50,7 +55,9 @@ pub struct Divergence {
 /// Result of diffing one fixture's two captures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
+    /// Byte-equal on every selected field.
     Equal,
+    /// The named divergences (excerpts included).
     Diverged(Vec<Divergence>),
 }
 

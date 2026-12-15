@@ -20,7 +20,9 @@ use std::path::Path;
 /// One fixture's shadow comparison result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowRow {
+    /// The fixture's id.
     pub fixture_id: String,
+    /// The surface the fixture rides (fixture's declared lane).
     pub surface: String,
     /// Node's normalized status/body size for the report line.
     pub node_status: u16,

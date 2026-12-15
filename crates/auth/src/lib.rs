@@ -32,6 +32,8 @@ use std::fmt;
 pub struct Token(String);
 
 impl Token {
+    /// Wraps the raw bearer material. There is no Copy/Display: a token is
+    /// secret-bearing, never printable.
     pub fn new(raw: impl Into<String>) -> Self {
         Self(raw.into())
     }
@@ -66,10 +68,13 @@ pub enum TokenKind {
 /// An authenticated (or anonymous) request identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
+    /// The opaque token the session authenticated with.
     pub token: Token,
+    /// Which token family the session came from.
     pub kind: TokenKind,
     /// `directus_users.id`, `None` for fully public accountability.
     pub account: Option<String>,
+    /// `directus_roles.id`, when verified against a user.
     pub role: Option<String>,
     /// Unix-epoch milliseconds; `None` means "does not expire" (static tokens).
     pub expires_at_unix_ms: Option<i64>,
@@ -101,7 +106,9 @@ impl Session {
 /// Login payload for `/auth/login` (M4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credentials {
+    /// The login email (the fork's `identifier`).
     pub email: String,
+    /// The submitted password, as an opaque token value.
     pub password: Token,
 }
 

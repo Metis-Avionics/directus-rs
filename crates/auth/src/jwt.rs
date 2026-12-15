@@ -281,7 +281,9 @@ pub struct TokenClaims {
     pub id: Option<String>,
     /// `role` claim (`directus_roles.id`) — required present by verify.
     pub role: Option<String>,
+    /// The `app_access` claim, when the fork's mint carries it.
     pub app_access: Option<bool>,
+    /// The `admin_access` claim, when the fork's mint carries it.
     pub admin_access: Option<bool>,
     /// Session token id when the JWT carries one.
     pub session: Option<String>,
@@ -290,6 +292,8 @@ pub struct TokenClaims {
 }
 
 impl TokenClaims {
+    /// Parses the fork's minted claim map; every optional claim reads as
+    /// `None` when absent, mirroring upstream's optional spread.
     pub fn from_payload(payload: &serde_json::Value) -> Self {
         Self {
             id: payload

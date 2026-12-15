@@ -24,8 +24,11 @@ use std::path::Path;
 /// A negative case result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NegativeRow {
+    /// The fixture's id.
     pub fixture_id: String,
+    /// The error status the fixture declares.
     pub expected_status: u16,
+    /// The error wire code the fixture declares.
     pub expected_code: String,
     /// Observed status from the live replay (0 = dispatch failed).
     pub observed_status: u16,
@@ -33,6 +36,7 @@ pub struct NegativeRow {
     pub replay_matches_golden: Option<bool>,
     /// PARITY verdict: rust vs node normalized bytes (no candidate → None).
     pub rust_matches_node: Option<bool>,
+    /// Typed failures during the replay, surfaced verbatim.
     pub errors: Vec<String>,
 }
 

@@ -16,8 +16,11 @@ use serde_json::Value;
 
 /// Which token the fixture carries. Resolved at runtime by the runner.
 pub const AUTH_ADMIN: &str = "admin";
+/// The anonymous (no auth) lane the matrix always covers.
 pub const AUTH_ANONYMOUS: &str = "anonymous";
+/// The deliberately-invalid bearer lane (401 byte-parity).
 pub const AUTH_BAD_TOKEN: &str = "bad-token";
+/// The auth lanes every fixture must cover (admin + anonymous + bad token).
 pub const AUTH_ROLES: [&str; 3] = [AUTH_ADMIN, AUTH_ANONYMOUS, AUTH_BAD_TOKEN];
 
 /// Methods the matrix is allowed to express (the read surface + the removed

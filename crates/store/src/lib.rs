@@ -34,6 +34,7 @@ pub struct RecordRef {
 }
 
 impl RecordRef {
+    /// Names one stored object by its collection and id.
     pub fn new(collection: impl Into<String>, id: impl Into<String>) -> Self {
         Self {
             collection: collection.into(),
@@ -48,10 +49,12 @@ impl RecordRef {
 pub struct Digest(String);
 
 impl Digest {
+    /// Builds a digest record from the algorithm name and its hex body.
     pub fn new(algorithm: &str, hex: &str) -> Self {
         Self(format!("{algorithm}:{hex}"))
     }
 
+    /// The digest body (hex), without the algorithm prefix.
     pub fn as_raw(&self) -> &str {
         &self.0
     }

@@ -57,6 +57,7 @@ impl AggregateParity {
 /// stays a two-argument call (fork passes a `Context` object likewise).
 /// `Send + Sync` bounds keep the handler future shareable across tokio tasks.
 pub struct GateContext<'a> {
+    /// The relational hop resolver for filter/selection traversal.
     pub resolver: &'a (dyn RelationResolver + Sync),
     /// Registry lookup: active status per collection (`archived` = inactive).
     pub collection_status: &'a (dyn Fn(&str) -> Option<String> + Sync),
@@ -64,6 +65,9 @@ pub struct GateContext<'a> {
     pub schema_fields: &'a (dyn Fn(&str) -> Option<BTreeSet<String>> + Sync),
 }
 
+/// The read/other-permission evaluation path: process the query AST through
+/// the permission gate against `db` and `identity`, returning the outcome
+/// typed by the [`GateOutcome`] contract.
 pub async fn process_ast(
     db: &directus_db::Db,
     context: &GateContext<'_>,

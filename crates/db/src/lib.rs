@@ -80,7 +80,9 @@ mod contract {
 
 #[cfg(feature = "loom-tests")]
 mod loom {
+    #[allow(unused_imports)] // loom model imports by convention
     use super::*;
+    #[allow(unused_imports)]
     use serde_json::json;
 
     /// Smoke loom test: pool + parameterized fragment + concurrent readers.
@@ -191,12 +193,19 @@ mod engine_tests {
 /// (`DatabaseClient` strings, `Driver` strings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
+    /// The postgres family (and its cockroach twin's semantics via `Db`).
     Postgres,
+    /// The MySQL family.
     MySql,
+    /// CockroachDB (postgres wire, fork-native client spelling).
     CockroachDb,
+    /// SQLite (the test harness rung).
     Sqlite,
+    /// Oracle (recognized; no in-tree rung).
     Oracle,
+    /// Microsoft SQL Server (recognized; no in-tree rung).
     MsSql,
+    /// Amazon Redshift (recognized; no in-tree rung).
     Redshift,
 }
 
@@ -208,6 +217,7 @@ pub enum Dialect {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown database client/driver: {value}")]
 pub struct UnknownClientError {
+    /// The config value that named neither a client nor a driver.
     pub value: String,
 }
 

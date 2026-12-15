@@ -29,8 +29,11 @@ pub const QUERY_LIMIT_MAX_UNSET: bool = true;
 pub type Aggregate = Vec<(String, AggregateValue)>;
 
 #[derive(Debug, Clone, PartialEq)]
+/// One aggregate value: the executable shape, or the fork's crash shape.
 pub enum AggregateValue {
+    /// The executable shape: field names.
     Fields(Vec<String>),
+    /// A non-array object — retained as the fork's crash trigger shape.
     InvalidObject(Value),
 }
 
@@ -58,19 +61,29 @@ impl AggregateValue {
 /// serves; byte-invisible values stay fork-shaped).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ItemsQuery {
+    /// Requested fields (`fields` param, split to arrays).
     pub fields: Option<Vec<String>>,
+    /// The sort list (sanitized, each parsed to a SortItem downstream).
     pub sort: Option<Vec<String>>,
+    /// The filter JSON, after validation.
     pub filter: Option<Value>,
+    /// Raw limit (`-1` = unlimited per the fork).
     pub limit: Option<i64>,
+    /// Raw offset.
     pub offset: Option<i64>,
+    /// The page sugar, when `offset` is absent.
     pub page: Option<i64>,
     /// Validated meta subset — the fork accepts ONLY total_count/filter_count.
     pub meta: Option<Vec<String>>,
+    /// The validated `search` term, when present.
     pub search: Option<String>,
+    /// Group-by field names.
     pub group: Option<Vec<String>>,
+    /// Aggregate entries in request order.
     pub aggregate: Option<Aggregate>,
     /// Deep tree, sanitizer-shaped (sub-params under `_`-keys).
     pub deep: Option<Value>,
+    /// Requested aliases (`alias` param), keyed by field.
     pub alias: Option<BTreeMap<String, String>>,
 }
 
@@ -109,7 +122,9 @@ pub struct QueryLimits {
 /// Sort item (`-field` → desc), fork `sanitizeSort` accepts any strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortItem {
+    /// The field the sort names.
     pub field: String,
+    /// Whether `-field` (descending) was requested.
     pub desc: bool,
 }
 

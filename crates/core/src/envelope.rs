@@ -21,7 +21,9 @@ use serde_json::{Map, Value};
 /// One entry of the failure envelope: `message` + `extensions` (`code` last).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ErrorEntry {
+    /// The human message (the `errors[0].message` field).
     pub message: String,
+    /// The extension map; `code` is the key the encoder appends last.
     pub extensions: Map<String, Value>,
 }
 
@@ -41,10 +43,12 @@ impl ErrorEntry {
 /// The failure envelope `{ "errors": [ … ] }`.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ErrorEnvelope {
+    /// The one-or-more failure entries, in the order the fork would emit them.
     pub errors: Vec<ErrorEntry>,
 }
 
 impl ErrorEnvelope {
+    /// A one-entry envelope, as a single `DirectusError` puts on the wire.
     pub fn single(error: &DirectusError) -> Self {
         Self {
             errors: vec![ErrorEntry::from_directus(error)],
@@ -69,11 +73,20 @@ impl ErrorEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvelopeDecodeError {
     #[error("`errors` must be an array")]
+    /// The body's `errors` member was not an array.
     NotAnArray,
     #[error("error entry [{index}] is not an object")]
-    NotAnObject { index: usize },
+    /// The array entry at `index` is not a JSON object.
+    NotAnObject {
+        /// The array position that is not an object.
+        index: usize,
+    },
     #[error("error entry [{index}] is missing `extensions.code`")]
-    MissingCode { index: usize },
+    /// The array entry at `index` lacks the mandatory `extensions.code`.
+    MissingCode {
+        /// The array position missing its `code`.
+        index: usize,
+    },
 }
 
 impl ErrorEnvelope {
@@ -127,10 +140,12 @@ impl ErrorEnvelope {
 /// The success envelope `{ "data": … }` produced by the `respond` middleware.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct DataEnvelope<T> {
+    /// The `data` member the respond middleware emits.
     pub data: T,
 }
 
 impl<T> DataEnvelope<T> {
+    /// Wraps `data` in the success envelope shape.
     pub fn new(data: T) -> Self {
         Self { data }
     }

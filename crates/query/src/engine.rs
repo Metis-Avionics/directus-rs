@@ -22,8 +22,11 @@ use std::collections::BTreeSet;
 /// documented seam).
 #[derive(Clone)]
 pub struct Engine<'a> {
+    /// The database the SQL runs on.
     pub db: &'a Db,
+    /// The schema the query resolves against.
     pub schema: &'a RegistrySchema,
+    /// The permission rows merged into every query (field-mask seam).
     pub gate_rows: Vec<directus_permissions::policy::PermissionRow>,
 }
 
@@ -169,6 +172,9 @@ impl Engine<'_> {
         }
     }
 
+    /// Runs a root query with nested children — the deep-select executor
+    /// (`read_by_query` with relations fan out to per-child queries shaped
+    /// back into the response).
     pub async fn run_root_with_children(
         &self,
         collection: &str,

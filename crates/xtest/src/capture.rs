@@ -65,9 +65,13 @@ pub fn frame_for(
 /// One captured (normalized) response for a fixture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedFixture {
+    /// The fixture's id (stem / declared identity).
     pub fixture_id: String,
+    /// The response status code.
     pub status: u16,
+    /// The selected headers, insertion order preserved.
     pub headers: Vec<(String, String)>,
+    /// The normalized body bytes.
     pub body: String,
     /// Normalization rules that fired on this capture.
     pub rules: Vec<String>,
@@ -123,8 +127,11 @@ fn iso8601_now() -> String {
 /// Golden record as persisted (JSON schema v1).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Golden {
+    /// The golden schema version this file was written under.
     pub schema: u8,
+    /// The fixture's id.
     pub fixture_id: String,
+    /// The response status code.
     pub status: u16,
     /// Selected headers, insertion order preserved.
     pub headers: BTreeMap<String, String>,
@@ -133,12 +140,16 @@ pub struct Golden {
     /// Normalization rules that fired on this capture.
     #[serde(default)]
     pub normalizations: Vec<String>,
+    /// When the capture ran (ISO-8601 Z).
     pub captured_at: String,
+    /// `NODE_ENV` the reference ran under.
     pub node_env: String,
+    /// Which reference instance produced it (URL).
     pub reference_url: String,
 }
 
 impl Golden {
+    /// Builds a persisted golden from a live capture.
     pub fn from_captured(captured: &CapturedFixture, reference_url: &str) -> Self {
         // BTreeMap keeps the golden file stable/canonical while preserving the
         // declared header order (SELECTED_HEADERS is alphabetical here, which

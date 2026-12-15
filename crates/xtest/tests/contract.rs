@@ -13,7 +13,8 @@
 //!   when expected);
 //! * the normalizer's declared coverage actually covers the recorded data
 //!   (headers seen in goldens ⊆ captured_headers; rules fired ⊆ body_rules);
-//! * [contract.xtask].required_gates equals the xtask ci steps, in order;
+//! * [contract.xtask].required_gates equals the xtask ci steps, in order
+//!   (eight gates since the docs wave; `doc` strict via the runner);
 //! * the [program].program_record_hash pin (72de746) is present;
 //! * [contract.githooks]: the git hooks invoke the declared gates verbatim —
 //!   pre-commit the fast scope (`cargo xtask ci --fast`), pre-push the full
@@ -250,6 +251,7 @@ fn required_gates_list_equals_the_ci_steps() {
         "fmt-check",
         "clippy",
         "test",
+        "doc",
         "deny",
         "loom-compile",
         "contract",
@@ -354,7 +356,7 @@ fn githooks_invoke_the_declared_gate_scopes() {
     );
     assert!(
         !PRE_PUSH_HOOK.contains("--fast"),
-        "pre-push runs the FULL seven-step gate; the fast scope is pre-commit's lane"
+        "pre-push runs the FULL eight-step gate; the fast scope is pre-commit's lane"
     );
 
     // The pre-commit tetanus quick-greps are additive (after the lane steps),

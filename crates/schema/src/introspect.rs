@@ -9,18 +9,21 @@
 //! single-read defaults and create read-backs all emit keys in the inspector's
 //! column order, and each dialect's inspector reads its catalog differently
 //! (pg/sqlite keep definition order; MySQL 8/9's data dictionary returns
-//! alphabetical — see [`introspect_mysql`]).
+//! alphabetical — see `introspect_mysql` (private).
 
 use directus_db::{Db, DbError};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq)]
+/// One physically introspected column (dialect-normalized by the module).
 pub struct DbColumn {
+    /// The column name, as the dialect reports it.
     pub name: String,
     /// Raw dialect spelling (`varchar(255)`, `INTEGER`, `character varying`,
     /// `jsonb`, …) — the fork carries `column.data_type` through unchanged.
     pub data_type: String,
+    /// Whether the column is NOT NULL.
     pub not_null: bool,
     /// Raw default literal as the dialect reports it (`''0''`-style quoting
     /// normalized by [`crate::meta::default_value_for`]).
@@ -28,8 +31,11 @@ pub struct DbColumn {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// One physically introspected table: columns plus its single-column PK.
 pub struct DbTable {
+    /// The physical table name.
     pub name: String,
+    /// The columns, in introspection order.
     pub columns: Vec<DbColumn>,
     /// Single-column primary key; composite keys make the collection invalid
     /// upstream (the fork's inspector reports `primary` only for the single case).
@@ -37,6 +43,7 @@ pub struct DbTable {
 }
 
 impl DbTable {
+    /// The single-column primary key, when the table has one.
     pub fn primary_key(&self) -> Option<String> {
         self.primary_key.clone()
     }
@@ -45,6 +52,7 @@ impl DbTable {
 /// `schemaOverview`-adjacent result: tables keyed by name.
 #[derive(Debug, Clone, Default)]
 pub struct DbIntrospection {
+    /// Tables keyed by name (alphabetical on every fixture table).
     pub tables: BTreeMap<String, DbTable>,
 }
 

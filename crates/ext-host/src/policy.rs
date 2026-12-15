@@ -29,15 +29,26 @@ pub enum ImportPolicyError {
     /// An npm specifier (bare package, `@scope/pkg`, subpaths) — npm is not
     /// vendored in this host (doctrine: no Node ecosystem dependency ever).
     #[error("npm specifier \"{specifier}\" denied: this host is vendor-only (no npm resolution)")]
-    NpmDenied { specifier: String },
+    NpmDenied {
+        /// The refused npm specifier.
+        specifier: String,
+    },
     /// A bare node built-in (`fs`, `node:fs`, `fs/promises`, …) — there is no
     /// Node runtime behind this host (doctrine Q1=C: no Node, ever).
     #[error("node built-in \"{specifier}\" denied: no Node runtime exists in this host")]
-    BareBuiltinDenied { specifier: String },
+    BareBuiltinDenied {
+        /// The refused bare/builtin specifier.
+        specifier: String,
+    },
     /// Outside the vendor scope: absolute paths, non-`api` `directus:*`
     /// namespaces, URL/file/data schemes, empties.
     #[error("specifier \"{specifier}\" (from {referrer}) is outside the vendor scope")]
-    OutsideScope { specifier: String, referrer: String },
+    OutsideScope {
+        /// The refused specifier.
+        specifier: String,
+        /// The extension module that issued the import.
+        referrer: String,
+    },
 }
 
 impl ImportPolicyError {
@@ -57,7 +68,10 @@ pub enum Resolution {
     ParityModule,
     /// An extension-relative (vendored) source path — the host loads it from
     /// the manifest's vendored source map.
-    Relative { specifier: String },
+    Relative {
+        /// The vendored source path, as named by the manifest's source map.
+        specifier: String,
+    },
 }
 
 /// The resolver. Pure decision function — deterministic, zero I/O, called at

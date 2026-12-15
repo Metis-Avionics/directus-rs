@@ -50,10 +50,18 @@ pub const SDK_SURFACE: [&str; 3] = ["log", "sleep", "request"];
 pub enum ParityError {
     /// The fork's `throw new TypeError(<message>)`.
     #[error("{message}")]
-    TypeError { message: String },
+    /// A fork-parity TypeError (the extension raised an expected fault).
+    TypeError {
+        /// The byte-exact message the fork threw.
+        message: String,
+    },
     /// The fork's `throw new Error(<message>)` (permission denials).
     #[error("{message}")]
-    Permission { message: String },
+    /// A fork-parity permission denial.
+    Permission {
+        /// The byte-exact message the fork threw.
+        message: String,
+    },
 }
 
 impl ParityError {

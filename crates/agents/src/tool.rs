@@ -25,7 +25,8 @@ pub trait AgentTool {
     /// One-line description the model sees.
     fn description(&self) -> &str;
 
-    /// Run the tool. Failures must be [`DirectusError`] values so the wire
+    /// Run the tool. Failures must be values of
+    /// [`directus_core::error::DirectusError`] so the wire
     /// error surface stays uniform (`INVALID_PAYLOAD`-style codes, no ad-hoc
     /// strings).
     fn invoke(&self, args: &Value) -> directus_core::DirectusResult<ToolOutput>;

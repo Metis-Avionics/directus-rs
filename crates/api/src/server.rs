@@ -41,6 +41,8 @@ use directus_core::error::DirectusError;
 use directus_permissions::Accountability;
 use directus_query::qs::parse_qs;
 
+/// The api's router: the read-slice routes plus the console mount (feature
+/// `console`, default on), built on the shared app state.
 pub fn router(state: AppState) -> Router {
     let app = Router::new()
         .route("/server/ping", get(ping))

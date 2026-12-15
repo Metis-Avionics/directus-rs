@@ -22,11 +22,17 @@ fn optional_string(row: &RowMap, key: &str) -> Option<String> {
 /// `directus_collections` row subset the registry overlays.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectionRow {
+    /// `directus_collections.collection`.
     pub collection: String,
+    /// `singleton` after the fork's toBoolean pass.
     pub singleton: bool,
+    /// `meta.note` (raw passthrough).
     pub note: Value,
+    /// `meta.sort_field`, when set.
     pub sort_field: Option<String>,
+    /// `meta.accountability`, when set.
     pub accountability: Option<String>,
+    /// `meta.status`, when set.
     pub status: Option<String>,
     /// Full raw row (fork passes `collectionMeta` through `toBoolean` etc.).
     pub raw: RowMap,
@@ -35,22 +41,32 @@ pub struct CollectionRow {
 /// `directus_fields` row subset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldRow {
+    /// `directus_fields.collection`.
     pub collection: String,
+    /// The field's name.
     pub field: String,
     /// `toArray(special)` — the fork splits on ','.
     pub special: Vec<String>,
+    /// `searchable` after the fork's toBoolean pass.
     pub searchable: bool,
+    /// Full raw row (fork passes `fieldMeta` through).
     pub raw: RowMap,
 }
 
 /// `directus_relations` row subset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelationRow {
+    /// The many-side collection (m2o holder or o2m link).
     pub many_collection: String,
+    /// The many-side field.
     pub many_field: String,
+    /// The one-side collection.
     pub one_collection: String,
+    /// The o2m `one_field`, when the relation is named from the one side.
     pub one_field: Option<String>,
+    /// The `junction_field` for m2m, when set.
     pub junction_field: Option<String>,
+    /// Full raw row (key order preserved for fidelity).
     pub raw: RowMap,
 }
 

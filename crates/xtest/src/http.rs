@@ -68,6 +68,7 @@ impl RequestFrame {
 /// A parsed HTTP/1.1 response: status, headers in wire order, exact body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
+    /// The status line's code.
     pub status: u16,
     /// Lowercased header names, values as received.
     pub headers: Vec<(String, String)>,

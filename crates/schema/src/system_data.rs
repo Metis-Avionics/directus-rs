@@ -14,14 +14,22 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One pinned system collection: a `directus_collections` row's meta fields.
 pub struct SystemCollectionRow {
+    /// The system collection's name.
     pub collection: &'static str,
+    /// Whether it is a singleton (the yaml `singleton: true` ones).
     pub singleton: bool,
+    /// The yaml note, when one is pinned.
     pub note: Option<&'static str>,
+    /// The pinned sort field, when any.
     pub sort_field: Option<&'static str>,
+    /// The pinned accountability, or `None` for the yaml `accountability: null`
+    /// overrides.
     pub accountability: Option<&'static str>,
 }
 
+/// The pinned system rows the registry overlays (contract-table backed).
 pub fn system_collection_rows() -> &'static [SystemCollectionRow] {
     SYSTEM_ROWS
 }

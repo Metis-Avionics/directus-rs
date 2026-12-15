@@ -45,6 +45,7 @@ pub struct Sql {
 }
 
 impl Sql {
+    /// The all-fragment: every lane empty, no conditions, no bindings.
     pub fn empty() -> Self {
         Self::default()
     }

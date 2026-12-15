@@ -36,4 +36,5 @@ pub use qs::parse_qs;
 
 /// Row alias parity with the fork (`Item` = row map).
 pub type Item = serde_json::Map<String, serde_json::Value>;
+/// The SQL-authoritative row shape: whatever the repository returns, unshaped.
 pub type Row = Item;

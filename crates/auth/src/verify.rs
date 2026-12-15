@@ -36,13 +36,21 @@ fn qid(db: &Db, identifier: &str) -> String {
 /// `fetchRolesTree` result (root → starting role order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedIdentity {
+    /// `directus_users.id`, `None` for public.
     pub user: Option<String>,
+    /// `directus_roles.id`, `None` for public.
     pub role: Option<String>,
+    /// The `fetchRolesTree` walk (root first, as the permission engine consumes).
     pub roles: Vec<String>,
+    /// Whether the role tree grants admin.
     pub admin: bool,
+    /// Whether the role tree grants app access.
     pub app: bool,
+    /// The share id when the request rides a share link.
     pub share: Option<String>,
+    /// The session token id, when the verifier saw one.
     pub session: Option<String>,
+    /// The request ip, as the fork's accountability records it.
     pub ip: String,
 }
 

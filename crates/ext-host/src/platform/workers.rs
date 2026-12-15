@@ -66,7 +66,13 @@ pub enum SubmitError {
     /// The payload exceeds the sealed-body bound — pre-checked here so the
     /// rejection is typed BEFORE any crypto work.
     #[error("payload of {len} bytes exceeds the sealed-body bound {max}")]
-    BodyTooLarge { len: usize, max: usize },
+    /// The sealed payload crossed the codec's hard 2 MiB cap.
+    BodyTooLarge {
+        /// The payload's byte length.
+        len: usize,
+        /// The sealed-body cap it exceeded.
+        max: usize,
+    },
     /// The SDK payload failed JSON serialization (typed, loud — not a
     /// subverted crypto failure class).
     #[error("payload serialization: {0}")]

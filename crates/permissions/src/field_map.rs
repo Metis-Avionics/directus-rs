@@ -33,12 +33,14 @@ pub type AggregateInput = Vec<(String, AggregateValue)>;
 /// crash shape (PARITY_HARNESS.md §3, quirk 5).
 #[derive(Debug, Clone, PartialEq)]
 pub enum AggregateValue {
+    /// The executable shape: field names (split out of a string or listed).
     Fields(Vec<String>),
     /// Non-iterable shape (`{sum: {views: …}}`) — the fork-byte 500 trigger.
     InvalidObject(Value),
 }
 
 impl AggregateValue {
+    /// Classifies a raw `aggregate` query value into the fork's three shapes.
     pub fn from_query_value(value: &Value) -> Self {
         match value {
             Value::Array(items) => Self::Fields(
@@ -59,7 +61,9 @@ impl AggregateValue {
 /// One path entry: the collection the path resolves into + fields touched.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PathEntry {
+    /// The collection the path resolves into.
     pub collection: String,
+    /// The field names touched at that path.
     pub fields: BTreeSet<String>,
 }
 
@@ -67,7 +71,9 @@ pub struct PathEntry {
 /// (the root path is the empty string). Structurally the fork's `FieldMap`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FieldMap {
+    /// Paths under the read group (what accountability may see).
     pub read: BTreeMap<String, PathEntry>,
+    /// Paths under every other group (filter, aggregate, sort, …).
     pub other: BTreeMap<String, PathEntry>,
 }
 
@@ -114,10 +120,15 @@ enum Group {
 ///   (`extractFieldsFromChildren`: root children at path `''` → other group).
 #[derive(Debug, Clone, Default)]
 pub struct FieldMapQuery {
+    /// Selection paths (fields the response wants).
     pub selection: Vec<SelectionPath>,
+    /// Filter paths, each dot-split.
     pub filter_paths: Vec<Vec<String>>,
+    /// Sort parts, dot-split (the only dotted-splitter, like the fork).
     pub sort_parts: Vec<Vec<String>>,
+    /// Aggregate input in request order, if requested.
     pub aggregate: Option<AggregateInput>,
+    /// Group-by fields.
     pub group: Vec<String>,
 }
 
@@ -126,7 +137,9 @@ pub struct FieldMapQuery {
 /// fields `['name']` — the relation hop resolves via the schema.
 #[derive(Debug, Clone, Default)]
 pub struct SelectionPath {
+    /// The relation hops from the queried collection (empty at the root).
     pub path: Vec<String>,
+    /// The field names requested at that path.
     pub fields: Vec<String>,
 }
 
@@ -134,6 +147,7 @@ pub struct SelectionPath {
 /// aggregate-crash detection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldMapOutcome {
+    /// A built field map.
     Map(FieldMap),
     /// `TypeError: fields is not iterable` — the fork's aggregate extractor
     /// crash shape.
@@ -144,6 +158,7 @@ pub enum FieldMapOutcome {
 /// collection for `collection.field` in EITHER direction (m2o many-side →
 /// one-side, o2m via `one_field`).
 pub trait RelationResolver {
+    /// The related collection for `collection.field`, `None` when not a relation.
     fn related_of(&self, collection: &str, field: &str) -> Option<String>;
 }
 

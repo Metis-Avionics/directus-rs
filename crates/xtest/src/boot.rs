@@ -30,7 +30,9 @@ pub struct BootConfig {
     pub db_path: PathBuf,
     /// The reference fork checkout (`/home/mint/directus`).
     pub reference_dir: PathBuf,
+    /// The bootstrap admin's email (the seed step's identity).
     pub admin_email: String,
+    /// The bootstrap admin's password.
     pub admin_password: String,
     /// Delete the sqlite file first (fresh install ⇒ admin bootstrap).
     pub fresh: bool,
@@ -62,6 +64,7 @@ impl BootConfig {
         self.reference_dir.join("api")
     }
 
+    /// `http://host:port` — the base every fixture request rides.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr())
     }
@@ -85,6 +88,7 @@ impl Drop for ChildGuard {
 
 /// A running reference + its admin token.
 pub struct ReferenceBoot {
+    /// The configuration the reference booted with.
     pub config: BootConfig,
     /// Admin token from `/auth/login` (after fresh bootstrap + seed).
     pub admin_token: String,

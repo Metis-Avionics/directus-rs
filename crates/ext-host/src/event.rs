@@ -302,10 +302,18 @@ pub enum ActionDispatchError {
     /// The action lane is unavailable (substrate down — dead-letter ladder
     /// governs after bounded retries at the substrate, Q4=A).
     #[error("action lane unavailable for {event:?}")]
-    LaneUnavailable { event: String },
+    LaneUnavailable {
+        /// The event's subject the action lane names.
+        event: String,
+    },
     /// The lane rejected the envelope (identity grammar, sealed cap).
     #[error("action envelope rejected for {event:?}: {reason}")]
-    EnvelopeRejected { event: String, reason: String },
+    EnvelopeRejected {
+        /// The event's subject the action lane names.
+        event: String,
+        /// Why the sealed envelope was rejected.
+        reason: String,
+    },
 }
 
 /// The action half of the event bridge — DURABLE BY DEFAULT (Q4=A): a

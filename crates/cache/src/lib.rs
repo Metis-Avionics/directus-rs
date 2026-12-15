@@ -73,6 +73,7 @@ impl CacheKey {
         Self(raw.into())
     }
 
+    /// The underlying key string, for the tier adapters that key on bytes.
     pub fn as_raw(&self) -> &str {
         &self.0
     }

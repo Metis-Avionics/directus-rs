@@ -13,7 +13,7 @@
 //! (fork: `api/src/middleware/errors/error-handler.ts`). [`crate::envelope`]
 //! reproduces exactly that key order.
 //!
-//! `DirectusError` intentionally uses a hand-written [`Display`]: several
+//! `DirectusError` intentionally uses a hand-written `Display`: several
 //! upstream message constructors are conditional string concatenations, which
 //! must be reproduced branch-for-branch rather than approximated.
 //!
@@ -28,8 +28,11 @@ use std::fmt;
 /// `{ collection, field, related }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CyclicalRelation {
+    /// The collection the cycle's edge starts from.
     pub collection: String,
+    /// The field carrying the relational edge.
     pub field: String,
+    /// The collection the edge points into.
     pub related: String,
 }
 
@@ -37,16 +40,24 @@ pub struct CyclicalRelation {
 /// Serialized on the wire with the exact upstream snake_case strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LicenseInvalidFailure {
+    /// The license server could not verify the key.
     Verification,
+    /// The key's validity window has closed.
     Expired,
+    /// The license was canceled by its holder.
     Canceled,
+    /// The license was suspended.
     Suspended,
+    /// The key itself is not a valid license key.
     InvalidKey,
+    /// The key's activation allowance is exhausted.
     ActivationLimit,
+    /// The key does not match the instance it is bound to.
     BindingMismatch,
 }
 
 impl LicenseInvalidFailure {
+    /// The wire string for the license failure (upstream snake_case).
     pub fn as_wire(&self) -> &'static str {
         match self {
             Self::Verification => "verification",
@@ -76,38 +87,57 @@ pub enum DirectusError {
     /// **AddonQuantityOutOfRangeError** · `ADDON_QUANTITY_OUT_OF_RANGE` · 422
     AddonQuantityOutOfRange,
     /// **CollectionInactiveError** · `COLLECTION_INACTIVE` · 403
-    CollectionInactive { collection: String },
+    CollectionInactive {
+        /// The inactive collection's name.
+        collection: String,
+    },
     /// **ContainsNullValuesError** · `CONTAINS_NULL_VALUES` · 400
-    ContainsNullValues { collection: String, field: String },
+    ContainsNullValues {
+        /// The collection holding the offending field.
+        collection: String,
+        /// The field that must not be null.
+        field: String,
+    },
     /// **ContentTooLargeError** · `CONTENT_TOO_LARGE` · 413
     ContentTooLarge,
     /// **EmailLimitExceededError** · `EMAIL_LIMIT_EXCEEDED` · 429
     EmailLimitExceeded {
+        /// The upstream `points` limit (absent in some upstream paths).
         points: Option<u64>,
         /// Upstream `duration` is in seconds; the message renders `duration * 1000`
         /// through the long human form of the `ms` library.
         duration_secs: Option<u64>,
+        /// The upstream optional free-text `message`.
         message: Option<String>,
     },
     /// **ForbiddenError** · `FORBIDDEN` · 403
-    Forbidden { reason: Option<String> },
+    Forbidden {
+        /// Upstream `reason?: string`, omitted from the wire when absent.
+        reason: Option<String>,
+    },
     /// **HitRateLimitError** · `REQUESTS_EXCEEDED` · 429
     ///
     /// The message is fixed at construction time against `Date.now()`
     /// (upstream behavior): [`DirectusError::hit_rate_limit`] derives
     /// `retry_after_ms`, while `reset_unix_ms` feeds the `reset` extension.
     HitRateLimit {
+        /// The configured rate-limit cap that was hit.
         limit: u32,
+        /// When the limiter window resets (upstream `Date.now()` + `reset`).
         reset_unix_ms: i64,
+        /// How long the caller must wait (upstream `msBeforeNext`).
         retry_after_ms: i64,
     },
     /// **IllegalAssetTransformationError** · `ILLEGAL_ASSET_TRANSFORMATION` · 400
     IllegalAssetTransformation {
+        /// The transformations the request named that the schema forbids.
         invalid_transformations: Vec<String>,
     },
-    /// **ImportCyclicalRelationError** · `IMPORT_CYCLICAL_RELATION` · 422
+    /// **ImportCyclicalRelationError** · `IMPORT_CYCICAL`-shaped family member · 422
     ImportCyclicalRelation {
+        /// The collections involved in the cycle.
         collections: Vec<String>,
+        /// The concrete edges forming the cycle.
         relations: Vec<CyclicalRelation>,
     },
     /// **InternalServerError** · `INTERNAL_SERVER_ERROR` · 500
@@ -119,9 +149,13 @@ pub enum DirectusError {
     /// Upstream extensions keep `collection/field/value/constraint` on the wire
     /// even when `null`; [`Self::extensions`] reproduces that.
     InvalidForeignKey {
+        /// The collection holding the foreign key (may be absent upstream).
         collection: Option<String>,
+        /// The foreign-key field (may be absent upstream).
         field: Option<String>,
+        /// The rejected value (may be absent upstream).
         value: Option<String>,
+        /// The constraint that spoke (may be absent upstream).
         constraint: Option<String>,
     },
     /// **InvalidInviteError** · `INVALID_INVITE` · 400
@@ -131,42 +165,61 @@ pub enum DirectusError {
     /// **InvalidOtpError** · `INVALID_OTP` · 401
     InvalidOtp,
     /// **InvalidPayloadError** · `INVALID_PAYLOAD` · 400
-    InvalidPayload { reason: String },
+    InvalidPayload {
+        /// Why the payload failed validation.
+        reason: String,
+    },
     /// **InvalidPathParameterError** · `INVALID_PATH_PARAMETER` · 400
-    InvalidPathParameter { reason: String },
+    InvalidPathParameter {
+        /// Why the path parameter failed validation.
+        reason: String,
+    },
     /// **InvalidProviderError** · `INVALID_PROVIDER` · 403
     InvalidProvider,
     /// **InvalidProviderConfigError** · `INVALID_PROVIDER_CONFIG` · 503
     InvalidProviderConfig {
+        /// The misconfigured provider's name.
         provider: String,
         /// Upstream `reason?: string` — optional, so omitted from the wire
         /// when absent (unlike the `null`-keeping family above).
         reason: Option<String>,
     },
     /// **InvalidQueryError** · `INVALID_QUERY` · 400
-    InvalidQuery { reason: String },
+    InvalidQuery {
+        /// Why the query string/params failed validation.
+        reason: String,
+    },
     /// **InvalidTokenError** · `INVALID_TOKEN` · 403
     ///
     /// Note: upstream status is **403**, not 401.
     InvalidToken,
     /// **LicenseInvalidError** · `LICENSE_INVALID` · 400
     LicenseInvalid {
+        /// Which invalid license state rejected the key.
         failure: LicenseInvalidFailure,
+        /// The reason the license rejected the key.
         reason: String,
     },
     /// **LimitExceededError** · `LIMIT_EXCEEDED` · 403
-    LimitExceeded { category: String },
+    LimitExceeded {
+        /// The exceeded limit's category name.
+        category: String,
+    },
     /// **MethodNotAllowedError** · `METHOD_NOT_ALLOWED` · 405
     ///
     /// The response carries the `Allow` header built from `allowed`
     /// (fork: `error-handler.ts`, `res.header('Allow', …)`).
     MethodNotAllowed {
+        /// The methods the route allows (the `Allow` header's source).
         allowed: Vec<String>,
+        /// The method the request used.
         current: String,
     },
     /// **NotNullViolationError** · `NOT_NULL_VIOLATION` · 400
     NotNullViolation {
+        /// The collection whose insert violated the constraint (optional upstream).
         collection: Option<String>,
+        /// The NOT NULL field (optional upstream).
         field: Option<String>,
     },
     /// **OutOfDateError** · `OUT_OF_DATE` · 503
@@ -175,34 +228,60 @@ pub enum DirectusError {
     ///
     /// Upstream `Range` is `{ start?: number, end?: number }`.
     RangeNotSatisfiable {
+        /// The requested range start (absent for suffix ranges).
         start: Option<i64>,
+        /// The requested range end (absent for open ranges).
         end: Option<i64>,
     },
     /// **RecordNotUniqueError** · `RECORD_NOT_UNIQUE` · 400
     RecordNotUnique {
+        /// The collection holding the unique constraint (optional upstream).
         collection: Option<String>,
+        /// The violated field (optional upstream).
         field: Option<String>,
+        /// The repeated value (optional upstream).
         value: Option<String>,
+        /// Whether the violation was on the primary key (optional upstream).
         primary_key: Option<bool>,
     },
     /// **ResourceRestrictedError** · `RESOURCE_RESTRICTED` · 403
-    ResourceRestricted { category: String },
+    ResourceRestricted {
+        /// The restricted resource's category name.
+        category: String,
+    },
     /// **RouteNotFoundError** · `ROUTE_NOT_FOUND` · 404
-    RouteNotFound { path: String },
+    RouteNotFound {
+        /// The path that matched no route.
+        path: String,
+    },
     /// **ServiceUnavailableError** · `SERVICE_UNAVAILABLE` · 503
-    ServiceUnavailable { service: String, reason: String },
+    ServiceUnavailable {
+        /// The service that is down.
+        service: String,
+        /// Why it is down.
+        reason: String,
+    },
     /// **TimeoutError** · `OUT_OF_TIME` · 408
     ///
     /// Upstream maps `TimeoutError` onto the `OUT_OF_TIME` code.
-    Timeout { category: String, duration_ms: i64 },
+    Timeout {
+        /// The timed-out operation's category name.
+        category: String,
+        /// The elapsed time that crossed the budget (millis).
+        duration_ms: i64,
+    },
     /// **TokenExpiredError** · `TOKEN_EXPIRED` · 401
     TokenExpired,
     /// **UnexpectedResponseError** · `UNEXPECTED_RESPONSE` · 503
     UnexpectedResponse,
     /// **UnprocessableContentError** · `UNPROCESSABLE_CONTENT` · 422
-    UnprocessableContent { reason: String },
+    UnprocessableContent {
+        /// Why the (syntactically valid) content is not processable.
+        reason: String,
+    },
     /// **UnsupportedMediaTypeError** · `UNSUPPORTED_MEDIA_TYPE` · 415
     UnsupportedMediaType {
+        /// The `Content-Type` the request carried.
         media_type: String,
         /// Wire key is `where` (upstream extension field name).
         where_: String,
@@ -211,14 +290,20 @@ pub enum DirectusError {
     UserSuspended,
     /// **ValueOutOfRangeError** · `VALUE_OUT_OF_RANGE` · 400
     ValueOutOfRange {
+        /// The collection whose field rejected the value (optional upstream).
         collection: Option<String>,
+        /// The range-constrained field (optional upstream).
         field: Option<String>,
+        /// The out-of-range value (optional upstream).
         value: Option<String>,
     },
     /// **ValueTooLongError** · `VALUE_TOO_LONG` · 400
     ValueTooLong {
+        /// The collection whose field rejected the length (optional upstream).
         collection: Option<String>,
+        /// The length-constrained field (optional upstream).
         field: Option<String>,
+        /// The too-long value (optional upstream).
         value: Option<String>,
     },
     /// **VersionHashMismatchError** · `VERSION_HASH_MISMATCH` · 422

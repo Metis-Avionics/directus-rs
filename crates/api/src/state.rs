@@ -5,13 +5,19 @@ use directus_permissions::gate::AggregateParity;
 use directus_schema::SchemaRegistry;
 
 #[derive(Clone)]
+/// Everything every handler needs: the db pool, the schema registry and the
+/// fork's env-surface configuration.
 pub struct AppState {
+    /// The database handle (engine-selected rung).
     pub db: Db,
+    /// The schema registry (snapshotted per request at read time).
     pub schema: std::sync::Arc<SchemaRegistry>,
+    /// Configuration parsed from the fork's environment surface.
     pub config: ApiConfig,
 }
 
 #[derive(Clone)]
+/// The api process's configuration, parsed straight from the fork's env names.
 pub struct ApiConfig {
     /// `SECRET` — the fork's access-token signing secret (HS256).
     pub secret: String,
@@ -22,6 +28,7 @@ pub struct ApiConfig {
 }
 
 impl ApiConfig {
+    /// The aggregate-crash parity mode the config selects.
     pub fn aggregate_parity(&self) -> AggregateParity {
         AggregateParity::from_config_flag(self.crash_replication)
     }

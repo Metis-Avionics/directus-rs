@@ -25,14 +25,18 @@ pub type RelationsMap = BTreeMap<String, Relation>;
 /// One column definition of a collection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Field {
+    /// The collection the field belongs to.
     pub collection: String,
+    /// The field's name.
     pub field: String,
     /// Upstream `type` — the `NodeType` union. Kept as a validated-at-use
     /// newtype until the M1 engine narrows it.
     #[serde(rename = "type")]
     pub field_type: FieldType,
+    /// The `directus_fields` meta JSON, when the raw API carries one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Map<String, serde_json::Value>>,
+    /// The physical schema JSON, when the raw API carries one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<Map<String, serde_json::Value>>,
 }
@@ -40,23 +44,32 @@ pub struct Field {
 /// A collection in the overview: meta, raw SQL schema, and its fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Collection {
+    /// The collection's name.
     pub collection: String,
+    /// The `directus_collections` meta JSON, when carried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Map<String, serde_json::Value>>,
+    /// The physical schema JSON, when carried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<Map<String, serde_json::Value>>,
+    /// The collection's fields, keyed by name.
     pub fields: FieldsMap,
 }
 
 /// A relationship edge between collections.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Relation {
+    /// The many-side collection.
     pub collection: String,
+    /// The many-side field.
     pub field: String,
+    /// The one-side collection, when the edge names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub related_collection: Option<String>,
+    /// The `directus_relations` meta JSON, when carried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Map<String, serde_json::Value>>,
+    /// The physical schema JSON, when carried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<Map<String, serde_json::Value>>,
 }
@@ -64,7 +77,9 @@ pub struct Relation {
 /// Upstream `SchemaOverview`: what every request resolves its AST against.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SchemaOverview {
+    /// Collections keyed by name.
     pub collections: CollectionsMap,
+    /// The canonical relation list, in upstream order.
     pub relations: Vec<Relation>,
 }
 
@@ -85,24 +100,34 @@ pub enum FieldType {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AliasType {
+    /// Many-to-one (`m2o`).
     #[serde(rename = "m2o")]
     ManyToOne,
+    /// One-to-many (`o2m`).
     #[serde(rename = "o2m")]
     OneToMany,
+    /// Many-to-many (`m2m`).
     #[serde(rename = "m2m")]
     ManyToMany,
+    /// Many-to-any (`m2a`).
     #[serde(rename = "m2a")]
     ManyToAny,
+    /// Files marker type.
     #[serde(rename = "files")]
     Files,
+    /// Translations marker type.
     #[serde(rename = "translations")]
     Translations,
+    /// Group marker type.
     #[serde(rename = "group")]
     Group,
+    /// Presentation marker type.
     #[serde(rename = "presentation")]
     Presentation,
+    /// Divider marker type.
     #[serde(rename = "divider")]
     Divider,
+    /// Plain alias.
     #[serde(rename = "alias")]
     Alias,
 }
@@ -111,18 +136,31 @@ pub enum AliasType {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum KnownType {
+    /// `string`.
     String,
+    /// `text`.
     Text,
+    /// `integer`.
     Integer,
+    /// `bigInteger`.
     BigInteger,
+    /// `float`.
     Float,
+    /// `boolean`.
     Boolean,
+    /// `json`.
     Json,
+    /// `csv`.
     Csv,
+    /// `uuid`.
     Uuid,
+    /// `date`.
     Date,
+    /// `dateTime`.
     DateTime,
+    /// `time`.
     Time,
+    /// `timestamp`.
     Timestamp,
 }
 

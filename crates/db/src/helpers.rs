@@ -22,8 +22,11 @@ use crate::SqlDialect;
 /// defaults overridden per dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
+    /// Whether GROUP BY may reference an output column's position.
     pub supports_column_position_in_group_by: bool,
+    /// Whether the engine tolerates the same parameter bound twice.
     pub supports_deduplication_of_parameters: bool,
+    /// The parameter cap the engine enforces.
     pub max_bindings: u32,
 }
 
@@ -342,10 +345,12 @@ pub struct JsonOptions<'a> {
     pub db_type: Option<&'a str>,
     /// Normalized JSON path (`parse_json_path` output).
     pub json_path: &'a str,
+    /// The return shape the comparison needs, when a JSON path is involved.
     pub return_type: Option<JsonReturnType>,
 }
 
 #[derive(Debug, Clone, Copy)]
+/// The return shape a JSON-path comparison needs (dialect-dependent cast).
 pub enum JsonReturnType {
     /// WHERE/ORDER BY comparisons (`->>` on postgres).
     Text,
@@ -358,11 +363,22 @@ pub enum JsonReturnType {
 #[derive(Debug, thiserror::Error)]
 pub enum JsonHelperError {
     #[error("\"{collection}.{column}\" is not a JSON field")]
-    NotAJsonField { collection: String, column: String },
+    /// The addressed field is not a JSON/jsonb column at all.
+    NotAJsonField {
+        /// The collection of the non-JSON field.
+        collection: String,
+        /// The field whose SQL type is not json/jsonb.
+        column: String,
+    },
     #[error("{0}")]
+    /// The JSON path failed validation/normalization, with the reason.
     InvalidPath(String),
     #[error("unsupported dialect for this operation: {dialect}")]
-    UnsupportedDialect { dialect: String },
+    /// The dialect has no JSON-path strategy for this shape.
+    UnsupportedDialect {
+        /// The dialect lacking a JSON-path strategy.
+        dialect: String,
+    },
 }
 
 #[cfg(test)]

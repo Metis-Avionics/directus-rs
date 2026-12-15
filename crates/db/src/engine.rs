@@ -18,8 +18,11 @@ use crate::Dialect;
 /// A database handle for one dialect. Cloned handles share the pool.
 #[derive(Debug, Clone)]
 pub enum Db {
+    /// The postgres rung pool.
     Postgres(sqlx::PgPool),
+    /// The mysql rung pool (node-mysql2 byte semantics).
     MySql(sqlx::MySqlPool),
+    /// The sqlite rung pool.
     Sqlite(sqlx::SqlitePool),
 }
 
@@ -266,6 +269,7 @@ impl Transaction<'_> {
         Ok(())
     }
 
+    /// Commits the transaction (each dialect's own commit). Consumes the tx.
     pub async fn commit(mut self) -> Result<(), DbError> {
         let result = match &mut self.inner {
             TxInner::Postgres(slot) => slot.take().expect("transaction still open").commit().await,
@@ -275,6 +279,8 @@ impl Transaction<'_> {
         Ok(result?)
     }
 
+    /// Rolls the transaction back; consumes the tx and never fails the
+    /// caller (rollback failure is loud-logged, not surfaced).
     pub async fn rollback(mut self) {
         let _ = match &mut self.inner {
             TxInner::Postgres(slot) => {
@@ -666,12 +672,19 @@ fn decode_cell_sqlite(row: &sqlx::sqlite::SqliteRow, index: usize) -> Value {
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("db pool failed: {0}")]
+    /// Pool acquisition or connection failure.
     Pool(sqlx::Error),
     #[error("query failed: {0}")]
+    /// The statement itself failed.
     Query(sqlx::Error),
     #[error("unsupported dialect for this operation: {dialect}")]
-    UnsupportedDialect { dialect: String },
+    /// A dialect family has no strategy for this engine call.
+    UnsupportedDialect {
+        /// The dialect that cannot serve this operation.
+        dialect: String,
+    },
     #[error("invalid configuration: {0}")]
+    /// A configuration value the engine cannot act on.
     Configuration(String),
 }
 

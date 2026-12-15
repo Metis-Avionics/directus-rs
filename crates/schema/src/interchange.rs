@@ -77,11 +77,17 @@ pub const INTERCHANGE_LICENSE: &str = "MIT — see docs/MATCHGOITHM.md (open met
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InterchangeNodeKind {
+    /// A collection node (table-level interchange).
     Collection,
+    /// A field node.
     Field,
+    /// A relation node (m2o/o2m/m2m).
     Relation,
+    /// A policy node.
     Policy,
+    /// A permission node (per-action row).
     Permission,
+    /// An agent node.
     Agent,
 }
 

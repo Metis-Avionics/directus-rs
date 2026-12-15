@@ -34,6 +34,8 @@ pub struct FaultInjector {
 }
 
 impl FaultInjector {
+    /// A fault plan pre-armed with one firing from every class, for the
+    /// batteries that must observe all of them.
     pub fn armed() -> Self {
         Self::default()
     }

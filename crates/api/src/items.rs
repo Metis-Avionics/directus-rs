@@ -34,6 +34,8 @@ use directus_query::qs::parse_qs;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The 400-500 response body for an exception: status + the same envelope the
+/// fork's error handler writes.
 pub fn error_response(error: &DirectusError) -> Response {
     let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(ErrorEnvelope::single(error))).into_response()
@@ -553,6 +555,8 @@ fn expand_query_fields(
 // ── Accountability extractor (set by the auth middleware) ────────────────────
 
 #[derive(Debug, Clone)]
+/// The accountability extractor: the auth middleware's record, or the public
+/// pseudo-accountability when no middleware ran.
 pub struct Accountable(pub Accountability);
 
 impl FromRequestParts<AppState> for Accountable {
@@ -572,6 +576,8 @@ impl FromRequestParts<AppState> for Accountable {
     }
 }
 
+/// The aggregate-crash response under the configured parity mode: fork-byte
+/// replication or the correct aggregate in `CorrectAggregate` mode.
 pub fn aggregate_crash_response(state: &AppState, admin: bool) -> Response {
     match state.config.aggregate_parity() {
         AggregateParity::ReplicateForkBytes => {

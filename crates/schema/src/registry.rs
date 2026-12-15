@@ -2,9 +2,10 @@
 //!
 //! Mirrors `api/src/utils/get-schema.ts` + `getDatabaseSchema`:
 //!
-//! 1. per-dialect physical introspection ([`introspect::DbIntrospection`])
+//! 1. per-dialect physical introspection
+//!    ([`crate::introspect::DbIntrospection`])
 //!    gives tables, columns, primary keys and raw data types;
-//! 2. the `directus_*` metadata tables are read ([`meta`]): rows merge in the
+//! 2. the `directus_*` metadata tables are read ([`crate::meta`]): rows merge in the
 //!    fork's exact order — physical columns first, then `directus_fields`
 //!    meta rows (alias fields created when `special ∈ ALIAS_TYPES`), and
 //!    relations from `directus_relations`;
@@ -14,7 +15,7 @@
 //! ## Cache seam (S2, wave-3 doc)
 //!
 //! [`SchemaRegistry`] caches the built [`RegistrySchema`] behind
-//! `directus_cache::Generation`: `schema()` re-serves until [`invalidate`]
+//! `directus_cache::Generation`: `schema()` re-serves until `invalidate`
 //! bumps the generation, mirroring the fork's schemaCache delete-on-write but
 //! swapping delete for generation rebind. **theSix integration seam (wave 3,
 //! docs/PLATFORM_INTEGRATION.md):** theSix 0.6.0 becomes the policy source for
@@ -38,6 +39,7 @@ use std::sync::{Arc, RwLock};
 /// `SchemaOverview.collections[c].fields`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegistryField {
+    /// The field name.
     pub field: String,
     /// Fork node type (`integer`, `string`, `m2o`, `unknown`, …) as a string,
     /// matching the fork's open union on the wire.
@@ -45,26 +47,38 @@ pub struct RegistryField {
     /// SQL column type (`varchar(255)`, `jsonb`, …), `null` for alias fields —
     /// the fork keeps `dBType` optional exactly like this.
     pub db_type: Option<String>,
+    /// The resolved default (raw literal normalized by the meta layer).
     pub default_value: Value,
+    /// Whether the column admits NULL.
     pub nullable: bool,
+    /// Whether the column is generated.
     pub generated: bool,
+    /// The `toArray(special)` markers (uuid, user-updated, …).
     pub special: Vec<String>,
+    /// Whether the field is an alias (no backing SQL column).
     pub alias: bool,
+    /// Whether the field is searchable.
     pub searchable: bool,
 }
 
 /// One resolved collection (fork: `SchemaOverview.collections[c]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegistryCollection {
+    /// The collection name.
     pub collection: String,
     /// Primary key column name; the fork drops collections without one.
     pub primary: String,
+    /// Whether the collection is a singleton.
     pub singleton: bool,
+    /// `meta.note` passthrough.
     pub note: Value,
+    /// The collection's sort field, when set.
     pub sort_field: Option<String>,
+    /// The accountability class the meta pins.
     pub accountability: String,
     /// `active | archived` (fork: collectionMeta.status, system rows default active).
     pub status: String,
+    /// Fields keyed by name.
     pub fields: BTreeMap<String, RegistryField>,
     /// Field names in physical/introspection order — wildcard `*` expansion
     /// emits SELECT columns in this order (knex preserves column order; the
@@ -102,11 +116,14 @@ pub struct RegistryRelation {
 /// rows, exactly like the fork's `SchemaOverview`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RegistrySchema {
+    /// Collections keyed by name.
     pub collections: BTreeMap<String, RegistryCollection>,
+    /// The relation rows, in storage order.
     pub relations: Vec<RegistryRelation>,
 }
 
 impl RegistrySchema {
+    /// The collection's resolved entry, `None` when unknown.
     pub fn collection(&self, name: &str) -> Option<&RegistryCollection> {
         self.collections.get(name)
     }

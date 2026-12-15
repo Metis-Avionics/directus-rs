@@ -83,6 +83,8 @@ impl fmt::Display for Rung {
 /// Outcome of a dispatch: which rung actually answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteDecision {
+    /// Which rung answered (native, Node proxy, …) — surfaced for the
+    /// divergence matrix, never hidden.
     pub rung: Rung,
 }
 
@@ -147,6 +149,7 @@ pub struct Governor {
 }
 
 impl Governor {
+    /// The router with nothing registered; rungs register themselves.
     pub fn new() -> Self {
         Self::default()
     }

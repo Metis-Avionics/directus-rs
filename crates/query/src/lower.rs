@@ -22,12 +22,15 @@ pub use crate::lower_selection::{
     RelationKind, Selection, SelectionChild, SelectionLeaf, parse_selection, resolve_relation,
 };
 
+/// The fork's `InvalidQueryError` shape for query validation failures.
 pub fn invalid_query(reason: impl Into<String>) -> DirectusError {
     DirectusError::InvalidQuery {
         reason: reason.into(),
     }
 }
 
+/// The fork's forbidden message for a collection the accountability may not
+/// read (byte-exact, including the "Queried in root." tail).
 pub fn collection_forbidden(collection: &str) -> DirectusError {
     DirectusError::Forbidden {
         reason: Some(format!(
@@ -36,6 +39,7 @@ pub fn collection_forbidden(collection: &str) -> DirectusError {
     }
 }
 
+/// Maps a storage failure onto the fork's 503 service-unavailable shape.
 pub fn db_error(error: directus_db::DbError) -> DirectusError {
     DirectusError::ServiceUnavailable {
         service: "database".into(),
@@ -63,6 +67,7 @@ pub struct Statement {
 }
 
 impl Statement {
+    /// An empty statement for a dialect; fragments assemble left-to-right.
     pub fn new(dialect: Dialect) -> Self {
         Self {
             dialect,
@@ -79,10 +84,12 @@ impl Statement {
         }
     }
 
+    /// The dialect the statement renders for.
     pub fn dialect(&self) -> Dialect {
         self.dialect
     }
 
+    /// Sets the FROM table (identifier-quoted at render).
     pub fn set_from(&mut self, table: &str) {
         self.from = self.dialect.quote_identifier(table);
     }
@@ -200,15 +207,19 @@ impl Statement {
         self.where_binds.extend(binds);
     }
 
+    /// Sets the GROUP BY fragments (render order preserved).
     pub fn group_by(&mut self, fragments: Vec<String>) {
         self.group = fragments.join(", ");
     }
 
+    /// Appends an ORDER BY part; direction is a fixed marker string.
     pub fn order_by(&mut self, fragment: String, desc: bool) {
         let direction = if desc { "desc" } else { "asc" };
         self.order.push((fragment, direction));
     }
 
+    /// Sets LIMIT and OFFSET when present (fork's page arithmetic happens
+    /// upstream; the statement only carries raw values).
     pub fn limit_offset(&mut self, limit: Option<i64>, offset: Option<i64>) {
         self.limit = limit;
         self.offset = offset;
@@ -1101,6 +1112,8 @@ fn like_value(value: &Value, prefix: bool, suffix: bool) -> String {
 
 // ── Search (apply-search.ts port) ────────────────────────────────────────────
 
+/// Whether a field participates in `search` (fork rule: searchable AND not
+/// concealed).
 pub fn field_is_searchable(field: &RegistryField) -> bool {
     field.searchable && !field.special.iter().any(|special| special == "conceal")
 }
@@ -1194,6 +1207,8 @@ fn is_uuid_shape(search: &str) -> bool {
 
 // ── Aggregates (apply-aggregate.ts port) ─────────────────────────────────────
 
+/// Builds the aggregate expression fragment for one `count(field)`-style
+/// entry, dialect-aware, binding nothing user-controlled directly.
 pub fn aggregate_expression(
     statement: &mut Statement,
     collection: &str,
@@ -1295,6 +1310,8 @@ pub fn shaped_item(row: RowMap) -> Value {
     Value::Object(shaped)
 }
 
+/// Shapes raw driver rows into the fork's item objects (per-field casts driven
+/// by schema types at the call site).
 pub fn shaped_items(rows: Vec<RowMap>) -> Vec<Value> {
     let _ = 0;
 
