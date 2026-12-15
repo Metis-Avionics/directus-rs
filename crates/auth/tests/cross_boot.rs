@@ -43,6 +43,16 @@ fn mysql_location() -> String {
     format!("mysql://{user}:{password}@{host}:{port}/{db}")
 }
 
+fn mssql_location() -> String {
+    let host = std::env::var("RS_MSSQL_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let port = std::env::var("RS_MSSQL_PORT").unwrap_or_else(|_| "5103".to_owned());
+    let db = std::env::var("RS_MSSQL_DATABASE").unwrap_or_else(|_| "directus_dev_mssq".to_owned());
+    let user = std::env::var("RS_MSSQL_USER").unwrap_or_else(|_| "mssq_rung".to_owned());
+    let password = std::env::var("RS_MSSQL_PASSWORD").unwrap_or_else(|_| "RungTest@123".to_owned());
+    let password = password.replace('@', "%40").replace(':', "%3A");
+    format!("mssql://{user}:{password}@{host}:{port}/{db}?trust_certificate=true")
+}
+
 #[tokio::test]
 async fn node_issued_access_token_verifies() {
     let Ok(token) = std::env::var("RS_NODE_TOKEN") else {
@@ -141,6 +151,53 @@ async fn node_issued_token_resolves_identity_on_mysql() {
     assert!(
         identity.role.is_some_and(|role| !role.is_empty()),
         "role claim resolves from the fork's char(36) role id"
+    );
+    assert!(
+        !identity.roles.is_empty(),
+        "roles tree walks the fork's parent chain"
+    );
+}
+
+/// MSSQL-rung cross-boot (`DIRECTUS_MSSQL_TEST=1`): the fork-issued token
+/// resolves through the REAL fork schema on mssql/server:2025 — UNIQUEIDENTIFIER
+/// identity columns compare against NVARCHAR-bound param spellings (the
+/// T-SQL implicit varchar→uniqueidentifier comparison, verified live on the
+/// fork's own bootstrapped schema), the DATETIME2 session-expiry filter rides
+/// `GETDATE()` under the fork's `useUTC:false` posture, and
+/// square-bracket-quoted identifiers parse where pg backticks would be
+/// string literals. The registry path also proves the sys.*-catalog
+/// introspection (fork mssql `overview()` mirror) resolves the identity
+/// tables' fields exactly.
+#[tokio::test]
+async fn node_issued_token_resolves_identity_on_mssql() {
+    if std::env::var("DIRECTUS_MSSQL_TEST").is_err() {
+        eprintln!("mssql cross-boot skipped: DIRECTUS_MSSQL_TEST unset");
+        return;
+    }
+
+    let Ok(token) = std::env::var("RS_NODE_TOKEN") else {
+        panic!(
+            "DIRECTUS_MSSQL_TEST set but RS_NODE_TOKEN unset — login to the fork first (dialect-stack-runbook §11, mssql env block)"
+        );
+    };
+    let secret = std::env::var("RS_NODE_SECRET").unwrap_or_default();
+
+    let db = directus_db::Db::connect(directus_db::Dialect::MsSql, &mssql_location())
+        .await
+        .expect("mssql pool for cross-boot (runbook stack on 127.0.0.1:5103)");
+
+    let identity = directus_auth::verify::verify_token(&db, Some(&token), &secret, 0, "127.0.0.1")
+        .await
+        .expect("fork-issued token must resolve its identity against the mssql schema");
+
+    assert!(
+        identity.admin,
+        "the fork admin token resolves admin access over uniqueidentifier policy joins"
+    );
+    assert!(identity.app);
+    assert!(
+        identity.role.is_some_and(|role| !role.is_empty()),
+        "role claim resolves from the fork's uniqueidentifier role id"
     );
     assert!(
         !identity.roles.is_empty(),

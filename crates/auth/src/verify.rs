@@ -242,6 +242,10 @@ async fn verify_session_jwt(
         directus_db::Dialect::Postgres | directus_db::Dialect::MySql => {
             query.text.push_str("now()")
         }
+        // mssql rides the fork's `useUTC:false` connection posture (the fork
+        // merges it into the knex mssql config so datetime comparisons stay
+        // server-local); GETDATE() is the same request-time evaluation.
+        directus_db::Dialect::MsSql => query.text.push_str("GETDATE()"),
         // The sqlite fixture stores unix milliseconds.
         _ => query.push_bind(Value::Number(now_unix_ms.into())),
     }
@@ -339,13 +343,35 @@ pub async fn fetch_global_access(
     // Roles pass (fetchGlobalAccessForRoles): WHERE role IN (roles)
     let role_cast = directus_db::cast_suffix(db.dialect(), "uuid");
     let user_cast = directus_db::cast_suffix(db.dialect(), "uuid");
+    // Identifiers quote per dialect: `USER` is a reserved T-SQL keyword even
+    // qualified (`directus_access.user` fails with "Incorrect syntax near the
+    // keyword 'user'" — mssql rung capture; pg parses it as a qualified
+    // column), so the fork's knex lowering renders brackets/backticks per
+    // dialect (same reason the mysql rung quotes every fork SQL identifier).
+    let q = db.dialect();
+    let qid = |name: &str| q.quote_identifier(name);
+
     for role in roles {
-        let mut query = directus_db::Sql::raw(
-            "SELECT directus_policies.admin_access AS admin_access, directus_policies.app_access AS app_access, \
-             directus_policies.ip_access AS ip_access FROM directus_access \
-             LEFT JOIN directus_policies ON directus_policies.id = directus_access.policy \
-             WHERE directus_access.role = ",
-        );
+        let mut query = directus_db::Sql::raw(format!(
+            "SELECT {}.{} AS admin_access, {}.{} AS app_access, \
+             {}.{} AS ip_access FROM {} \
+             LEFT JOIN {} ON {}.{} = {}.{} \
+             WHERE {}.{} = ",
+            qid("directus_policies"),
+            qid("admin_access"),
+            qid("directus_policies"),
+            qid("app_access"),
+            qid("directus_policies"),
+            qid("ip_access"),
+            qid("directus_access"),
+            qid("directus_policies"),
+            qid("directus_policies"),
+            qid("id"),
+            qid("directus_access"),
+            qid("policy"),
+            qid("directus_access"),
+            qid("role"),
+        ));
         query.push_bind(Value::String(role.clone()));
         query.text.push_str(&role_cast);
         rows.extend(db.fetch_rows(&query).await?);
@@ -353,12 +379,26 @@ pub async fn fetch_global_access(
 
     // User pass (fetchGlobalAccessForUser): WHERE user = user
     if let Some(user) = user {
-        let mut query = directus_db::Sql::raw(
-            "SELECT directus_policies.admin_access AS admin_access, directus_policies.app_access AS app_access, \
-             directus_policies.ip_access AS ip_access FROM directus_access \
-             LEFT JOIN directus_policies ON directus_policies.id = directus_access.policy \
-             WHERE directus_access.user = ",
-        );
+        let mut query = directus_db::Sql::raw(format!(
+            "SELECT {}.{} AS admin_access, {}.{} AS app_access, \
+             {}.{} AS ip_access FROM {} \
+             LEFT JOIN {} ON {}.{} = {}.{} \
+             WHERE {}.{} = ",
+            qid("directus_policies"),
+            qid("admin_access"),
+            qid("directus_policies"),
+            qid("app_access"),
+            qid("directus_policies"),
+            qid("ip_access"),
+            qid("directus_access"),
+            qid("directus_policies"),
+            qid("directus_policies"),
+            qid("id"),
+            qid("directus_access"),
+            qid("policy"),
+            qid("directus_access"),
+            qid("user"),
+        ));
         query.push_bind(Value::String(user.to_owned()));
         query.text.push_str(&user_cast);
         rows.extend(db.fetch_rows(&query).await?);
