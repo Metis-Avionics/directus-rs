@@ -175,6 +175,20 @@ impl AppState {
                 // parity runs (`tls-none`), socket protocol otherwise.
                 format!("mysql://{user}:{password}@{host}:{port}/{db}")
             }
+            directus_db::Dialect::MsSql => {
+                let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+                let port = std::env::var("DB_PORT").unwrap_or_else(|_| "1433".into());
+                let db = std::env::var("DB_DATABASE")
+                    .map_err(|_| "DB_DATABASE is required for mssql".to_owned())?;
+                let user = std::env::var("DB_USER").unwrap_or_default();
+                let password = std::env::var("DB_PASSWORD").unwrap_or_default();
+                // The fork's knex-mssql connection posture (tedious): SQL
+                // login auth, no encryption trust knob in the fork's compose
+                // (local dev cert). The bridge URL carries the same
+                // `trust_certificate=true` the parity stack needs (the
+                // container serves a self-signed cert).
+                format!("mssql://{user}:{password}@{host}:{port}/{db}?trust_certificate=true")
+            }
             other => {
                 return Err(format!(
                     "dialect {other} arrives with its rung (docs/PARITY_HARNESS.md §5)"

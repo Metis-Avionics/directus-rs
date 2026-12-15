@@ -62,7 +62,116 @@ pub async fn introspect(db: &Db) -> Result<DbIntrospection, DbError> {
         Db::Sqlite(_) => introspect_sqlite(db).await,
         Db::Postgres(_) => introspect_postgres(db).await,
         Db::MySql(_) => introspect_mysql(db).await,
+        #[cfg(feature = "mssql")]
+        Db::MsSql(_) => introspect_mssql(db).await,
     }
+}
+
+/// Microsoft SQL Server data-dictionary read, mirroring the fork's MSSQL
+/// `overview()` (packages/schema/src/dialects/mssql.ts) verbatim: a sys.*
+/// catalog walk over `sys.columns ⋈ sys.tables ⋈ sys.types` (+ default
+/// constraints and the single-column primary-key projection), ordered
+/// `t.name, c.column_id` — the column_id scan serves the fork's observable
+/// **DDL-ordinal order** (verified in the live capture: field order
+/// id,title,views,published,author). Type facts the fork applies:
+///
+/// * `data_type` rides `sys.types.name` verbatim (`nvarchar`, `bit`, `int`)
+///   — no size suffix (the fork's overview carries `max_length` nvarchar
+///   byte/2 instead, unused by the registry surface);
+/// * `is_identity` swaps the default for the **AUTO_INCREMENT** sentinel;
+/// * `default_value` rides `dc.definition` (parenthesized T-SQL literal);
+/// * `column_key = 'PRIMARY'` for single-column primaries only (`HAVING
+///   COUNT(*) = 1` projection), so composite-key tables lose their primary
+///   (same `primaryKeys.length !== 1 → undefined` shape as the other rungs).
+#[cfg(feature = "mssql")]
+async fn introspect_mssql(db: &Db) -> Result<DbIntrospection, DbError> {
+    let query = directus_db::Sql::raw(
+        "SELECT \
+         t.name AS table_name, \
+         c.name AS column_name, \
+         ty.name AS data_type, \
+         CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS is_nullable, \
+         c.is_identity, \
+         dc.definition AS default_value, \
+         CASE WHEN pk.column_id IS NOT NULL THEN 'PRIMARY' ELSE NULL END AS column_key \
+         FROM sys.columns AS c \
+         INNER JOIN sys.tables AS t ON t.object_id = c.object_id \
+         INNER JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id \
+         LEFT JOIN sys.default_constraints AS dc ON dc.object_id = c.default_object_id \
+         LEFT JOIN ( \
+             SELECT ic.object_id, MIN(ic.column_id) AS column_id \
+             FROM sys.indexes AS i \
+             INNER JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+             WHERE i.is_primary_key = 1 \
+             GROUP BY ic.object_id \
+             HAVING COUNT(*) = 1 \
+         ) AS pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
+         ORDER BY t.name, c.column_id",
+    );
+
+    let rows = db.fetch_rows(&query).await?;
+
+    let mut tables = BTreeMap::new();
+
+    for row in rows {
+        let Some(table_name) = row.get("table_name").and_then(Value::as_str) else {
+            continue;
+        };
+
+        // Insertion order == fork order (DDL-ordinal from the catalog scan).
+        let table = table(&mut tables, table_name);
+
+        let column_name = row
+            .get("column_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        let data_type = row
+            .get("data_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        table.columns.push(DbColumn {
+            name: column_name.to_owned(),
+            data_type,
+            not_null: row.get("is_nullable").and_then(Value::as_str) == Some("NO"),
+            // Fork: identity columns carry the "AUTO_INCREMENT" sentinel
+            // instead of their (usually null) T-SQL default definition.
+            default_value: if row.get("is_identity") == Some(&Value::Bool(true)) {
+                Value::String("AUTO_INCREMENT".to_owned())
+            } else {
+                row.get("default_value").cloned().unwrap_or(Value::Null)
+            },
+        });
+
+        if row.get("column_key").and_then(Value::as_str) == Some("PRIMARY") {
+            table.primary_key_count += 1;
+            if table.primary_key_count == 1 {
+                table.primary = Some(column_name.to_owned());
+            } else {
+                // fork: `primaryKeys.length !== 1` → undefined primary.
+                table.primary = None;
+            }
+        }
+    }
+
+    let mut introspection = DbIntrospection::default();
+
+    for (table_name, table) in tables {
+        if table.primary_key_count == 1 {
+            introspection.tables.insert(
+                table_name.clone(),
+                DbTable {
+                    name: table_name,
+                    columns: table.columns,
+                    primary_key: table.primary,
+                },
+            );
+        }
+    }
+
+    Ok(introspection)
 }
 
 /// MySQL data-dictionary order is observable fork surface: `*` expansion,

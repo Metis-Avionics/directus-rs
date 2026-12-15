@@ -24,6 +24,12 @@ pub enum Db {
     MySql(sqlx::MySqlPool),
     /// The sqlite rung pool.
     Sqlite(sqlx::SqlitePool),
+    /// mssql rung (`CONTRACT.toml [rung.mssql]`): TDS over the sqlx-mssql-rs
+    /// bridge (Microsoft mssql-tds). Cargo-feature `mssql` — the third-party
+    /// alpha bridge and its OpenSSL TLS stack stay out of the hermetic default
+    /// battery (see workspace Cargo.toml).
+    #[cfg(feature = "mssql")]
+    MsSql(sqlx_mssql_rs::MssqlPool),
 }
 
 /// A row as the engine materializes it: column name (as selected / aliased) →
@@ -122,6 +128,14 @@ impl Db {
                     .await?;
                 Ok(Self::Sqlite(pool))
             }
+            #[cfg(feature = "mssql")]
+            Dialect::MsSql => {
+                let pool = sqlx_mssql_rs::MssqlPoolOptions::new()
+                    .max_connections(10)
+                    .connect(location)
+                    .await?;
+                Ok(Self::MsSql(pool))
+            }
             other => Err(DbError::UnsupportedDialect {
                 dialect: other.as_client().to_owned(),
             }),
@@ -134,6 +148,8 @@ impl Db {
             Self::Postgres(_) => Dialect::Postgres,
             Self::MySql(_) => Dialect::MySql,
             Self::Sqlite(_) => Dialect::Sqlite,
+            #[cfg(feature = "mssql")]
+            Self::MsSql(_) => Dialect::MsSql,
         }
     }
 
@@ -167,6 +183,22 @@ impl Db {
                 let rows = query.fetch_all(pool).await?;
                 rows.iter().map(sqlite_row).collect()
             }
+            #[cfg(feature = "mssql")]
+            Self::MsSql(pool) => {
+                // The fork's knex mssql posture is the tedious text protocol
+                // (`Request(sql)` execSql). The bridge rewrites SQLx's `?`
+                // markers to `@P1…` in source order before execution
+                // (literal-aware scan — `sqlx-mssql-rs-core/param_markers.rs`),
+                // the same rewrite knex mssql does in `positionBindings` where
+                // `?` becomes `@p${questionCount}` (node_modules/knex
+                // lib/dialects/mssql/index.js:202) — so the fragment
+                // resolution keeps the `?` convention here.
+                let text = sql.resolve(|_| "?".to_string());
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
+                query = bind_all!(query, &sql.binds);
+                let rows = query.fetch_all(pool).await?;
+                rows.iter().map(mssql_row).collect()
+            }
         }
     }
 
@@ -199,6 +231,10 @@ impl Db {
             Self::Sqlite(pool) => Ok(Transaction {
                 inner: TxInner::Sqlite(Some(pool.begin().await?)),
             }),
+            #[cfg(feature = "mssql")]
+            Self::MsSql(pool) => Ok(Transaction {
+                inner: TxInner::MsSql(Some(pool.begin().await?)),
+            }),
         }
     }
 
@@ -230,6 +266,8 @@ enum TxInner<'a> {
     Postgres(Option<sqlx::Transaction<'a, sqlx::Postgres>>),
     MySql(Option<sqlx::Transaction<'a, sqlx::MySql>>),
     Sqlite(Option<sqlx::Transaction<'a, sqlx::Sqlite>>),
+    #[cfg(feature = "mssql")]
+    MsSql(Option<sqlx_mssql_rs::MssqlTransaction<'a>>),
 }
 
 impl Transaction<'_> {
@@ -265,6 +303,19 @@ impl Transaction<'_> {
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
             }
+            #[cfg(feature = "mssql")]
+            TxInner::MsSql(tx) => {
+                // T-SQL scopes ride BEGIN/COMMIT over the TDS RPC (`BEGIN
+                // TRANSACTION` spell is the bridge's transaction manager);
+                // the `?` → `@Pn` rewrite happens per statement as in
+                // `fetch_rows`.
+                let text = sql.resolve(|_| "?".to_string());
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
+                query = bind_all!(query, &sql.binds);
+                query
+                    .execute(&mut **tx.as_mut().expect("transaction still open"))
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -275,6 +326,8 @@ impl Transaction<'_> {
             TxInner::Postgres(slot) => slot.take().expect("transaction still open").commit().await,
             TxInner::MySql(slot) => slot.take().expect("transaction still open").commit().await,
             TxInner::Sqlite(slot) => slot.take().expect("transaction still open").commit().await,
+            #[cfg(feature = "mssql")]
+            TxInner::MsSql(slot) => slot.take().expect("transaction still open").commit().await,
         };
         Ok(result?)
     }
@@ -296,6 +349,13 @@ impl Transaction<'_> {
                     .await
             }
             TxInner::Sqlite(slot) => {
+                slot.take()
+                    .expect("transaction still open")
+                    .rollback()
+                    .await
+            }
+            #[cfg(feature = "mssql")]
+            TxInner::MsSql(slot) => {
                 slot.take()
                     .expect("transaction still open")
                     .rollback()
@@ -660,6 +720,115 @@ fn decode_cell_sqlite(row: &sqlx::sqlite::SqliteRow, index: usize) -> Value {
         return Value::String(value);
     }
 
+    if let Ok(value) = row.try_get::<Vec<u8>, _>(index) {
+        return Value::String(String::from_utf8_lossy(&value).into_owned());
+    }
+
+    Value::Null
+}
+
+/// MSSQL cell decode: NULL → bit bool → int family (incl. the `intn`
+/// nullable-int aggregate spelling) → float/real JS numbers →
+/// decimal/money exact text → uniqueidentifier canonical text → f64/f32 →
+/// strings → bytes fallback. Mirrors the fork's knex-mssql surface — the
+/// tedious driver decodes BIT to JS booleans (the fork's `published: true`
+/// wire bytes on mssql, unlike mysql TINYINT(1)'s 0/1 or sqlite's 0/1),
+/// integer payloads to JS numbers, NVARCHAR/NVARCHAR(MAX)/VARCHAR to strings,
+/// and UNIQUEIDENTIFIER to its canonical 8-4-4-4-12 text; TDS date/time
+/// types (.datetime2/.datetimeoffset) have no decode arm in this sqlx-less
+/// build and fall to null with the gap recorded in `CONTRACT.toml
+/// [rung.mssql]` (no matrix or registry surface carries date/time columns —
+/// the auth/session expiry comparison rides server-side GETDATE() text).
+///
+/// Type names verified against the live mssql/server:2025 stack in the
+/// feasibility spike (crates/db/docs note + runbook §11): `bit`, `tinyint`,
+/// `int`, `bigint`, `intn`, `decimal`, `money`, `float`, `real`,
+/// `nvarchar`, `varchar`, `uniqueidentifier`, `varbinary`, `numeric` (for
+/// SCOPE_IDENTITY()).
+#[cfg(feature = "mssql")]
+fn mssql_row(row: &sqlx_mssql_rs::MssqlRow) -> Result<RowMap, DbError> {
+    let mut map = RowMap::new();
+
+    for (index, column) in row.columns().iter().enumerate() {
+        let name = column.name().to_owned();
+        map.insert(name, decode_cell_mssql(row, index));
+    }
+
+    Ok(map)
+}
+
+#[cfg(feature = "mssql")]
+fn decode_cell_mssql(row: &sqlx_mssql_rs::MssqlRow, index: usize) -> Value {
+    if matches!(row.try_get_raw(index), Ok(raw) if raw.is_null()) {
+        return Value::Null;
+    }
+
+    let type_name = row.columns()[index].type_info().name();
+
+    // BIT → JS boolean (tedious bit decode — the fork mssql boolean family).
+    if type_name == "bit" || type_name == "bitn" {
+        if let Ok(value) = row.try_get::<bool, _>(index) {
+            return Value::Bool(value);
+        }
+    }
+
+    // Integer families (tinyint/smallint/int/bigint + `intn`, the nullable
+    // aggregate spelling the bridge reports for COUNT/SUM/AVG over ints) →
+    // JS numbers, like tedious.
+    if matches!(
+        type_name,
+        "int" | "intn" | "tinyint" | "smallint" | "smallintn" | "bigint"
+    ) {
+        if let Ok(value) = row.try_get::<i64, _>(index) {
+            return Value::Number(value.into());
+        }
+    }
+
+    // float/real → JS numbers (tedious FLT8/FLT4).
+    if matches!(type_name, "float" | "real")
+        && let Some(value) = row
+            .try_get::<f64, _>(index)
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+    {
+        return Value::Number(value);
+    }
+
+    // decimal/money/numeric → exact text (rust_decimal Display preserves the
+    // server's scale; the DECIMAL-as-string family mirrors the mysql rung's
+    // NEWDECIMAL posture — latent on this matrix: no fixture carries a
+    // decimal/money column, and mssql AVG(int) is INT so aggregates stay
+    // numbers, matching the sqlite/pg capture bytes).
+    if matches!(type_name, "decimal" | "money" | "smallmoney" | "numeric")
+        && let Ok(value) = row.try_get::<sqlx::types::Decimal, _>(index)
+    {
+        return Value::String(value.to_string());
+    }
+
+    // uniqueidentifier → canonical 8-4-4-4-12 text (tedious UUIDN decode).
+    if let Ok(value) = row.try_get::<uuid::Uuid, _>(index) {
+        return Value::String(value.to_string());
+    }
+
+    if let Ok(value) = row.try_get::<f64, _>(index) {
+        return serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+    }
+
+    if let Ok(value) = row.try_get::<f32, _>(index) {
+        return serde_json::Number::from_f64(value as f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+    }
+
+    // NVARCHAR (incl. NVARCHAR(MAX)) / VARCHAR / CHAR / TEXT → strings
+    // (tedious BIGVARCHR etc.).
+    if let Ok(value) = row.try_get::<String, _>(index) {
+        return Value::String(value);
+    }
+
+    // varbinary/binary → lossy bytes-string (matches the other rungs).
     if let Ok(value) = row.try_get::<Vec<u8>, _>(index) {
         return Value::String(String::from_utf8_lossy(&value).into_owned());
     }

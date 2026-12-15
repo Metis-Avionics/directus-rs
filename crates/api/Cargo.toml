@@ -41,6 +41,10 @@ loom-tests = []
 # ROUTE_NOT_FOUND fallback — fork-exact bytes, zero new routes) or serves the
 # console from a separate host (docs/TRACK_C.md §9).
 console = ["dep:directus-web"]
+# mssql rung (CONTRACT.toml [rung.mssql]): chains the schema (→ db) TDS-bridge
+# feature so `--features mssql` enables the full variant chain; the state.rs
+# DB_CLIENT=mssql env arm is dialect-vocabulary (Dialect enum, ungated).
+mssql = ["directus-schema/mssql"]
 # MCP parity lane (crates/mcp): the fork's /mcp route rides this process
 # under the fork's MCP_ENABLED mount rule. DEFAULT ON (dev posture serves
 # the lane); API-only builds compile the merge out with

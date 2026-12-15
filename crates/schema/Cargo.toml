@@ -19,5 +19,11 @@ directus-db = { workspace = true }
 toml = { workspace = true }
 proptest = { workspace = true }
 
+[features]
+# mssql rung: the Db::MsSql introspection arm rides the db crate's `mssql`
+# feature (TDS bridge); feature unification must enable it on BOTH crates so
+# the engine match stays exhaustive when the variant exists.
+mssql = ["directus-db/mssql"]
+
 [lints]
 workspace = true

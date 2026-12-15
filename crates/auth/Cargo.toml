@@ -16,6 +16,10 @@ argon2 = { workspace = true }
 [features]
 # Cross-boot selftest support (sign fork-shaped tokens for the fixture DB).
 loom-tests = []
+# mssql rung: feature unification for the cross-boot mssql variant — the
+# live run compiles the db TDS-bridge feature alongside this crate (auth
+# itself has no Db-enum matches; only db + schema carry gated arms).
+mssql = ["directus-db/mssql"]
 
 [lints]
 workspace = true

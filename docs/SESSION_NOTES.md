@@ -513,313 +513,122 @@ rung.
   ride 5102 with the same `DB_CLIENT=mysql`; capture-evidence JSONs live in
   /tmp/opencode/mysql-rung (node-mysql/node-maria/rust-*/diff-*); the mysql
   fork on :8062 left running for the next consumer (pg fork still on :8056).
-## Session CRANK-RUNG-cockroach-conformance (2026-12-15, agent: COCKROACH-RUNG)
-
-Third rung of the dialect ladder (PARITY_HARNESS.md §5): the merged engine
-(f8b4e97) proved byte-conformance against **real CockroachDB v25.4.23** (runbook
-stack, `directus_dev_crank` @ 127.0.0.1:5113, insecure single-node) with the
-fork as the only oracle — executed entirely in the isolated worktree
-`/home/mint/directus-rs-crank` (branch `rung/cockroach`), never touching the
-main tree.
-
-- **Fork boot on cockroach (the conformance data)**: `DB_CLIENT=postgres` (the
-  honest pg-wire question) fails at knex 3.1.0 `Client_PG._parseVersion`
-  (`^PostgreSQL ` regex on `CockroachDB CCL v25.4.23 …` → exec null →
-  `TypeError: reading '1'`); the knob that bypasses the probe is `DB_VERSION`
-  — executed against a fresh db and **fails deeper at migration DDL**
-  (knex pg emits `ALTER TABLE … DROP CONSTRAINT`; cockroach is
-  `unimplemented`, wants `DROP INDEX CASCADE` — pg-wire gap holds at connect
-  AND schema-DDL layers). The bootable path is the fork's native
-  **`DB_CLIENT=cockroachdb`** (Client_CockroachDB, version
-  `split(' ')[2]`, per-session knobs `serial_normalization=sql_sequence` +
-  `default_int_size=4`) — full migration ladder + admin + parity-seed pass
-  (:8064). Experimental alter-column warning (crdb#49329) recorded. Port map
-  extensions recorded: fork-on-cockroach :8064, rust-on-cockroach :8065.
-- **Headline: 56/56 byte-match** — engine (in-process router, postgres dialect
-  over the cockroach wire) vs live fork bytes on cockroach, normalized by the
-  single stack-strip (`crates/api/tests/cockroach_replay.rs`,
-  `DIRECTUS_CRANK_TEST=1` + fork token). Flag-gated file also carries (a) the
-  **cross-boot** proof (fork-issued token resolves the full identity — roles
-  tree ⋈ policies against the uuid-bearing cockroach schema) and (b) the
-  **CorrectAggregate NUMERIC pin** (fork-captured bytes).
-- **Node-vs-Node deltas (all deltas are Node-side; the engine needed none)**:
-  cockroach vs pg = 54/56 — (i) `quirk_health_admin` keys its datastore check
-  `cockroachdb:responseTime` (the fork echoes the DB_CLIENT label; harness
-  scope is `status_only` so the engine's body never enters byte parity), (ii)
-  `post_create` id 6-vs-7 (capture-time sequence artifact). cockroach vs
-  sqlite = 43/56 — pg rung's two byte families reproduce exactly:
-  (1) boolean typing (8 fixtures), (2) int8-as-string (3 fixtures). The
-  full two-way table + beyond-matrix probe surfaces live in
-  `crates/api/tests/goldens/cockroach/DIALECT_DELTA.md`.
-- **The interesting cockpit delta (beyond-matrix, correctly NOT an engine
-  branch)**: cockroach `avg(int)` prints **dscale 18**
-  (`30.000000000000000000`) where pg prints **dscale 16** — the engine's
-  `numeric_wire_to_canonical_text` reproduces each server's exact text from
-  the binary wire; the CorrectAggregate pin holds the cockroach bytes.
-- **Engine-surface fixes cockroach exposed (crates/db + crates/api/state)**:
-  * `DB_CLIENT` env spellings: the fork boots knex's alias set
-    (`pg`/`postgresql`/`sqlite`) and first-class `mysql2`; the engine
-    panicked on `pg`. Fix = `Dialect::from_knex_client` mirroring knex 3.1.0
-    `SUPPORTED_CLIENTS ∪ CLIENT_ALIASES` (machine-checked spelling test);
-    `pgnative`/`better-sqlite3` rejected with the divergence recorded (knex
-    boots them; the fork's `getDatabaseClient()` switch crashes on them).
-  * `Dialect::CockroachDb` is now bootable: `Db::connect` opens the pg-wire
-    pool and the handle reports `Dialect::Postgres` — mirroring the fork
-    (Client_CockroachDB extends Client_PostgreSQL; fork capabilities map
-    cockroachdb → CapabilitiesHelperPostgres verbatim). No dialect-gated pg
-    surface needed a branch: proven by replay + cross-boot + numeric pin.
-- **Probes recorded**: `ALTER SEQUENCE … RESTART WITH` is pg-same on cockroach
-  (next `nextval` hands n) but direct sequence reads lie around restarts
-  (`last_value` display vs actual nextval); `SHOW DATABASES` renders region
-  columns (never driven by the engine — introspection is
-  `information_schema`, which cockroach spells pg-compatibly:
-  `integer`/`character varying`/`boolean`); colliding serial inserts surface
-  the fork's postgres-dialect unique-violation mapping.
-- **Live-stack evidence (metis-program)**: runbook §10 committed (creds,
-  ports, boot statuses, memory budget: in-mem 4GB store ≈ 5GB RSS, teardown =
-  container stop/rm; memstore state is ephemeral). metis-program commit
-  `2374578` with the policy gate green.
-- **Contract**: `crates/db/CONTRACT.toml` gained the `[rung.cockroach]` row
-  (captured-at, parity, fork_boot_gap, dialect_delta, engine_cockroach_surface,
-  known_gaps).
-
-## 2026-12-16 — Track C M2-stage wiring wave (console in the live stack + real dual-driver e2e)
-
-- **Done**:
-  * **Router seam**: crates/api merges `directus_web::router()` via the
-    scaffold's documented one-call hook (`server.rs::merge_console`),
-    feature-gated `console` default-ON (dev serves the console from the api
-    binary); `--no-default-features` compiles the merge out = the API-only
-    production posture is byte-identical. The console rides NO api auth
-    middleware (it is a direct API consumer, fork-parity with Studio outside
-    the authed router); main.rs defaults the one-process consumer base to
-    the api's own listen address when `DIRECTUS_WEB_API_BASE` is unset
-    (types through `directus_web::api::set_api_base_override` — the
-    workspace forbids unsafe, so no env mutation). New
-    `crates/api/tests/console_seam.rs` (7 tests on the REAL router: landing
-    SSR, byte-equal pong, fork 404 envelope outside the scope, console 404
-    shell inside, anonymous health still FORBIDDEN, parity page SSR with
-    loud transport degradation; seed mirror-pinned to scan_target).
-  * **Asset/hydration seam**: `serve_dioxus_application` mounts dioxus's
-    static walk ONLY when `DIOXUS_PUBLIC_PATH` names a readable dir
-    (declared-but-unreadable → loud warn, no walk, no panic — the scaffold's
-    panic note is closed); committed shell `crates/web/public/index.html`
-    (lang/viewport/title).
-  * **e2e for real**: `web-e2e --run` boots a real api on :8058 (fixture
-    identity = scan_target's, mirror-pinned; ambiguous-boot refusal,
-    race-closed state file, kill-on-drop, bounded --secs) and drives the 3
-    committed scenarios on chromium 160.0.8195.19 + webkit 27.2 (playwright
-    1.66.0 pin; sequential; one node program `e2e/driver/playwright_driver.js`
-    auditable, typed JSON both ways). Axe-core 4.14.1 injected per page, the
-    contract tag set, per-tag coverage asserted; baseline threshold policy
-    (report all, fail only on violations the baseline lacks; the committed
-    baseline is EMPTY — the console was FIXED: target-size violations on the
-    console links got gate-compliant hit areas, not waived). `pending = "M4"`
-    on the login steps (real native submits, unmet → milestone-pending rows);
-    Ladybird primary = driver-pending-acquisition (typed refusal, never
-    faked). First-run seeding = typed `--seed-a11y-baseline`.
-  * **Provisioning**: `tests/web/provision-webkit-libs.sh` — root-less webkit
-    (apt-DOWNLOAD the libavif16 closure, extract user-private, patch the
-    playwright bundle wrappers to forward WEB_E2E_LD_EXTRA, verify
-    MiniBrowser resolves). Machine has no sudo; webkit + chromium verified
-    launching.
-  * **CI**: `.github/workflows/web-e2e.yml` (dispatch + pull_request) —
-    provisions pins, boots + drives, uploads divergence matrix + a11y
-    artifacts. security.yml untouched.
-- **First-run evidence**: error-surface PASSED on BOTH engines (FORBIDDEN
-  envelope rendered verbatim through the merged router); a11y GREEN on all
-  routes with an empty baseline; ONE engine divergence recorded
-  (chromium-only `target-size` on the auth submit button = engine business,
-  watch it); 4 milestone-pending rows (login seam M4); artifacts in
-  target/web-e2e/.
-- **Next**: M2-exit hydration (wasm client + `web` facade + SSR↔hydration
-  mismatch battery) so the interactive login slice can wire; M4 `/auth/login`
-  seam → remove the `pending = "M4"` markers and the login scenarios go
-  full-gating; Ladybird acquisition (official build / WebDriver container /
-  distro package) → implement `LadybirdWebDriver::run_battery` + the primary
-  a11y probe.
-- **Risks**: the axe chromium-only `target-size` row on the auth submit is
-  engine business TODAY — if webkit starts reporting it too, it is a console
-  defect (watch the matrix, do not baseline it silently); webkit needs the
-  root-less provisioning on dev machines (CI uses real apt); the runner's
-  battery budget is wall-clock bounded (`--secs`, CI 900) — axe coverage
-  drift on future axe-core bumps fails typed via the TagCoverageDrift rule.
-
-## MITRED-WATCH wave (2026-12-16) — mitred as a live watcher: every commit rescans the app
-
-- **The live graduation (the proof this wave exists for)**: `cargo xtask emit-interchange`
-  opens a sqlx pool DIRECTLY against the throwaway seeded sqlite (no api boot — the
-  `crates/schema` registry per-dialect introspection reads a live DB), resolves
-  `SchemaOverview` + governance (`directus_policies`/`directus_permissions`, ids + action
-  verb only), and feeds the existing pure emitter (`interchange::emit_hypergraph`). The
-  graduation test (`xtask/src/tasks/emit_interchange.rs::live_fixture_db_emit_byte_matches_
-  the_committed_golden`) seeds a REAL fixture sqlite (statements mirrored from scan_target.rs
-  and pinned by source-text containment — the same mirror discipline, chained one level) and
-  byte-matches `crates/schema/tests/goldens/interchange/fixture-schema.v1.json` — FIRST TRY,
-  21 nodes / 19 edges. Emitter output on the real seeded registry == the committed
-  fixture-shaped golden: the emitter contract now holds against a live database, not just a
-  hand-built snapshot.
-- **Engine half (`crates/schema/src/interchange_live.rs`)**: `emit_interchange_from_live_db`,
-  `snapshot_from_db`, `registry_to_overview`, `overview_field_type`, `emits_as_surface`.
-  Surface scope = user-land collections only (`directus_*` machine tables and the 33 static
-  system rows are the registry's machinery, not the attacked surface — filter is loud-by-
-  construction: a governance row naming a filtered collection is the emitter's typed
-  unresolved-reference refusal, NEVER silently dropped). The registry's open-union `type`
-  strings map onto the overview vocabulary exactly (unmapped → `Other`, carried).
-- **Task half (`cargo xtask emit-interchange`)**: `--db/--out/--base-url/--generated-by` args
-  + `EMIT_INTERCHANGE_{DB,OUT,BASE_URL}` env fallbacks (argv > env > documented defaults;
-  `--db` has no silent default — refusal is loud). `--base-url` is PROVENANCE ONLY (the
-  interchange key envelope is contract-pinned; the URL rides the findings' `target_ref`) —
-  documented to stop a future reader from embedding dynamic values into byte-frozen docs.
-  The task proves determinism per run (double emit over one pool, drift = loud failure) and
-  writes emitter bytes verbatim (no trailing newline — golden parity). Default `--generated-by`
-  is the golden's own identity (compile-time `include_str!` pin test).
-- **Watcher (`.github/workflows/mitred-watch.yml`)**: push(main)+pull_request = PER-COMMIT
-  passive slice (ZAP baseline warn + nuclei PR tag grammar; [scanning] failure policy verbatim)
-  + FULL report; weekly cron `10 4 * * 3` + dispatch = STRICT slice (zap-full strict
-  baseline-diff, nuclei `--fail-on high`, sqlmap) BEFORE the report. The mitred consumer is
-  checked out at the PINNED commit (Metis-Avionics/mitred @ 12044db0, recorded in
-  [watching].mitred, bump cadence = reviewed, one-commit-with-workflow like nuclei templates),
-  built once `--locked`, then `mitred ingest-findings` → `mitred report attack-surface` —
-  the fail-closed consumers the interchange contract names. LOUD DEGRADATION is enforced
-  structurally: normalizers skip loudly when a scan produced no artifact (tool stays MISSING
-  so `aggregate_findings.py` records `scan_meta.missing_tools`), the aggregate always emits,
-  a zero-findings ledger still ingests (empty-ledger mark), and ingest/report/summary run
-  `if: always()` so a red scan never eats the readout — a broken scan is evidence-shaped,
-  never silence.
-- **Golden parity as an on-every-run gate**: the watch workflow diffs the live emit against
-  the committed golden before any scan runs — the graduation is not just a unit test, it is
-  the pipeline's first assertion after boot.
-- **Rolling readout**: after a green WATCH whose ref is main (push/schedule/dispatch — never
-  PR events), `reports/latest.md` + `reports/interchange.json` land on main via a
-  fast-forward-only retry loop (fetch/commit/push, 5 attempts, NEVER force; loop-guarded by
-  `paths-ignore reports/**` + `[skip ci]`). PR events upload artifacts only. COMPATIBILITY.md
-  links `reports/latest.md` as the live attack-surface readout (file is the docs wave's
-  untracked artifact — pointer appended, commit stays with its owner).
-- **First simulated run evidence (local dry-run, this machine)**: boot `scan-target` on :8057
-  → `emit-interchange` against the REAL booted DB → byte-diff vs golden = identical → the
-  locally-built mitred binary (`/home/mint/Downloads/mitred/target/release/mitred` @ 12044db0)
-  ingested (a) the empty aggregate ledger → consumer doc + edges with the empty-ledger stats,
-  and (b) a synthetic one-finding nuclei-doc ledger → TESTED_BY rows, and rendered the
-  deterministic attack-surface report for both (deterministic re-render verified mitred-side).
-  Evidence files under `/tmp/opencode/mitred-watch-dryrun/`.
-- **Gates**: `cargo test -p xtask` green (39 incl. the graduation), `cargo test -p
-  directus-schema` green (emitter suite + interchange_live unit suite), policy gate green
-  with [watching] appended; full `cargo xtask ci` run recorded below. Foreign-work note: the
-  tree carried a missing_docs sweep (staged Cargo.toml lint + unstaged doc hunks across
-  crates) — commits here add only MITRED-WATCH-owned files (new files + living.toml +
-  SESSION_NOTES) and leave the sweep untouched.
-Session notes — M4 wave 2 EXEC-EMBED (m4/exec-embed worktree, crates/flows)
-
-- **Done** (2026-12-15): `crates/flows` 0.1.0 skeleton compiles green in the
-  worktree gate. The fork's ONLY JS operation, `exec`, now runs on an
-  embedded **rquickjs =0.15.0** engine (crates.io max stable 2026-11-27,
-  not yanked, MSRV 1.87 < toolchain 1.99.0; verified via the crates.io API).
-  Fork parity: fresh Runtime+Context per call (fork: fresh ivm.Isolate per
-  call), fork globals (`global`/`process.env` from keyed `$env ?? {}`/
-  `module.exports = null`/`console.*` → LogSink with unpackArgs), the ivm
-  env-knob check bytes mirrored (`memoryLimit must be a number` / `must be
-  at least 8` / `timeout must be a 32-bit number`), per-phase interrupt-
-  deadline + wall-clock backstop for parked promises (ivm promise:true
-  semantics), the fork's exact outcome classification (Error → {name,message}
-  minus stack; string throws JSON-parse-else-raw incl. the __proto__ guard;
-  objects as-is; `result ?? null`), and the fork's in-context
-  JSON.stringify validation FIRST so circular/BigInt rejects ride native
-  engine bytes. Limits: FLOWS_RUN_SCRIPT_MAX_MEMORY (32 MB default) +
-  FLOWS_RUN_SCRIPT_TIMEOUT (10000 ms default) mirrored; script-size cap is
-  FLOW-RS-ONLY (fork has NO script-size knob — recorded, default 1 MiB).
-  Flow-chain seam: `FlowEngine::execute_operation(op_type, payload,
-  context)` (+ options-carrying variant, the fork's actual dispatch shape),
-  `run_flow` walks the fork chain (keyed data $trigger/$last/$accountability/
-  $env, resolve/reject/unknown successors, activity/revision FlowAudit
-  hooks at the fork gates, error_on_reject → typed FlowRejection carrying
-  keyedData[$last] verbatim, `return: $all|<path>`), options templating =
-  applyOptionsData port ({{ path }} full-tag rides objects; inline
-  stringify semantics incl. `typeof null === 'object'`), and ALL 17 fork op
-  ids registered — exec real, 16 typed `ValveOperation`s raising
-  `DirectusError::NotImplemented` (rung-ladder, never folded into a chain
-  reject); unknown ids keep the fork's `unknown` outcome.
-- **Divergence ledger**: `crates/flows/CONTRACT.toml [exec.divergences]` —
-  fork-byte vs our-byte for timeouts ({InternalError,interrupted} vs
-  'Script execution timed out.'), OOM ({InternalError,out of memory} vs
-  'Array buffer allocation failed'), syntax/import (quickjs SyntaxError
-  bytes vs V8+ivm frames), BigInt/circular (in-context stringify natives),
-  export-not-callable + code-not-string + env-knobs = BYTE-PARITY rows
-  (surfaces we own emit fork bytes), plus parity RECORDS: require/import
-  denial + stack overflow carry fork-identical bytes ('require is not
-  defined', 'Maximum call stack size exceeded'). Surface bytes asserted by
-  tests so a quickjs bump flips rows loud. Live-oracle check: the fork's
-  own `operations/exec` vitest suite 13/13 on this machine at stage time.
-- **Tests**: 45 green (7 contract incl. manifest/pin scans, 11 negative
-  limits/surface, 15 outcome battery mirroring index.test.ts, 2 proptest =
-  payload round-trip + size guard, 10 chain battery: keyed data, reject
-  branches, unknown, valves ×16, templating, audit gates, error_on_reject,
-  return projection). Loom: compile-gate green (`--features loom-tests`);
-  no shared-state hot path — posture pinned in src/loom_model.rs ( Send/
-  Sync assertions), documented in CONTRACT [loom].
-- **Next**: api-rung wiring (FlowEngine behind the flows rung; env knob
-  binding incl. an env NAME for the ours-only script-size cap — pick e.g.
-  FLOWS_RUN_SCRIPT_MAX_SIZE with the api env row), op-by-op ports beyond
-  exec (request/sleep/log/transform natural next), FlowAudit DB wiring +
-  redactObject optionData pass, micromustache edge cases beyond the subset.
-- **Risks**: rquickjs OOM is CATCHABLE in quickjs (ivm's was fatal) — a
-  catch+retry loop still terminates via the interrupt deadline ✓ but
-  scripts touching $last.message bytes (timeout/BigInt/circular/syntax
-  wording) see engine-native text, not ivm's — templating users must not
-  match on ivm error strings (ledgered, loud); quickjs stack is smaller
-  (256 KiB vs V8 isolate) → deep recursion fails earlier (no knob selects
-  it; recorded). Engine compile weight is moderate (quickjs-ng C build via
-  cc; workspace clippy ~2 min warm), no bindgen/libclang needed.
-
-- **M4 auth-login (2026-12-15, AUTH-LOGIN subagent)** — `POST /auth/login` ·
-  `/auth/refresh` · `/auth/logout` natively:
-  - **Done**: crates/auth/src/login.rs (`AuthenticationService.login/refresh/
-    logout` port — argon2 verify via RustCrypto `argon2 = "=0.5.3"` against
-    the hash-embedded PHC params (node-argon2@0.44 defaults `m=65536,t=3,p=4`
-    verified live + the reference dev DB hash cross-checked through
-    node-argon2), `nanoid(64)` refresh tokens over nanoid@5.1.16's alphabet,
-    `SessionRow::create` writing the fork's exact login column set (sqlite
-    integer-ms expires — reference DB `typeof='integer'`), the
-    auth_login_attempts TokenBucket (in-process; fork install default 25,
-    suspension semantics incl. the continue-on-suspending-attempt quirk),
-    LOGIN/UPDATE/LOGOUT activity rows, last_access touches, LOGIN_STALL_TIME
-    stalls on the fork's exact branch set. crates/api/src/auth/mod.rs — the
-    three routes + joi-validation port (joi@18.3.1 messages captured live,
-    @hapi/address email grammar + the vendored IANA TLD list
-    `crates/api/src/auth/email_tlds.txt`), cookie set/clear serialization
-    (live-captured express bytes), `getCurrentMode`/`getCurrentRefreshToken`
-    ports, session-cookie resolution in the authenticate layer
-    (`extract_token_with_cookie`). Env surface: ACCESS_TOKEN_TTL(15m)/
-    REFRESH_TOKEN_TTL(7d)/SESSION_COOKIE_TTL(1d)/SESSION_REFRESH_GRACE_PERIOD
-    (10s)/LOGIN_STALL_TIME(500) + cookie names, parsed `ms`-style.
-  - **Fork-error-bytes evidence**: wrong password/unknown email/inactive →
-    401 INVALID_CREDENTIALS exact bytes (packages/errors invalid-credentials:
-    status **401** — NOT the brief's 400; Track C e2e pins 401 too);
-    validation → 400 `Invalid payload. <joi reason>` with the `reason`
-    extension before `code`; refresh/logout missing token → 400
-    `Invalid payload. The refresh token is required in either the payload or
-    cookie.`; logout → **204 EMPTY** (respond 204 posture — the brief's
-    `id`-field-on-logout claim is not in the fork source, auth.ts:155-193);
-    malformed JSON → 500 fallback bytes.
-  - **Tests**: crates/api/tests/auth_login.rs — 25 hermetic-sqlite battery
-    (fork payload key order, JWT claim order vs jsonwebtoken@9.0.3 verified
-    live, session-row field set + NULL posture, cookie modes, refresh
-    rotation incl. next_token/grace-period walk, 204 logout, limiter
-    suspension matrix, Track C unblock: login → access token → items read).
-    crates/auth login.rs unit tests: argon2 vs the real fork hash; the
-    shadow_selftest fixture got `fork_login_defaults` (its own suite still
-    green).
-  - **Next**: TFA/TOTP verifyOTP port (tfa users currently refuse with the
-    fork-shaped InvalidOtp — seam documented in login.rs), license-lock
-    branch (unreachable; M4+ license milestone), `enforce_tfa` claim + policy
-    globals, revisions row on suspension, GET /auth providers route,
-    Track C un-pending: their fixture needs email/password columns + the
-    admin credentials, and their submitted email `e2e-runner@example.invalid`
-    gets INVALID_PAYLOAD 400 on the FORK too (TLD gate — use a `.com` domain
-    to reach the INVALID_CREDENTIALS row).
-  - **Risks**: daf-resilience TokenBucket is NOT on the crates.io index —
-    the limiter is the documented in-process seam (`LoginAttemptsLimiter`);
-    sqlite timestamp convention (integer ms) matches the reference DB but
-    pg/mysql binds ride text casts (untested — pg rung session writes arrive
-    with their rung); the MCP lane (`crates/mcp`, parallel agent) shares the
-    workspace gate — coordinate before `cargo xtask ci`.
+## Session MSSQL-RUNG (2026-12-15, agent: MSSQL-RUNG)
+Third rung of the dialect ladder (PARITY_HARNESS.md §5), first heavy-dialect
+rung: the merged engine (HEAD cfac99c base, rung/mssql worktree
+`/home/mint/directus-rs-mssql`) proved byte-conformance against **real
+mssql/server:2025** (runbook stack, `directus_dev_mssq` @ 127.0.0.1:5103, fork
+booted `DB_CLIENT=mssql` on :8066, engine on :8067) with the fork as the only
+oracle. Exact methodology of the pg/mysql rungs.
+- **Headline: 56/56 byte-match** — engine bytes vs live fork bytes on mssql,
+  normalized by dev-mode `extensions.stack` strip ONLY. Evidence chain:
+  1. `crates/api/tests/goldens/mssql/matrix.json` — Node-mssql capture (live
+     fork :8066, raw bytes, same wire encoding; quirk_health_admin carries
+     `status_only` like the pg/mysql matrices).
+  2. `crates/api/tests/mssql_replay.rs` (`DIRECTUS_MSSQL_TEST=1` +
+     cargo `--features mssql`) — in-process router replays the committed
+     goldens against the SAME mssql over the TDS bridge; green live AND
+     rerun-stable (two consecutive runs byte-stable; the cascade-safe DELETE
+     + unconditional `DBCC CHECKIDENT RESEED` tidy self-heals counters).
+  3. `crates/auth/tests/cross_boot.rs` mssql variant — the fork-issued token
+     resolves its FULL identity against the fork's uniqueidentifier-bearing
+     mssql schema (roles tree ⋈ policies, `GETDATE()` session expiry), all 4
+     dialect variants green together; the shadow run itself is also HTTP-level
+     cross-boot (every admin fixture was served while holding a live fork
+     token).
+- **Fork-on-mssql boot reality: FULL PASS** — `pnpm cli bootstrap` → dev
+  :8066 → ping pong → parity-seed OK (authors 1-4, posts 1-5) → all ~90
+  migrations + admin on mssql 2025 EXIT=0 (no fork_boot_gap row). One fork
+  migration is mssql-conditional (20261005A skips mssql). The fork's knex
+  mssql client merges `useUTC:false` (api/src/database/index.ts).
+- **Driver verdict (the wave's gate, settled by evidence)**: sqlx =0.9.1
+  ships NO mssql database (docs.rs feature list — postgres/sqlite/mysql
+  only). Viable pure-Rust options mapped: tiberius 0.13 + Microsoft's
+  official mssql-rs/mssql-tds 0.5 are Tiberius-style (wrapping either into an
+  sqlx Database = its own wave); the only sqlx-shaped bridge is
+  **sqlx-mssql-rs 0.1.3** (sqlx-core ^0.9.0 → unifies with the workspace pin)
+  over Microsoft's mssql-tds 0.3, which hard-pins OpenSSL TLS on Linux (no
+  rustls option) → `openssl =0.10.82 vendored` source-build (parity box has
+  no libssl-dev; perl/make/gcc present). Feasibility spike
+  (/tmp/opencode/mssql-feas) verified the live TDS surface BEFORE any engine
+  work: connect, `?`→`@Pn` rewrite, bit→bool, intn aggregates, decimal/money
+  → exact text, uniqueidentifier, OFFSET/FETCH + TOP, OUTPUT INSERTED,
+  SCOPE_IDENTITY(), transactions, ping. Recorded in workspace Cargo.toml +
+  CONTRACT.toml; the bridge is alpha-grade (small download base) — recorded,
+  not hidden; opt-in behind the workspace `mssql` cargo feature so the
+  hermetic default battery never compiles third-party glue or OpenSSL.
+- **Dialect delta (sqlite vs mssql), 10/56, one byte family + one capture
+  artifact** — per-fixture table in
+  `crates/api/tests/goldens/mssql/DIALECT_DELTA.md`:
+  (1) bit-as-boolean — the fork's mssql DDL spells booleans `bit` and tedious
+  decodes BIT → JS booleans (`published: true`, 9 fixtures — unlike mysql
+  0/1 or sqlite 0/1); (2) client-label health check (`mssql:responseTime`
+  vs `sqlite3:responseTime`, status_only). The mysql families do NOT apply:
+  field order rides DDL/ordinal (sys.* catalog scan `ORDER BY t.name,
+  c.column_id` = definition order), integer aggregates stay JS numbers
+  (T-SQL SUM/AVG over INT is INT), avg crashes identically (canonical
+  `fields is not iterable` bytes).
+- **Engine gaps mssql exposed — all fixed inside crates, per-crate:**
+  * `crates/db` (engine.rs/lib.rs): `Db::MsSql` variant (feature-gated):
+    pool connect (`mssql://` URL + trust_certificate), fetch_rows arm (the
+    fragment `?` convention rides the bridge's literal-aware `?`→`@P1…`
+    rewrite — the fork's knex `positionBindings` behavior), transaction
+    arms, `decode_cell_mssql` (bit→bool; tinyint/int/bigint/intn→i64;
+    decimal/money→exact-text; float/real→f64; uniqueidentifier→canonical
+    text; nvarchar(+MAX)/varchar→string; varbinary→bytes; datetime2 family
+    → null recorded-gap), `SqlDialect::placeholder` mssql truth fix
+    (`@p{n}` — knex mssql index.js:202; was `@n` vocab guess, now the
+    fork's real wire spell).
+  * `crates/schema` (introspect.rs): `introspect_mssql` mirrors the fork's
+    mssql `overview()` sys* walk verbatim (columns ⋈ tables ⋈ types, single-
+    column PRIMARY projection, `is_identity` → AUTO_INCREMENT sentinel,
+    default from `dc.definition`, ordered `t.name, c.column_id`); meta.rs
+    already rode dialect quoting.
+  * `crates/auth` (verify.rs): mssql expiry rides `GETDATE()` (fork's
+    useUTC:false posture); `fetch_global_access` lowers identifiers per
+    dialect — `USER` is a reserved T-SQL keyword even qualified
+    (`directus_access.user` → "Incorrect syntax near the keyword 'user'",
+    error 156; pg parses it as a qualified column — the live-catch family:
+    caught by shadow, invisible to compile).
+  * `crates/permissions` (policy.rs): same per-dialect identifier lowering
+    on `fetch_policies` (three probes incl. `[user] IS NULL`).
+  * `crates/query` (lower.rs/engine.rs): the knex-mssql pagination duality —
+    limit-only renders `SELECT TOP (?)` in the prefix (bind order =
+    marker order), offset renders `ORDER BY … OFFSET ? ROWS [FETCH NEXT ?
+    ROWS ONLY]` (the `ROWS` suffix is mandatory even for bound params —
+    caught live), TOP suppressed when offset present; create read-back
+    lowers `SELECT TOP (1) … ORDER BY [id] DESC`.
+- **Escalations (mysql/pg-invisible mssql realities — the valuable list):**
+  * sqlx ships no mssql database — the whole rung hinges on the third-party
+    bridge verdict (above); official mssql-rs has no rustls option on Linux
+    (TLS-in-TDS needs OpenSSL or schannel-direct-on-Windows).
+  * `USER` is reserved in T-SQL even qualified — pg-style raw identifier
+    SQL compiles in Rust and fails only at the wire (shadow-catch; the same
+    discipline as the mysql backtick catch, new dialect bracket family).
+  * `OFFSET ? ROWS` — the ROWS suffix cannot bind-wrap; T-SQL grammar
+    requires it even for bound values (caught live: "Incorrect syntax near
+    the keyword 'FETCH'").
+  * `DBCC CHECKIDENT (…, RESEED, n)` lowers freely and unconditionally (the
+    anti-mysql: no persisted-counter quirk) — tidy deletes created rows
+    junction-FIRST (FKs enforced, no FOREIGN_KEY_CHECKS knob on mssql) then
+    reseeds; `IDENT_CURRENT('blog_posts')` (`numeric(18,0)` → exact-text
+    "5") is the exact display probe.
+  * `USER`/identity columns: fork mssql DDL spells system uuid columns as
+    native `uniqueidentifier` (like pg, unlike mysql char(36)) — NVARCHAR
+    binds compare through T-SQL's implicit varchar→uniqueidentifier
+    conversion (cross-boot live-green).
+  * T-SQL `AVG(int)` truncates to INT — correct-mode fork avg over views
+    10..50+99 is `41` (41.5 truncated), vs mysql `"41.5000"` (DECIMAL text)
+    and pg's 16-digit numeric text — three dialects, three agg-correctness
+    families on one fixture.
+- **Contract**: `crates/db/CONTRACT.toml` gained the `[rung.mssql]` row
+  (captured-at, evidence, parity, dialect_delta, engine_mssql_surface,
+  known_gaps) + engine_dependency wording (TDS bridge verdict + the
+  feature-gated posture).
+- Live-stack notes: fork token TTL 15 min (re-login per battery); mssql port
+  5103 per the compose service; the mssql container is torn down after the
+  capture wave (ephemeral — compose declares no volumes); evidence files
+  live in /tmp/opencode (mssq-capture.py, mssq-shadow.py, shadow-run5.txt,
+  rust-mssq-matrix.json, mssql-feas spike, mssq-bootstrap/mssq-dev logs).
+  Ports: fork :8066, engine :8067 (port-map extension per the cockroach
+  convention).

@@ -96,6 +96,24 @@ sqlx = { version = "=0.9.1", default-features = false, features = [
 # driver hands uuid values back as strings). Version already resolved in the
 # lock via rig-core.
 uuid = "=1.29.3"
+# ── mssql rung (CONTRACT.toml [rung.mssql]) ─────────────────────────────────
+# The fork's `DB_CLIENT=mssql` boots knex's mssql client over tedious — full
+# pass on mssql/server:2025 (runbook §11). sqlx 0.9.1 ships NO mssql database
+# (docs.rs feature list: postgres/sqlite/mysql only), so the TDS bridge is
+# third-party: sqlx-mssql-rs 0.1.3 implements the sqlx-core 0.9 Database
+# traits over Microsoft's mssql-tds 0.3 (pure Rust, verified live in the
+# feasibility spike: connect/@? rewrite to @Pn/bit bool/intn/decimal/
+# uniqueidentifier/OFFSET-FETCH/TOP/OUTPUT INSERTED/transactions). Alpha-grade
+# (small download base) and mssql-tds 0.3 pins OpenSSL TLS on Linux (no
+# rustls option), so both are optional workspace deps riding the
+# `directus-db/mssql` cargo feature — the default battery stays hermetic and
+# does not compile OpenSSL. `openssl` vendored builds the crypto from source
+# (parity box has no libssl-dev); exact pins per AGENTS.md.
+sqlx-mssql-rs = { version = "=0.1.3", default-features = false, features = [
+    "rust_decimal",
+    "uuid",
+] }
+openssl = { version = "=0.10.82", features = ["vendored"] }
 # Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
 # See README.md and docs/PLATFORM_INTEGRATION.md.
 rig-core = "=0.48.0-rc.2"
