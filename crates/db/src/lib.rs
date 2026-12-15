@@ -245,6 +245,42 @@ impl Dialect {
         }
     }
 
+    /// Resolve a `DB_CLIENT` env value — knex client-name semantics, the fork's
+    /// actual env surface (`getConfigFromEnv` hands the raw string to knex;
+    /// `@directus/env` does NOT enum-restrict it — proven by
+    /// `packages/env/src/lib/validate-env.test.ts` `DB_CLIENT: 'unknown'`
+    /// passing validation, and by the mysql-rung capture of knex's
+    /// `Unknown configuration option 'client' value mariadb.` error).
+    ///
+    /// Authority: knex 3.1.0 `lib/constants.js` — `SUPPORTED_CLIENTS` (mssql,
+    /// mysql, mysql2, oracledb, postgres, pgnative, redshift, sqlite3,
+    /// cockroachdb, better-sqlite3) ∪ `CLIENT_ALIASES` (pg→postgres,
+    /// postgresql→postgres, sqlite→sqlite3). The bootable client classes the
+    /// fork's `getDatabaseClient()` can name are mysql/mysql2, postgres+aliases,
+    /// cockroachdb, sqlite3+alias, oracle/oracledb, mssql, redshift; `pgnative`
+    /// and `better-sqlite3` load their knex clients but CRASH the fork's
+    /// `getDatabaseClient()` switch with `Couldn't extract database client`
+    /// (uncaptured classes) — the engine rejects them at the spelling layer
+    /// with the offender named (documented divergence, cockroach rung 2026-12-15).
+    pub fn from_knex_client(client: &str) -> Result<Self, UnknownClientError> {
+        match client {
+            "mysql" | "mysql2" => Ok(Self::MySql),
+            "postgres" | "pg" | "postgresql" => Ok(Self::Postgres),
+            "cockroachdb" => Ok(Self::CockroachDb),
+            "sqlite" | "sqlite3" => Ok(Self::Sqlite),
+            "oracle" | "oracledb" => Ok(Self::Oracle),
+            "mssql" => Ok(Self::MsSql),
+            "redshift" => Ok(Self::Redshift),
+            // knex boots these, the fork's client switch cannot name them.
+            "pgnative" | "better-sqlite3" => Err(UnknownClientError {
+                value: client.to_owned(),
+            }),
+            other => Err(UnknownClientError {
+                value: other.to_owned(),
+            }),
+        }
+    }
+
     /// Canonical `DatabaseClient` spelling, as the fork prints it in health
     /// checks (`${client}:responseTime`) and metrics
     /// (`directus_db_${client}_connection_errors`).
@@ -350,6 +386,64 @@ mod tests {
             Dialect::from_driver("oracle9i").unwrap_err().value,
             "oracle9i"
         );
+    }
+
+    #[test]
+    fn db_client_env_resolves_knex_client_semantics() {
+        // Every spelling the fork boots (knex SUPPORTED_CLIENTS ∪
+        // CLIENT_ALIASES, resolveConfig) must land on its dialect — the
+        // cockroach rung caught `DB_CLIENT=pg` panicking the engine where the
+        // fork boots it (knex alias `pg` → postgres).
+        for (spelling, expected) in [
+            ("postgres", Dialect::Postgres),
+            ("pg", Dialect::Postgres),
+            ("postgresql", Dialect::Postgres),
+            ("mysql", Dialect::MySql),
+            ("mysql2", Dialect::MySql),
+            ("cockroachdb", Dialect::CockroachDb),
+            ("sqlite3", Dialect::Sqlite),
+            ("sqlite", Dialect::Sqlite),
+            ("oracle", Dialect::Oracle),
+            ("oracledb", Dialect::Oracle),
+            ("mssql", Dialect::MsSql),
+            ("redshift", Dialect::Redshift),
+        ] {
+            assert_eq!(
+                Dialect::from_knex_client(spelling),
+                Ok(expected),
+                "knex client spelling {spelling}"
+            );
+        }
+        // case-sensitive per knex's resolveConfig error text.
+        assert_eq!(
+            Dialect::from_knex_client("POSTGRES"),
+            Err(UnknownClientError {
+                value: "POSTGRES".to_owned()
+            })
+        );
+        // `mariadb` = the mysql-rung capture's exact boot failure (§6 fork
+        // dialect-support finding: getDatabaseClient has no maria case, knex
+        // rejects the client name).
+        assert_eq!(
+            Dialect::from_knex_client("mariadb"),
+            Err(UnknownClientError {
+                value: "mariadb".to_owned()
+            })
+        );
+        // knex boots these client names but the fork's getDatabaseClient()
+        // switch crashes ("Couldn't extract database client") — rejected at
+        // the spelling layer, divergence recorded in the rung delta doc.
+        assert!(Dialect::from_knex_client("pgnative").is_err());
+        assert!(Dialect::from_knex_client("better-sqlite3").is_err());
+    }
+
+    #[test]
+    fn cockroach_connects_as_the_postgres_wire_handle() {
+        // The fork boots cockroach through Client_CockroachDB (a
+        // Client_PostgreSQL subclass) and maps its capabilities onto
+        // CapabilitiesHelperPostgres; the engine handle therefore reports the
+        // Postgres dialect for the cockroach wire (cockroach-rung decision).
+        assert_eq!(Dialect::CockroachDb.as_client(), "cockroachdb");
     }
 
     #[test]

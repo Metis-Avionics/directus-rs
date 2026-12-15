@@ -1,40 +1,53 @@
-//! `directus-web-e2e` — Track C's web e2e harness skeleton: the scenario
-//! schema, the dual-driver adapter seams, and the schema gate.
+//! `directus-web-e2e` — Track C's web e2e harness: the scenario schema, the
+//! dual-driver adapters (WIRED at the M2 stage), the schema gate, the live
+//! stack boot, the axe a11y gate under the baseline threshold policy, and
+//! the engine-compat divergence reports.
 //!
-//! # Runner-agnostic by construction
+//! # Runner-agnostic scenario contract
 //!
 //! The behavioral contract of the console lives in **TOML scenario
 //! definitions** (`tests/web/scenarios/`) — driver-agnostic steps and typed
 //! expectations (`login → content browse → error-surface` plus a11y
-//! snapshots). Nothing in this crate links the api crate or a live server:
-//! the runner is the M2 wiring seam, and until then every driver adapter is
-//! a **typed, loud stub** (`DriverError::NotWired`) — the loud-degradation
-//! discipline, applied to tooling.
+//! snapshots). Steps whose behavior a LATER milestone owns carry
+//! `pending = "M4"` (etc.): they execute for real against the live stack and
+//! record honest evidence in the divergence matrix instead of faking green.
 //!
 //! # The dual-driver decision (user record)
 //!
-//! * **Primary:** Ladybird WebDriver.
-//! * **Backstop:** Playwright (chromium + webkit) — also where axe-core
-//!   (WCAG 2.2 AA) executes; the `axerc`/axe gate is *documented, not
-//!   wired* (`driver::a11y` — see [`a11y`]).
+//! * **Primary:** Ladybird WebDriver — NOT obtainable on the provisioning
+//!   machine (checked PATH / `WEB_E2E_LADYBIRD_WEBDRIVER` / packages); the
+//!   column is marked `driver-pending-acquisition`, and the engine is the
+//!   documented next acquisition (docs/TRACK_C.md §M2-stage). Never faked.
+//! * **Backstop:** Playwright (chromium + webkit) — **wired**: real
+//!   launches through the official playwright pin
+//!   ([`playwright`]), also where axe-core (WCAG 2.2 AA) executes
+//!   ([`a11y`]).
 //!
-//! Both engines are wired through the same [`driver::E2eDriver`] trait so
-//! the engine-compat divergence report
-//! ([`divergence`]) can compare primary-vs-backstop observations step by
-//! step — the matrix format lives in `docs/TRACK_C.md §engine-compat`.
+//! # `--run` — the live runner (M2 stage)
+//!
+//! Boots a REAL localhost stack ([`boot`] — the fixture identity scan-target
+//! uses: throwaway seeded sqlite + the known-fixture session token), mounts
+//! the console shell assets (`DIOXUS_PUBLIC_PATH` → `crates/web/public`),
+//! drives the scenarios on chromium + webkit SEQUENTIALLY, evaluates every
+//! expectation against the live DOM, runs the axe gate under the baseline
+//! threshold policy, and writes the divergence matrix + a11y report to
+//! `target/web-e2e/`.
 //!
 //! # `--check` — the schema gate (wired TODAY)
 //!
-//! `cargo run -p directus-web-e2e -- --check` validates every scenario
-//! file: parse as TOML, schema-validate ([`scenario::Scenario::validate`]
-//! — steps, expectations, relative URLs, dual-driver backstop, the AA tag
-//! set on a11y steps), and cross-check every `error-envelope` code against
-//! living.toml `[contract.xtest.error_codes]`. Typed errors only ([`error`]);
-//! the mode cannot panic on scenario content. Exit 1 on any finding.
+//! `web-e2e --check` validates every scenario file: parse as TOML,
+//! schema-validate ([`scenario::Scenario::validate`]), and cross-check every
+//! `error-envelope` code against living.toml `[contract.xtest.error_codes]`
+//! and the a11y tag/pin contract. Typed errors only ([`error`]); the mode
+//! cannot panic on scenario content. Exit 1 on any finding.
 
 pub mod a11y;
+pub mod assemble;
+pub mod boot;
 pub mod check;
 pub mod divergence;
 pub mod driver;
 pub mod error;
+pub mod playwright;
+pub mod report;
 pub mod scenario;

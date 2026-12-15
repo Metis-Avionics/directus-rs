@@ -1,6 +1,9 @@
 //! Typed errors for the e2e harness — no panics on scenario content, no
 //! `unwrap` anywhere in this crate's non-test code (the hook quick-greps
 //! mirror the discipline).
+//!
+//! The runner mode additionally speaks [`ScenarioStatus`]: the honest verdict
+//! vocabulary of a wired run (pass / fail / pending-milestone).
 
 /// Failure classes of the schema gate (`--check`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -47,4 +50,8 @@ pub enum DriverError {
         milestone: &'static str,
         reason: String,
     },
+    /// The runner itself could not run (provisioning, stack boot, node
+    /// driver process). Never a scenario verdict — loud infrastructure.
+    #[error("runner infrastructure failed: {reason}")]
+    Infrastructure { reason: String },
 }

@@ -21,3 +21,9 @@
 
 # Python bytecode (validators/normalizers are executed, never imported)
 __pycache__/
+
+# Track C e2e runtime artifacts (never committed)
+tests/web/node_modules/
+tests/web/.bridge/
+tests/web/.webkit-deps/
+target/web-e2e/

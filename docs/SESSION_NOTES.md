@@ -513,3 +513,134 @@ rung.
   ride 5102 with the same `DB_CLIENT=mysql`; capture-evidence JSONs live in
   /tmp/opencode/mysql-rung (node-mysql/node-maria/rust-*/diff-*); the mysql
   fork on :8062 left running for the next consumer (pg fork still on :8056).
+## Session CRANK-RUNG-cockroach-conformance (2026-12-15, agent: COCKROACH-RUNG)
+
+Third rung of the dialect ladder (PARITY_HARNESS.md §5): the merged engine
+(f8b4e97) proved byte-conformance against **real CockroachDB v25.4.23** (runbook
+stack, `directus_dev_crank` @ 127.0.0.1:5113, insecure single-node) with the
+fork as the only oracle — executed entirely in the isolated worktree
+`/home/mint/directus-rs-crank` (branch `rung/cockroach`), never touching the
+main tree.
+
+- **Fork boot on cockroach (the conformance data)**: `DB_CLIENT=postgres` (the
+  honest pg-wire question) fails at knex 3.1.0 `Client_PG._parseVersion`
+  (`^PostgreSQL ` regex on `CockroachDB CCL v25.4.23 …` → exec null →
+  `TypeError: reading '1'`); the knob that bypasses the probe is `DB_VERSION`
+  — executed against a fresh db and **fails deeper at migration DDL**
+  (knex pg emits `ALTER TABLE … DROP CONSTRAINT`; cockroach is
+  `unimplemented`, wants `DROP INDEX CASCADE` — pg-wire gap holds at connect
+  AND schema-DDL layers). The bootable path is the fork's native
+  **`DB_CLIENT=cockroachdb`** (Client_CockroachDB, version
+  `split(' ')[2]`, per-session knobs `serial_normalization=sql_sequence` +
+  `default_int_size=4`) — full migration ladder + admin + parity-seed pass
+  (:8064). Experimental alter-column warning (crdb#49329) recorded. Port map
+  extensions recorded: fork-on-cockroach :8064, rust-on-cockroach :8065.
+- **Headline: 56/56 byte-match** — engine (in-process router, postgres dialect
+  over the cockroach wire) vs live fork bytes on cockroach, normalized by the
+  single stack-strip (`crates/api/tests/cockroach_replay.rs`,
+  `DIRECTUS_CRANK_TEST=1` + fork token). Flag-gated file also carries (a) the
+  **cross-boot** proof (fork-issued token resolves the full identity — roles
+  tree ⋈ policies against the uuid-bearing cockroach schema) and (b) the
+  **CorrectAggregate NUMERIC pin** (fork-captured bytes).
+- **Node-vs-Node deltas (all deltas are Node-side; the engine needed none)**:
+  cockroach vs pg = 54/56 — (i) `quirk_health_admin` keys its datastore check
+  `cockroachdb:responseTime` (the fork echoes the DB_CLIENT label; harness
+  scope is `status_only` so the engine's body never enters byte parity), (ii)
+  `post_create` id 6-vs-7 (capture-time sequence artifact). cockroach vs
+  sqlite = 43/56 — pg rung's two byte families reproduce exactly:
+  (1) boolean typing (8 fixtures), (2) int8-as-string (3 fixtures). The
+  full two-way table + beyond-matrix probe surfaces live in
+  `crates/api/tests/goldens/cockroach/DIALECT_DELTA.md`.
+- **The interesting cockpit delta (beyond-matrix, correctly NOT an engine
+  branch)**: cockroach `avg(int)` prints **dscale 18**
+  (`30.000000000000000000`) where pg prints **dscale 16** — the engine's
+  `numeric_wire_to_canonical_text` reproduces each server's exact text from
+  the binary wire; the CorrectAggregate pin holds the cockroach bytes.
+- **Engine-surface fixes cockroach exposed (crates/db + crates/api/state)**:
+  * `DB_CLIENT` env spellings: the fork boots knex's alias set
+    (`pg`/`postgresql`/`sqlite`) and first-class `mysql2`; the engine
+    panicked on `pg`. Fix = `Dialect::from_knex_client` mirroring knex 3.1.0
+    `SUPPORTED_CLIENTS ∪ CLIENT_ALIASES` (machine-checked spelling test);
+    `pgnative`/`better-sqlite3` rejected with the divergence recorded (knex
+    boots them; the fork's `getDatabaseClient()` switch crashes on them).
+  * `Dialect::CockroachDb` is now bootable: `Db::connect` opens the pg-wire
+    pool and the handle reports `Dialect::Postgres` — mirroring the fork
+    (Client_CockroachDB extends Client_PostgreSQL; fork capabilities map
+    cockroachdb → CapabilitiesHelperPostgres verbatim). No dialect-gated pg
+    surface needed a branch: proven by replay + cross-boot + numeric pin.
+- **Probes recorded**: `ALTER SEQUENCE … RESTART WITH` is pg-same on cockroach
+  (next `nextval` hands n) but direct sequence reads lie around restarts
+  (`last_value` display vs actual nextval); `SHOW DATABASES` renders region
+  columns (never driven by the engine — introspection is
+  `information_schema`, which cockroach spells pg-compatibly:
+  `integer`/`character varying`/`boolean`); colliding serial inserts surface
+  the fork's postgres-dialect unique-violation mapping.
+- **Live-stack evidence (metis-program)**: runbook §10 committed (creds,
+  ports, boot statuses, memory budget: in-mem 4GB store ≈ 5GB RSS, teardown =
+  container stop/rm; memstore state is ephemeral). metis-program commit
+  `2374578` with the policy gate green.
+- **Contract**: `crates/db/CONTRACT.toml` gained the `[rung.cockroach]` row
+  (captured-at, parity, fork_boot_gap, dialect_delta, engine_cockroach_surface,
+  known_gaps).
+
+## 2026-12-16 — Track C M2-stage wiring wave (console in the live stack + real dual-driver e2e)
+
+- **Done**:
+  * **Router seam**: crates/api merges `directus_web::router()` via the
+    scaffold's documented one-call hook (`server.rs::merge_console`),
+    feature-gated `console` default-ON (dev serves the console from the api
+    binary); `--no-default-features` compiles the merge out = the API-only
+    production posture is byte-identical. The console rides NO api auth
+    middleware (it is a direct API consumer, fork-parity with Studio outside
+    the authed router); main.rs defaults the one-process consumer base to
+    the api's own listen address when `DIRECTUS_WEB_API_BASE` is unset
+    (types through `directus_web::api::set_api_base_override` — the
+    workspace forbids unsafe, so no env mutation). New
+    `crates/api/tests/console_seam.rs` (7 tests on the REAL router: landing
+    SSR, byte-equal pong, fork 404 envelope outside the scope, console 404
+    shell inside, anonymous health still FORBIDDEN, parity page SSR with
+    loud transport degradation; seed mirror-pinned to scan_target).
+  * **Asset/hydration seam**: `serve_dioxus_application` mounts dioxus's
+    static walk ONLY when `DIOXUS_PUBLIC_PATH` names a readable dir
+    (declared-but-unreadable → loud warn, no walk, no panic — the scaffold's
+    panic note is closed); committed shell `crates/web/public/index.html`
+    (lang/viewport/title).
+  * **e2e for real**: `web-e2e --run` boots a real api on :8058 (fixture
+    identity = scan_target's, mirror-pinned; ambiguous-boot refusal,
+    race-closed state file, kill-on-drop, bounded --secs) and drives the 3
+    committed scenarios on chromium 160.0.8195.19 + webkit 27.2 (playwright
+    1.66.0 pin; sequential; one node program `e2e/driver/playwright_driver.js`
+    auditable, typed JSON both ways). Axe-core 4.14.1 injected per page, the
+    contract tag set, per-tag coverage asserted; baseline threshold policy
+    (report all, fail only on violations the baseline lacks; the committed
+    baseline is EMPTY — the console was FIXED: target-size violations on the
+    console links got gate-compliant hit areas, not waived). `pending = "M4"`
+    on the login steps (real native submits, unmet → milestone-pending rows);
+    Ladybird primary = driver-pending-acquisition (typed refusal, never
+    faked). First-run seeding = typed `--seed-a11y-baseline`.
+  * **Provisioning**: `tests/web/provision-webkit-libs.sh` — root-less webkit
+    (apt-DOWNLOAD the libavif16 closure, extract user-private, patch the
+    playwright bundle wrappers to forward WEB_E2E_LD_EXTRA, verify
+    MiniBrowser resolves). Machine has no sudo; webkit + chromium verified
+    launching.
+  * **CI**: `.github/workflows/web-e2e.yml` (dispatch + pull_request) —
+    provisions pins, boots + drives, uploads divergence matrix + a11y
+    artifacts. security.yml untouched.
+- **First-run evidence**: error-surface PASSED on BOTH engines (FORBIDDEN
+  envelope rendered verbatim through the merged router); a11y GREEN on all
+  routes with an empty baseline; ONE engine divergence recorded
+  (chromium-only `target-size` on the auth submit button = engine business,
+  watch it); 4 milestone-pending rows (login seam M4); artifacts in
+  target/web-e2e/.
+- **Next**: M2-exit hydration (wasm client + `web` facade + SSR↔hydration
+  mismatch battery) so the interactive login slice can wire; M4 `/auth/login`
+  seam → remove the `pending = "M4"` markers and the login scenarios go
+  full-gating; Ladybird acquisition (official build / WebDriver container /
+  distro package) → implement `LadybirdWebDriver::run_battery` + the primary
+  a11y probe.
+- **Risks**: the axe chromium-only `target-size` row on the auth submit is
+  engine business TODAY — if webkit starts reporting it too, it is a console
+  defect (watch the matrix, do not baseline it silently); webkit needs the
+  root-less provisioning on dev machines (CI uses real apt); the runner's
+  battery budget is wall-clock bounded (`--secs`, CI 900) — axe coverage
+  drift on future axe-core bumps fails typed via the TagCoverageDrift rule.

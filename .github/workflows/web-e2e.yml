@@ -1,0 +1,81 @@
+name: web-e2e
+
+# Track C — the wired dual-driver web e2e battery.
+#
+# Boots a REAL localhost stack (fixture-seeded sqlite via the scan-target
+# fixture identity; the api binary with the console merged and the shell
+# assets mounted), drives the committed scenarios on the Playwright backstop
+# (chromium + webkit — the user record's engines), evaluates every
+# expectation against the live DOM, runs the axe-core WCAG 2.2 AA gate under
+# the baseline threshold policy, and uploads the evidence:
+#
+#   * divergence-report.json / divergence-matrix.md (engine-compat matrix,
+#     milestone-pending rows, driver-pending-acquisition rows)
+#   * a11y-findings.json / a11y-report.md (every violation reported; the run
+#     fails only on violations the baseline lacks)
+#   * run-summary.md / state.json (the boot/lifecycle record)
+#
+# security.yml is NOT touched by this file: the scanners keep their own
+# throwaway target (port 8057), this battery owns its own port (8058) —
+# overlapping targets would be exactly the ambiguity both runners refuse.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tests/web/**"
+      - "crates/web/**"
+      - "crates/api/**"
+      - ".github/workflows/web-e2e.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  web-e2e:
+    name: live dual-driver battery (chromium + webkit + axe a11y gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain (1.99.0)
+        uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install node (the playwright driver host)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Provision the pinned node tooling (playwright + axe-core)
+        run: pnpm --dir tests/web install --frozen-lockfile
+
+      - name: Provision chromium + webkit (with system deps)
+        run: pnpm --dir tests/web exec playwright install --with-deps chromium webkit
+
+      - name: Boot the stack and drive the scenario battery
+        run: cargo run -q -p directus-web-e2e -- --run --secs 900
+
+      - name: Upload the divergence matrix + a11y report (the evidence)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-e2e-evidence
+          path: |
+            target/web-e2e/divergence-matrix.md
+            target/web-e2e/divergence-report.json
+            target/web-e2e/a11y-report.md
+            target/web-e2e/a11y-findings.json
+            target/web-e2e/run-summary.md
+            target/web-e2e/state.json
+          if-no-files-found: warn

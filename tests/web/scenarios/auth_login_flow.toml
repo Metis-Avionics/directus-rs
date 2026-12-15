@@ -1,7 +1,11 @@
 # auth-login-flow — login attempt with bad credentials must surface the
 # API's own INVALID_CREDENTIALS envelope (wire parity at the UI layer).
-# The login flow itself is wired at M4 (auth wave); the schema + selectors
-# are pinned now so the wired page cannot drift from the contract.
+# M2 stage honesty: the /auth/login route is the M4 api seam (no login route
+# exists in the binary yet), so the submit step carries pending = "M4" — it
+# runs FOR REAL on every wired run (native form submit) and its unmet
+# expectations are recorded as milestone-pending matrix rows, never faked.
+# When the M4 wave lands the route, the marker is removed and these
+# expectations start gating (the scenario's own removal record).
 id = "auth-login-flow"
 title = "Console login with invalid credentials surfaces the API error envelope"
 drivers = { primary = "ladybird-webdriver", backstop = ["playwright-chromium", "playwright-webkit"] }
@@ -16,10 +20,10 @@ steps = [
   ] },
   { action = { fill = { target = "[data-testid=auth-email]", value = "e2e-runner@example.invalid" } } },
   { action = { fill = { target = "[data-testid=auth-password]", value = "wrong-password" } } },
-  { action = { submit = { target = "[data-testid=auth-form]" } }, expect = [
+  { action = { submit = { target = "[data-testid=auth-form]" } }, pending = "M4", expect = [
     { error-envelope = { code = "INVALID_CREDENTIALS", status = 401 } },
     { text-visible = { text = "Invalid user credentials." } },
-  ], note = "the envelope must render message-first, code-last (render parity); message is the fork-cited taxonomy text" },
+  ], note = "the envelope must render message-first, code-last (render parity); message is the fork-cited taxonomy text — PENDING M4: the /auth/login api route is the M4 seam, so the console cannot receive INVALID_CREDENTIALS yet" },
   { action = { snapshot-a11y = { tags = ["wcag2a", "wcag2aa", "wcag22aa", "best-practice"] } }, expect = [
     "a11y-clean",
   ] },

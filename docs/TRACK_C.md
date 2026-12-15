@@ -143,6 +143,16 @@ Rules of the matrix:
   block a release only when a release must certify that engine.
 * `envelope-render` rows are **console defects** — they escalate exactly
   like a conformance-suite failure (shadow-diff discipline).
+* `console-contract` rows are the sibling of `envelope-render` for the
+  non-envelope step contract (selector / text / route evidence missing or
+  wrong on the served page) — console defects too, escalate.
+* `milestone-pending` rows are **later-milestone seam evidence**: the step
+  declares `pending = "M4"` (etc.), executes for real, and its unmet
+  expectations are recorded here instead of faking green. The owning wave's
+  gate REMOVES the marker; the expectations then start gating.
+* `driver-pending-acquisition` rows mark the primary engine that is not
+  obtainable on the machine yet (Ladybird) — an honest pending state, never
+  a simulated run.
 * Order is completion-order independent (deterministic sort by scenario →
   step → driver; unit-pinned).
 
@@ -221,6 +231,9 @@ today (the current scenario battery) grows with the choice.
 
 ## 8. What is wired vs declared (scaffold status)
 
+The scaffold-stage table is kept below for history; the M2-stage live
+state is §9 (the stage log).
+
 | piece | status | evidence |
 |---|---|---|
 | Dioxus crate compile-green, clippy-clean, tested | **enforced** | `cargo xtask ci` (worktree) |
@@ -230,12 +243,92 @@ today (the current scenario battery) grows with the choice.
 | Consumer rule (no data-plane deps) | **enforced (machine-checked)** | `crates/web/tests/contract.rs` |
 | dioxus pin exactness | **enforced (machine-checked)** | `crates/web/tests/contract.rs` |
 | e2e scenario schema + `--check` gate | **enforced** | `tests/web/e2e/tests/schema.rs`, `web-e2e --check` |
-| Driver adapters (primary + backstop) | **declared stubs, typed refusal (M2)** | `DriverError::NotWired` |
-| axe-core / axerc gate | **declared placeholder, typed refusal (M2)** | `a11y::axe_gate::gate` |
-| Hydration (web/desktop targets) | **planned M2** | feature inventory in `crates/web/src/lib.rs` |
+| ~~Driver adapters (primary + backstop)~~ | **wired (M2): backstop enforced, primary pending-acquisition** | see §9.1 |
+| ~~axe-core / axerc gate~~ | **wired (M2): enforced under the baseline threshold policy** | see §9.1 |
+| Hydration (web/desktop targets) | **planned M2 exit** | feature inventory in `crates/web/src/lib.rs` |
 | Studio parity gate | **planned M5 — definition OPEN (§7)** | `CONTRACT.toml [m5.parity_gate]` |
 
-## 9. Deploy/deploy-adjacent notes (for the api wave)
+## 9. M2-stage log — the wiring wave (what landed, what is honestly missing)
+
+This section is the stage log of the M2 wiring (the wave after the scaffold):
+what went live, the first real run's evidence, and the seams that are still
+typed-loud. Statuses stay loud; nothing here is faked.
+
+### 9.1 What went live
+
+| piece | status | evidence |
+|---|---|---|
+| Router seam: the api merges `directus_web::router()` | **enforced** | `crates/api/src/server.rs::merge_console` + `crates/api/tests/console_seam.rs` (7 tests on the REAL router: landing SSR, byte-equal `pong`, fork 404 envelope outside the scope, console 404 shell inside, anonymous health still `FORBIDDEN`, parity page SSR with loud transport degradation) |
+| Console feature posture | **enforced** | `console` default-ON (`crates/api/Cargo.toml`); `--no-default-features` compiles the merge out — API-only builds stay byte-identical (§9 posture) |
+| One-process consumer base | **enforced** | main.rs defaults `DIRECTUS_WEB_API_BASE`-unset deployments to the process's own listen address (SET through `directus_web::api::set_api_base_override` — the workspace bans `unsafe`, so no `set_var`) |
+| Asset/hydration seam (M2 assets) | **enforced (SSR slice)** | `serve_dioxus_application` mounts dioxus's static walk ONLY when `DIOXUS_PUBLIC_PATH` names a readable dir; declared-but-unreadable = loud warn, no walk, no panic (the scaffold's panic note is closed); committed shell `crates/web/public/index.html` (`lang`, viewport, title — `html-has-lang` holds the served document) |
+| e2e drivers (backstop: chromium + webkit) | **enforced** | `web-e2e --run`: real launches (probe = per-engine browser start + version read), sequential batteries over the 3 committed scenarios against the live stack (playwright pin 1.66.0; engine versions recorded in every run: Chromium 160.0.8195.19, WebKit 27.2) |
+| Stack boot inside the runner | **enforced** | `tests/web/e2e/src/boot.rs` — the scan-target fixture identity (throwaway seeded sqlite via the selftest fixture APIs, mirror test pinned to `xtask/src/tasks/scan_target.rs`), ambiguous-boot refusal, race-closed state file, kill-on-drop child + tmpdir cleanup, bounded `--secs`; dedicated port `8058` |
+| axe a11y gate (WCAG 2.2 AA) | **enforced** | axe-core 4.14.1 (pin mirrored from `tests/web/package.json` into `CONTRACT.toml [a11y]`, machine-checked by `tests/contract.rs`), injected per page, contract tag set, per-tag rule coverage asserted (zero-coverage `wcag*` tag = typed bundle/pin drift failure) |
+| A11y threshold policy | **enforced (empty baseline)** | report ALL violations; fail only on violations `tests/web/.a11y/baseline.json` lacks; the committed baseline is EMPTY — the first run's real violation (`target-size` on console links) was FIXED in the console (gate-compliant hit areas), not waived; first-run seeding is the typed `--seed-a11y-baseline` mode |
+| Divergence matrix vocabulary | **enforced** | `console-contract`, `milestone-pending`, `driver-pending-acquisition` join the classes; the M2-exit rule stands: `envelope-render` rows never exist on the wired slice |
+| Honest pending markers | **enforced** | scenario steps may carry `pending = "M4"` (the login steps do): executed FOR REAL (native form submits), unmet expectations recorded as milestone evidence; removing the marker is the owning wave's gate |
+| CI battery | **enforced** | `.github/workflows/web-e2e.yml` (dispatch + `pull_request`): provisions the pins, boots + drives, uploads `{divergence-report.json, divergence-matrix.md, a11y-findings.json, a11y-report.md, run-summary.md, state.json}` |
+
+### 9.2 First real run — divergence matrix highlights (chromium vs webkit)
+
+From the first seeded run and the gated run (artifacts live in
+`target/web-e2e/` on each runner; the formats are `§5`):
+
+* **`error-surface` PASSED on BOTH engines** — the parity-health probe
+  battery (loopback self-consumer) rendered the anonymous `health` 403
+  `FORBIDDEN` envelope verbatim, message-first code-last, from the SSR HTML:
+  envelope render parity holds end-to-end through the merged router.
+* **a11y: GREEN on every route, baseline EMPTY** — the console shell (one
+  `h1`, labelled nav, labelled inputs, `lang` document, no color-only
+  signaling) passes the full tag set on both engines after the `target-size`
+  fix; per-tag rule coverage (`wcag2a: 57`, `best-practice: 27`) proves the
+  pinned bundle carries the contract's tags.
+* **the one engine divergence recorded, not averaged**: `target-size` on the
+  auth submit button — found by CHROMIUM's axe only (`a11y-finding`, engine
+  business). WebKit's axe does not report it on the same page. Watch that
+  row: if a later run shows it on BOTH engines it becomes a console defect.
+* **pending-M4 rows (4)**: the login submits are real (native form submit,
+  page reloads) and the expected `INVALID_CREDENTIALS` envelope cannot
+  appear until the M4 `/auth/login` seam lands — recorded as
+  `milestone-pending`, never faked.
+
+### 9.3 Ladybird (the PRIMARY) — acquisition status
+
+Checked on the provisioning machine: `ladybird` not on PATH, no distro
+package (Mint 22.3 / noble), no `WEB_E2E_LADYBIRD_WEBDRIVER` endpoint. The
+engine is therefore the **documented next acquisition** — the adapter
+refuses with the typed `driver-pending-acquisition` refusal (its column
+reports pending per scenario; NEVER a simulated pass). Acquisition
+candidates, in order: (a) the official SerenityOS LibWeb build with its
+WebDriver (heavy source build), (b) a maintained Ladybird (+WebDriver)
+container image, (c) a published distro package. When it lands: implement
+[`LadybirdWebDriver::run_battery`] over the WebDriver JSON protocol and the
+primary's a11y probe cross-check joins the matrix.
+
+### 9.4 Root-less webkit provisioning (dev machines)
+
+`playwright install-deps` needs root; this dev box does not grant it. The
+bundled `tests/web/provision-webkit-libs.sh` provisions webkit honestly:
+apt-DOWNLOAD the `libavif16` dependency closure (no install, user-private
+dir), extract it, patch the playwright bundle wrappers to forward
+`WEB_E2E_LD_EXTRA` (the vendor wrapper overwrites `LD_LIBRARY_PATH`), and
+verify `MiniBrowser` fully resolves before declaring OK. CI (root) uses
+`playwright install --with-deps chromium webkit` and never reads the file.
+
+### 9.5 What is still OPEN (typed, loud, with owners)
+
+* **Hydration** (M2 exit): wasm client bin + the `web` facade feature +
+  SSR↔hydration mismatch battery — the runner/e2e slice assumes SSR-only
+  interactivity this stage (native form submits), so the login flows keep
+  their pending markers until hydration + the M4 route land together.
+* **M4 login seam**: the `/auth/login` route + session/refresh; when it
+  lands, remove the `pending = "M4"` markers (the owning wave's gate) and
+  `auth-login-flow` + `content-browse` start full-gating.
+* **Ladybird acquisition** (§10.3).
+* **M5 parity definition** (§7 — user decision still open).
+
+## 10. Deploy/deploy-adjacent notes
 
 * The api crate owns the process: it merges `directus_web::router()` and
   serves it; there is NO console binary to launch (`launch`/`logger`

@@ -64,21 +64,31 @@ pub fn App() -> Element {
 
 /// The console navigation — rendered INSIDE the route scope (Link requires
 /// the router context), labelled for the axe gate.
+///
+/// The links carry an explicit inline hit-area style: WCAG 2.2 AA `target-
+/// size` (22aa) requires interactive targets of at least 24×24 CSS px (or
+/// sufficient spacing). The console has no stylesheet this stage (the M2
+/// asset wave brings it), so the gate-compliant sizing rides the element
+/// itself — the axe baseline stays empty, the gate holds every route.
+pub const LINK_STYLE: &str =
+    "display:inline-block;min-height:24px;min-width:24px;padding:6px 10px;";
+
 #[component]
 pub fn ConsoleNav() -> Element {
+    let link_style = LINK_STYLE;
     rsx! {
         nav {
             "aria-label": "Console navigation",
             "data-testid": "console-nav",
             ul {
                 li {
-                    Link { to: Route::Landing {}, "Landing" }
+                    Link { to: Route::Landing {}, style: "{link_style}", "Landing" }
                 }
                 li {
-                    Link { to: Route::AuthGate {}, "Auth gate" }
+                    Link { to: Route::AuthGate {}, style: "{link_style}", "Auth gate" }
                 }
                 li {
-                    Link { to: Route::ParityHealth {}, "Parity health" }
+                    Link { to: Route::ParityHealth {}, style: "{link_style}", "Parity health" }
                 }
             }
         }

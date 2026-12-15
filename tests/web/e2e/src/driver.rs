@@ -1,21 +1,23 @@
-//! The dual-driver adapter seams.
+//! The dual-driver adapters — WIRED at the M2 stage (the scaffold's typed
+//! stubs replaced by real engines; the primary's acquisition stays honest).
 //!
-//! Every adapter implements [`E2eDriver`]; today both are **typed stubs** —
-//! running one returns [`DriverError::NotWired`] naming the milestone that
-//! wires it (M2). No fake passes, no silent skips: a stub that claimed to
-//! run would be exactly the fake the repo's hygiene rules ban.
-//!
-//! | adapter                       | role        | engine                     | wiring      |
-//! |-------------------------------|-------------|----------------------------|-------------|
-//! | [`LadybirdWebDriver`]         | PRIMARY     | Ladybird (WebDriver)       | M2 seam     |
-//! | [`PlaywrightDriver`]          | BACKSTOP    | chromium + webkit          | M2 seam     |
+//! | adapter               | role     | engine               | status |
+//! |-----------------------|----------|----------------------|--------|
+//! | [`PlaywrightDriver`]  | BACKSTOP | chromium + webkit    | **wired** — real launches via the official playwright pin ([`crate::playwright`]) |
+//! | [`LadybirdWebDriver`] | PRIMARY  | Ladybird (WebDriver) | **pending acquisition** — checked (PATH / `WEB_E2E_LADYBIRD_WEBDRIVER` / packages) and NOT obtainable on the provisioning machine; recorded loudly, never faked |
 //!
 //! The axe-core WCAG 2.2 AA gate rides the Playwright backstop adapters
-//! (see [`crate::a11y`]); the Ladybird probe cross-check rides the primary.
+//! (see [`crate::a11y`]); the Ladybird probe joins the moment the engine
+//! lands (recorded as the next acquisition in docs/TRACK_C.md §M2-stage).
 
-use crate::divergence::{Divergence, DivergenceClass};
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::divergence::DivergenceClass;
 use crate::error::DriverError;
-use crate::scenario::{DriverId, Scenario};
+use crate::playwright::{self, InputScenario};
+use crate::scenario::{DriverId, InputStep, Scenario};
 
 /// One engine behind an adapter — identity for the divergence matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,19 +26,49 @@ pub struct Engine {
     pub family: &'static str,
 }
 
-/// The runner-agnostic adapter trait. A wired adapter executes a scenario
-/// step-by-step and reports observations per step (for the divergence
-/// report) or fails with a typed error.
+/// The wired runner context a battery needs (base URL + tooling + budget).
+#[derive(Debug, Clone)]
+pub struct RunContext {
+    /// The booted stack base (`http://127.0.0.1:<port>`).
+    pub base_url: String,
+    /// The contract's axe tag set (crates/web/CONTRACT.toml [a11y].tags).
+    pub a11y_tags: Vec<String>,
+    /// `tests/web` — the node tooling root (pinned playwright + axe-core).
+    pub tools_dir: PathBuf,
+    /// Artifact dir for the bridge inputs/outputs (target/web-e2e/runs).
+    pub artifacts_dir: PathBuf,
+    /// The per-battery wall budget (the whole browser battery, sequential
+    /// scenarios inside).
+    pub battery_budget: Duration,
+}
+
+impl RunContext {
+    pub fn input_path(&self, kind: playwright::BrowserKind) -> PathBuf {
+        self.artifacts_dir
+            .join(format!("{}-input.json", kind.as_str()))
+    }
+
+    pub fn output_path(&self, kind: playwright::BrowserKind) -> PathBuf {
+        self.artifacts_dir
+            .join(format!("{}-output.json", kind.as_str()))
+    }
+}
+
+/// The runner-agnostic adapter trait. A wired adapter executes a battery of
+/// scenarios step-by-step against the live stack and returns per-step
+/// outcomes + a11y snapshots; failures are typed.
 pub trait E2eDriver {
     fn id(&self) -> DriverId;
     fn engines(&self) -> Vec<Engine>;
-    /// Execute the scenario. Wired adapters return per-step outcomes;
-    /// stubs refuse loudly.
-    fn run(&self, scenario: &Scenario) -> Result<RunReport, DriverError>;
-    /// Probe whether the engine is reachable (browser binary, webdriver
-    /// endpoint, playwright driver process). Stubs return EngineRefused —
-    /// there is nothing to probe yet.
+    /// Probe whether the engine is REALLY reachable (browser launch). Stubs
+    /// refuse with the honest acquisition status.
     fn probe_engine(&self) -> Result<EngineProbe, DriverError>;
+    /// Execute the battery (all scenarios, sequentially, in order).
+    fn run_battery(
+        &self,
+        scenarios: &[&Scenario],
+        ctx: &RunContext,
+    ) -> Result<DriverBattery, DriverError>;
 }
 
 /// Result of a reachability probe.
@@ -47,38 +79,188 @@ pub struct EngineProbe {
     pub reachable: bool,
 }
 
-/// Per-step outcome of a wired run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StepOutcome {
-    pub step: usize,
-    pub action_kind: &'static str,
-    pub expectations_met: usize,
-    pub expectations_total: usize,
-    pub observations: Vec<String>,
-}
-
-/// The result of a wired run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunReport {
-    pub scenario_id: String,
+/// One driver's battery result: the raw typed output (per-scenario
+/// statuses/steps + every axe snapshot) + the engine identity. Derivable
+/// views (per-step unmet, statuses, matrix rows) are computed by the
+/// assembly, never stored twice.
+#[derive(Debug, Clone)]
+pub struct DriverBattery {
     pub driver: DriverId,
-    pub engine_version: String,
-    pub steps: Vec<StepOutcome>,
+    /// The matrix engine identity string ("WebKit 27.2").
+    pub engine: String,
+    pub output: playwright::RunOutput,
 }
 
-impl RunReport {
-    /// Any step with unmet expectations fails the run — the report carries
-    /// the first failing step for the divergence matrix.
-    pub fn first_divergence(&self) -> Option<&StepOutcome> {
-        self.steps
+/// BACKSTOP — the Playwright adapter (chromium + webkit), WIRED.
+#[derive(Debug, Clone, Copy)]
+pub struct PlaywrightDriver {
+    pub browser: playwright::BrowserKind,
+}
+
+impl PlaywrightDriver {
+    fn input_for(scenarios: &[&Scenario]) -> Vec<InputScenario> {
+        scenarios
             .iter()
-            .find(|outcome| outcome.expectations_met < outcome.expectations_total)
+            .map(|scenario| InputScenario {
+                id: scenario.id.clone(),
+                title: scenario.title.clone(),
+                steps: scenario
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(|(index, step)| InputStep::from((index, step)))
+                    .collect(),
+            })
+            .collect()
     }
 }
 
-/// PRIMARY — Ladybird WebDriver adapter (declared stub until M2).
+impl E2eDriver for PlaywrightDriver {
+    fn id(&self) -> DriverId {
+        self.browser.driver_id()
+    }
+
+    fn engines(&self) -> Vec<Engine> {
+        vec![Engine {
+            name: match self.browser {
+                playwright::BrowserKind::Chromium => "Chromium",
+                playwright::BrowserKind::Webkit => "WebKit",
+            },
+            family: "Playwright backstop",
+        }]
+    }
+
+    fn probe_engine(&self) -> Result<EngineProbe, DriverError> {
+        let root = repo_root_from_tools();
+        let tools = repo_tools_dir(&root);
+        let probe = playwright::probe(&tools)?;
+        let Some(engine) = probe.engine(self.browser) else {
+            return Err(DriverError::EngineRefused {
+                driver: self.id().as_str().to_owned(),
+                reason: format!(
+                    "the probe output carries no {} entry: {:?}",
+                    self.browser.as_str(),
+                    probe.engines
+                ),
+            });
+        };
+        if !engine.reachable {
+            return Err(DriverError::EngineRefused {
+                driver: self.id().as_str().to_owned(),
+                reason: engine
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "unreachable (no error detail)".to_owned()),
+            });
+        }
+        Ok(EngineProbe {
+            engine: Engine {
+                name: self.engines()[0].name,
+                family: "Playwright backstop",
+            },
+            version: engine.version.clone().unwrap_or_default(),
+            reachable: true,
+        })
+    }
+
+    fn run_battery(
+        &self,
+        scenarios: &[&Scenario],
+        ctx: &RunContext,
+    ) -> Result<DriverBattery, DriverError> {
+        let root = repo_root_from_tools();
+        let script = repo_tools_dir(&root).join("e2e/driver/playwright_driver.js");
+        if scenarios.is_empty() {
+            return Ok(DriverBattery {
+                driver: self.id(),
+                engine: self.browser.engine_label("(not launched)"),
+                output: playwright::RunOutput {
+                    engine: playwright::EngineInfo {
+                        kind: self.browser.as_str().to_owned(),
+                        browser: "(not launched)".to_owned(),
+                        engine: self.browser.engine_label("(not launched)"),
+                        playwright_version: "(not launched)".to_owned(),
+                    },
+                    scenarios: Vec::new(),
+                    a11y_snapshots: Vec::new(),
+                    fatal: None,
+                },
+            });
+        }
+
+        let timeout = ctx.battery_budget;
+        let input = playwright::RunInput {
+            base_url: ctx.base_url.clone(),
+            browser: self.browser,
+            a11y_tags: ctx.a11y_tags.clone(),
+            timeouts: playwright::Timeouts {
+                navigation_ms: 20_000,
+                action_ms: 8_000,
+                settle_ms: 400,
+                axe_ms: 20_000,
+            },
+            scenarios: Self::input_for(scenarios),
+        };
+
+        std::fs::create_dir_all(&ctx.artifacts_dir).map_err(|error| {
+            DriverError::Infrastructure {
+                reason: format!(
+                    "cannot create artifacts dir {}: {error}",
+                    ctx.artifacts_dir.display()
+                ),
+            }
+        })?;
+
+        let output = playwright::run_battery(
+            &ctx.tools_dir,
+            &input,
+            &script,
+            &ctx.input_path(self.browser),
+            &ctx.output_path(self.browser),
+            timeout,
+        )?;
+
+        Ok(DriverBattery {
+            driver: self.id(),
+            engine: output.engine.engine.clone(),
+            output,
+        })
+    }
+}
+
+/// PRIMARY — Ladybird WebDriver. NOT obtainable on the provisioning machine
+/// (checked below): the adapter refuses with the honest acquisition status.
+/// Never a fake pass; the matrix carries a `driver-pending-acquisition` row
+/// per scenario until the engine lands.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LadybirdWebDriver;
+
+impl LadybirdWebDriver {
+    /// The acquisition probes, in order: the WEB_E2E_LADYBIRD_WEBDRIVER env
+    /// (a user-provided WebDriver endpoint URL), the `ladybird` binary on
+    /// PATH, and the `WebDriver Ladybird` podman image hint (presence of a
+    /// running container is NOT assumed — a container name the user runs has
+    /// to be declared via the env anyway).
+    fn acquisition_status() -> Option<&'static str> {
+        if std::env::var_os("WEB_E2E_LADYBIRD_WEBDRIVER").is_some() {
+            return Some("WEB_E2E_LADYBIRD_WEBDRIVER endpoint declared");
+        }
+        if path_has("ladybird") {
+            return Some("ladybird binary on PATH");
+        }
+        None
+    }
+}
+
+fn path_has(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file()
+    })
+}
 
 impl E2eDriver for LadybirdWebDriver {
     fn id(&self) -> DriverId {
@@ -93,89 +275,62 @@ impl E2eDriver for LadybirdWebDriver {
     }
 
     fn probe_engine(&self) -> Result<EngineProbe, DriverError> {
-        Err(DriverError::EngineRefused {
-            driver: self.id().as_str().to_owned(),
-            reason: "no live WebDriver endpoint in this scaffold — the probe is an M2 seam"
-                .to_owned(),
-        })
-    }
-
-    fn run(&self, _scenario: &Scenario) -> Result<RunReport, DriverError> {
-        Err(DriverError::NotWired {
-            driver: self.id().as_str().to_owned(),
-            milestone: "M2",
-            reason: "Ladybird WebDriver adapter is a declared stub; the first live wiring \
-                     rides the M2 hydration wave with the console's server binary"
-                .to_owned(),
-        })
-    }
-}
-
-/// BACKSTOP — Playwright adapter for one browser engine.
-#[derive(Debug, Clone, Copy)]
-pub struct PlaywrightDriver {
-    pub browser: PlaywrightBrowser,
-}
-
-/// The backstop engines (user record: chromium + webkit).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaywrightBrowser {
-    Chromium,
-    Webkit,
-}
-
-impl PlaywrightBrowser {
-    pub fn driver_id(self) -> DriverId {
-        match self {
-            PlaywrightBrowser::Chromium => DriverId::PlaywrightChromium,
-            PlaywrightBrowser::Webkit => DriverId::PlaywrightWebkit,
+        match LadybirdWebDriver::acquisition_status() {
+            Some(hint) => Ok(EngineProbe {
+                engine: Engine {
+                    name: "Ladybird",
+                    family: "SerenityOS browser (WebDriver endpoint)",
+                },
+                version: hint.to_owned(),
+                reachable: true,
+            }),
+            None => Err(DriverError::EngineRefused {
+                driver: self.id().as_str().to_owned(),
+                reason: "Ladybird is NOT obtainable on this machine (checked PATH and WEB_E2E_LADYBIRD_WEBDRIVER); it is the recorded PENDING acquisition (docs/TRACK_C.md §M2-stage) — the column reports pending, never a fake pass".to_owned(),
+            }),
         }
     }
-}
 
-impl E2eDriver for PlaywrightDriver {
-    fn id(&self) -> DriverId {
-        self.browser.driver_id()
-    }
-
-    fn engines(&self) -> Vec<Engine> {
-        vec![Engine {
-            name: match self.browser {
-                PlaywrightBrowser::Chromium => "Chromium",
-                PlaywrightBrowser::Webkit => "WebKit",
-            },
-            family: "Playwright backstop",
-        }]
-    }
-
-    fn probe_engine(&self) -> Result<EngineProbe, DriverError> {
+    fn run_battery(
+        &self,
+        scenarios: &[&Scenario],
+        _ctx: &RunContext,
+    ) -> Result<DriverBattery, DriverError> {
         Err(DriverError::EngineRefused {
             driver: self.id().as_str().to_owned(),
-            reason: "no playwright driver process in this scaffold — the probe is an M2 seam"
-                .to_owned(),
-        })
-    }
-
-    fn run(&self, _scenario: &Scenario) -> Result<RunReport, DriverError> {
-        Err(DriverError::NotWired {
-            driver: self.id().as_str().to_owned(),
-            milestone: "M2",
-            reason: "Playwright backstop adapter is a declared stub; wiring rides the M2 \
-                     wave together with the axe-core a11y gate"
-                .to_owned(),
+            reason: format!(
+                "Ladybird is the documented pending acquisition ({} scenario(s) skipped — \
+                 never faked); acquisition candidates: official build (SerenityOS LibWeb), \
+                 a maintained WebDriver container, or the distro package once published",
+                scenarios.len()
+            ),
         })
     }
 }
 
-/// Convenience: the primary + both backstop adapters, in run order.
-pub fn dual_driver_set() -> [BoxedDriver; 3] {
-    [
+/// The repo root from this crate's manifest depth (tests/web/e2e → repo root).
+pub fn repo_root_from_tools() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .components()
+        .collect()
+}
+
+/// `tests/web` — the tooling root (package.json + node_modules + driver).
+pub fn repo_tools_dir(root: &Path) -> PathBuf {
+    root.join("tests/web")
+}
+
+/// Wired adapters, in run order: the PRIMARY (pending acquisition, honest)
+/// then the chromium + webkit backstop.
+pub fn dual_driver_set() -> Vec<BoxedDriver> {
+    vec![
         Box::new(LadybirdWebDriver) as BoxedDriver,
         Box::new(PlaywrightDriver {
-            browser: PlaywrightBrowser::Chromium,
+            browser: playwright::BrowserKind::Chromium,
         }) as BoxedDriver,
         Box::new(PlaywrightDriver {
-            browser: PlaywrightBrowser::Webkit,
+            browser: playwright::BrowserKind::Webkit,
         }) as BoxedDriver,
     ]
 }
@@ -183,19 +338,35 @@ pub fn dual_driver_set() -> [BoxedDriver; 3] {
 /// Boxed adapter handle for the runner.
 pub type BoxedDriver = Box<dyn E2eDriver + Send + Sync>;
 
-/// Record a stub refusal as divergence-report material (a refused adapter
-/// is itself an observation until M2: the matrix row shows "not wired").
-pub fn stub_refusal_divergence(
+/// Record a driver-level refusal as divergence-report material. The status
+/// class is the honest one: a pending-acquisition driver is `driver-pending-
+/// acquisition`; any other refusal stays `engine-compat`.
+pub fn driver_refusal_divergence(
     scenario_id: &str,
     driver: &DriverId,
     error: &DriverError,
-) -> Divergence {
-    Divergence {
+) -> crate::divergence::Divergence {
+    let class = if matches!(driver, DriverId::LadybirdWebdriver) {
+        DivergenceClass::DriverPendingAcquisition
+    } else {
+        DivergenceClass::EngineCompat
+    };
+    crate::divergence::Divergence {
         scenario: scenario_id.to_owned(),
         step: 0,
         driver: driver.as_str().to_owned(),
-        engine: "not-probed (stub)".to_owned(),
+        engine: engine_label_for_refusal(driver),
         observation: error.to_string(),
-        classification: DivergenceClass::EngineCompat,
+        classification: class,
+    }
+}
+
+/// The engine identity a refusal carries — explicit about the state.
+fn engine_label_for_refusal(driver: &DriverId) -> String {
+    match driver {
+        DriverId::LadybirdWebdriver => {
+            "Ladybird — PENDING ACQUISITION (not obtainable; recorded, never faked)".to_owned()
+        }
+        other => format!("{} — not probed", other.as_str()),
     }
 }

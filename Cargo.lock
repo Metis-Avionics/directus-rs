@@ -1454,15 +1454,19 @@ dependencies = [
  "tokio",
  "toml",
  "tower",
+ "tracing",
 ]
 
 [[package]]
 name = "directus-web-e2e"
 version = "0.1.0"
 dependencies = [
+ "directus-auth",
+ "directus-db",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "toml",
 ]
 
@@ -1489,6 +1493,7 @@ dependencies = [
  "directus-permissions",
  "directus-query",
  "directus-schema",
+ "directus-web",
  "serde",
  "serde_json",
  "tokio",

@@ -29,14 +29,17 @@ impl ApiConfig {
 
 impl AppState {
     /// Env surface for the M1 read slice (`PARITY_HARNESS.md` runbook spellings):
-    /// `SECRET`, `DB_CLIENT` (`sqlite3|pg|mysql`), `DB_FILENAME` (sqlite) /
-    /// `DB_HOST`+`DB_PORT`+`DB_DATABASE`+`DB_USER`+`DB_PASSWORD` (postgres,
-    /// mysql), `PARITY_CRASH_REPLICATION` (comma/bool per `toBoolean`).
+    /// `SECRET`, `DB_CLIENT` (knex client semantics — `postgres|pg|postgresql`,
+    /// `mysql|mysql2`, `sqlite3|sqlite`, `cockroachdb`, `oracle|oracledb`,
+    /// `mssql`, `redshift`; see `Dialect::from_knex_client`), `DB_FILENAME`
+    /// (sqlite) / `DB_HOST`+`DB_PORT`+`DB_DATABASE`+`DB_USER`+`DB_PASSWORD`
+    /// (pg-family incl. cockroach, mysql), `PARITY_CRASH_REPLICATION`
+    /// (comma/bool per `toBoolean`).
     pub async fn from_env() -> Result<Self, String> {
         let secret = std::env::var("SECRET").unwrap_or_default();
 
         let dialect = match std::env::var("DB_CLIENT").as_deref() {
-            Ok(client) => directus_db::Dialect::from_client(client)
+            Ok(client) => directus_db::Dialect::from_knex_client(client)
                 .map_err(|error| format!("invalid DB_CLIENT: {error}"))?,
             Err(_) => directus_db::Dialect::Sqlite,
         };
@@ -47,7 +50,11 @@ impl AppState {
                     .map_err(|_| "DB_FILENAME is required for sqlite3".to_owned())?;
                 format!("sqlite:{filename}?mode=rw")
             }
-            directus_db::Dialect::Postgres => {
+            // Cockroach rides the pg wire with the same connection fields —
+            // runbook stack: 127.0.0.1:5113, db directus_dev_crank, insecure
+            // single-node (any-password). The fork boots it DB_CLIENT=cockroachdb
+            // (Client_CockroachDB); `postgres`/`pg` also reach the wire.
+            directus_db::Dialect::Postgres | directus_db::Dialect::CockroachDb => {
                 let host = std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".into());
                 let port = std::env::var("DB_PORT").unwrap_or_else(|_| "5432".into());
                 let db = std::env::var("DB_DATABASE")

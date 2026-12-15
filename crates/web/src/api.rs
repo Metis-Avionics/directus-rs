@@ -69,7 +69,7 @@ pub fn api_base() -> String {
     }
 }
 
-/// The one-process deployment override (TRACK_C.md §9: a deployment serving
+/// The one-process deployment override (TRACK_C.md §10: a deployment serving
 /// the API and console from one process points the console at its own listen
 /// address). First write wins; later writes are ignored — the override is
 /// process-lifetime configuration, not a mutable knob (no unsafe, no env

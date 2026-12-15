@@ -18,6 +18,16 @@
 //!   a one-engine backstop is a schema error);
 //! * every `snapshot-a11y` step carries the AA tag set from the web
 //!   crate's contract (wcag2a, wcag2aa, wcag22aa — full WCAG 2.2 AA scope).
+//! * a step whose expectations belong to a LATER milestone declares it
+//!   (`pending = "M4"` on the login steps): the wired runner executes the
+//!   step for real against the live stack and records the honest outcome,
+//!   but unmet expectations on pending steps are milestone evidence, not
+//!   run failures — they surface as `milestone-pending` matrix rows. A
+//!   pending marker must name a milestone of the record's vocabulary
+//!   (docs/MIGRATION_PHASES.md M2..M5) and carry at least one expectation
+//!   (a marker without expectations pins nothing). Removing the marker is
+//!   the owning wave's gate: when M4 lands, the login steps go
+//!   un-pending and their full expectations start gating.
 //!
 //! Everything is typed: malformed scenario files produce [`ScenarioError`]s,
 //! never panics.
@@ -151,6 +161,22 @@ impl Scenario {
             )));
         }
         for (index, step) in self.steps.iter().enumerate() {
+            let Some(milestone) = step.pending.as_ref() else {
+                continue;
+            };
+            if !MILESTONE_VOCAB.contains(&milestone.as_str()) {
+                return Err(violation(format!(
+                    "step {index}: pending milestone {milestone:?} is outside the record vocabulary {MILESTONE_VOCAB:?} (docs/MIGRATION_PHASES.md)"
+                )));
+            }
+            if step.expect.is_empty() {
+                return Err(violation(format!(
+                    "step {index}: pending = {milestone:?} must carry at least one expectation \
+                     (a pending marker without expectations pins nothing)"
+                )));
+            }
+        }
+        for (index, step) in self.steps.iter().enumerate() {
             let Action::SnapshotA11y { tags } = &step.action else {
                 continue;
             };
@@ -204,8 +230,65 @@ pub struct Step {
     pub action: Action,
     #[serde(default)]
     pub expect: Vec<Expectation>,
+    /// The milestone owning the NOT-YET-WIRED behavior this step asserts
+    /// (`M2`..`M5` per docs/MIGRATION_PHASES.md). Steps marked pending run
+    /// for real; their unmet expectations are recorded as
+    /// `milestone-pending` divergence rows instead of run failures.
+    #[serde(default)]
+    pub pending: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+}
+
+/// The milestone vocabulary a `pending` declaration may use (the record's
+/// phase contract, docs/MIGRATION_PHASES.md).
+pub const MILESTONE_VOCAB: [&str; 4] = ["M2", "M3", "M4", "M5"];
+
+/// One step flattened for the driver bridge (the runner's view — index +
+/// the typed action/expectation + the pending marker).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputStep {
+    pub index: usize,
+    pub action: Action,
+    #[serde(default)]
+    pub expect: Vec<Expectation>,
+    #[serde(default)]
+    pub pending: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl From<(usize, &Step)> for InputStep {
+    fn from((index, step): (usize, &Step)) -> Self {
+        Self {
+            index,
+            action: step.action.clone(),
+            expect: step.expect.clone(),
+            pending: step.pending.clone(),
+            note: step.note.clone(),
+        }
+    }
+}
+
+/// The honest verdict of a wired scenario run on ONE engine: pass / fail /
+/// pending-milestone (the stage contract — `pending` steps record their
+/// evidence instead of faking the expectations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeStatus {
+    Passed,
+    Failed,
+    PendingMilestone,
+}
+
+impl OutcomeStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OutcomeStatus::Passed => "passed",
+            OutcomeStatus::Failed => "failed",
+            OutcomeStatus::PendingMilestone => "pending-milestone",
+        }
+    }
 }
 
 /// The runner-agnostic action vocabulary.
@@ -265,6 +348,25 @@ pub enum Expectation {
     TextVisible { text: String },
     /// A selector exists and is visible (stable `data-testid` contract).
     ElementVisible { target: String },
-    /// The a11y snapshot produced zero findings inside its tags.
+    /// The a11y snapshot produced zero findings inside its tags — the gate
+    /// verdict is the baseline policy's (crate::a11y::policy).
     A11yClean,
+}
+
+impl Expectation {
+    /// Human-readable form for the matrix observation cells
+    /// (`expected ⟦…⟧` in the divergence report).
+    pub fn describe(&self) -> String {
+        match self {
+            Expectation::Route { path } => format!("route == {path:?}"),
+            Expectation::ErrorEnvelope { code, status } => match status {
+                Some(status) => format!("error envelope: code {code:?} (HTTP {status})"),
+                None => format!("error envelope: code {code:?}"),
+            },
+            Expectation::DataEnvelope => "data envelope rendered".to_owned(),
+            Expectation::TextVisible { text } => format!("text visible: {text:?}"),
+            Expectation::ElementVisible { target } => format!("element visible: {target:?}"),
+            Expectation::A11yClean => "a11y-clean (zero axe violations inside the tags)".to_owned(),
+        }
+    }
 }

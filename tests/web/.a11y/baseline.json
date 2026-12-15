@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "note": "THE ACCEPTED SET of UI-level axe findings (both engines agree). Threshold                      policy: report all violations; the run fails only on violations this file                      lacks. Extend by reviewed commit only, rationale per row; never delete                      silently.",
+  "seeded": "1797349273011",
+  "entries": []
+}

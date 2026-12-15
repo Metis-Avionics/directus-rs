@@ -39,6 +39,34 @@ pub enum DivergenceClass {
     Layout,
     /// The API envelope rendered differently — console defect, escalate.
     EnvelopeRender,
+    /// The console's step contract was unmet on the WIRED slice (selector /
+    /// text / route evidence missing or wrong on the served page) — a
+    /// console defect to escalate, sibling of `envelope-render` for
+    /// non-envelope contract rows.
+    ConsoleContract,
+    /// The step's expectations are owned by a LATER milestone (`pending =
+    /// "M4"` on the login steps): executed for real, recorded loudly, never
+    /// faked green. The owning milestone's wave clears the marker and the
+    /// expectations start gating.
+    MilestonePending,
+    /// The primary driver could not run at all — the engine is not
+    /// obtainable on this machine. Recorded as the next acquisition, never
+    /// faked (Ladybird in the M2 stage).
+    DriverPendingAcquisition,
+}
+
+impl DivergenceClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            DivergenceClass::EngineCompat => "engine-compat",
+            DivergenceClass::A11yFinding => "a11y-finding",
+            DivergenceClass::Layout => "layout",
+            DivergenceClass::EnvelopeRender => "envelope-render",
+            DivergenceClass::ConsoleContract => "console-contract",
+            DivergenceClass::MilestonePending => "milestone-pending",
+            DivergenceClass::DriverPendingAcquisition => "driver-pending-acquisition",
+        }
+    }
 }
 
 /// The collected divergence set.
@@ -92,10 +120,5 @@ fn observation_cell(observation: &str) -> String {
 }
 
 fn classification_label(class: DivergenceClass) -> &'static str {
-    match class {
-        DivergenceClass::EngineCompat => "engine-compat",
-        DivergenceClass::A11yFinding => "a11y-finding",
-        DivergenceClass::Layout => "layout",
-        DivergenceClass::EnvelopeRender => "envelope-render",
-    }
+    class.label()
 }

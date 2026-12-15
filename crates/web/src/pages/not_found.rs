@@ -23,7 +23,11 @@ pub fn ConsoleNotFound(segments: Vec<String>) -> Element {
                 "."
             }
             p {
-                Link { to: crate::app::Route::Landing {}, "Back to the landing page" }
+                Link {
+                    to: crate::app::Route::Landing {},
+                    style: crate::app::LINK_STYLE,
+                    "Back to the landing page"
+                }
             }
         }
     }

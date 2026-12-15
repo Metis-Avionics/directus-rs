@@ -79,7 +79,18 @@ impl Db {
     /// postgres (`postgres://…`) or a sqlite file path / URL (`file:…`).
     pub async fn connect(dialect: Dialect, location: &str) -> Result<Self, DbError> {
         match dialect {
-            Dialect::Postgres => {
+            // CockroachDB boots as a postgres wire client — the fork's own
+            // Client_CockroachDB extends Client_PostgreSQL (same wire, only the
+            // version parse + a session-knob hook differ), and the fork's
+            // capabilities table maps `cockroachdb` onto
+            // `CapabilitiesHelperPostgres` verbatim. The handle therefore
+            // reports `Dialect::Postgres` for the wire client: every pg-shaped
+            // surface (casts, capabilities, now() session filters, wire decode)
+            // is provably the fork's cockroach behavior (cockroach-rung goldens
+            // replay 56/56 on live cockroach v25.4, 2026-12-15). The
+            // `Dialect::CockroachDb` variant survives for client-spelling
+            // surfaces (`as_client` → the `cockroachdb` health label).
+            Dialect::Postgres | Dialect::CockroachDb => {
                 let pool = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(10)
                     .connect(location)

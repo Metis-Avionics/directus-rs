@@ -12,7 +12,16 @@ name = "web-e2e"
 path = "src/main.rs"
 
 [dependencies]
+# The schema/report layer (typed, no browser code).
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+
+# The live-stack boot (`boot.rs`): the fixture seed rides the SAME fixture
+# APIs the conformance selftest uses (directus_db::Db + execute_in_transaction
+# + directus_auth::jwt::sign_access_jwt) — the scan-target identity, mirrored
+# and machine-pinned. The boot runtime is local tokio.
+directus-db = { workspace = true }
+directus-auth = { workspace = true }
+tokio = { workspace = true }

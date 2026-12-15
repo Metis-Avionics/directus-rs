@@ -1,0 +1,9 @@
+{
+  "name": "directus-web-e2e-tools",
+  "private": true,
+  "description": "Track C web e2e tooling pins. The Playwright pin is the chromium+webkit backstop driver version (tests/web/e2e/driver/playwright_driver.js requires it); the axe-core pin is the WCAG 2.2 AA rule bundle the a11y gate executes. Both pins mirror crates/web/CONTRACT.toml [a11y] (machine-checked by crates/web/tests/contract.rs). Exact pins only — AGENTS.md §1 discipline.",
+  "devDependencies": {
+    "axe-core": "4.14.1",
+    "playwright": "1.66.0"
+  }
+}

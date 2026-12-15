@@ -22,12 +22,18 @@ pub fn Landing() -> Element {
             }
             ul {
                 li {
-                    Link { to: crate::app::Route::ParityHealth {},
+                    Link {
+                        to: crate::app::Route::ParityHealth {},
+                        style: crate::app::LINK_STYLE,
                         "Parity health — live probe report"
                     }
                 }
                 li {
-                    Link { to: crate::app::Route::AuthGate {}, "Auth gate (placeholder)" }
+                    Link {
+                        to: crate::app::Route::AuthGate {},
+                        style: crate::app::LINK_STYLE,
+                        "Auth gate (placeholder)"
+                    }
                 }
             }
         }
