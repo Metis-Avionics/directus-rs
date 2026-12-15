@@ -68,3 +68,14 @@ shape = "?fields=title,author.name resolves nested object — positive path for 
 
 [quirk_ledger.quirks.valve_exhaustion]
 shape = "NotImplemented is ladder control flow, never a client error; ladder exhaustion degrades loudly to 503 SERVICE_UNAVAILABLE (crates/router dispatch contract)"
+
+# ── Postgres rung (dialect ladder, first rung — captured 2026-12-15) ─────────
+# Machine-checked sibling: crates/api/tests/goldens/pg/ + crates/api/tests/pg_replay.rs
+# (flag DIRECTUS_PG_TEST=1), cross-boot: crates/auth/tests/cross_boot.rs pg variant.
+[rung.pg]
+captured_at = "2026-12-15"
+evidence = "crates/api/tests/goldens/pg/matrix.json — 56-fixture matrix captured from the live fork (`pnpm dev`, :8056, NODE_ENV=development) against the runbook Postgres (podman directus_postgres_1, 127.0.0.1:5100, db directus_dev_pg, seeded parity fixtures 4/5/3/4)"
+parity = "56/56 byte-match — engine (in-process router, directus_api) vs live fork bytes on postgres, normalized by dev-mode extensions.stack strip ONLY (crates/api/tests/pg_replay.rs replays the committed goldens)"
+dialect_delta = "sqlite-goldens vs fork-pg: 12/56 fixtures diverge, exactly two byte families: (1) boolean typing — pg BOOLEAN surfaces JSON true/false where the sqlite fixture emits 1/0 (8 fixtures: plain_get, fields_wildcard, fields_deep_wildcard, meta_total_count, meta_filter_count, meta_both, group_by, single_read_meta); (2) int8-as-string — node-pg hands bigint back as text, so aggregate count/sum ride as JSON strings (aggregate_count '5', aggregate_sum/aggregate_sum_bracket_string '150'); plus the capture artifact post_create id 6→7 (sequence position at capture time, not a byte family)"
+engine_pg_surface = "uuid decode → canonical text (node-pg); int8 decode → string (node-pg parser; meta counts alone Number()-convert per meta.ts); int4/int2 decode → numbers; NUMERIC decode → postgres numeric_out canonical text via the binary wire format (avg → '30.0000000000000000'); json/jsonb decode → parsed values; session-expiry filters via now() on pg (fork binds new Date()); uuid-family comparison binds cast per cast_suffix (knex sends untyped params, sqlx cannot — server-side cast mirrors the same inference)"
+known_gaps = "pg prepared statements reject multi-command text (sqlite exec allows it) — write paths must split statements inside execute_in_transaction (pg_replay.rs tidy_fixture documents the pattern)"

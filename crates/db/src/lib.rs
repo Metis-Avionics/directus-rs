@@ -21,7 +21,7 @@ mod fragment;
 mod helpers;
 
 pub use engine::{Db, DbError, RowMap, Transaction};
-pub use fragment::Sql;
+pub use fragment::{Sql, cast_suffix};
 pub use helpers::{
     Capabilities, INVALID_JSON_PATH_REASON, JsonHelperError, JsonOptions, JsonReturnType,
     MAX_JSON_QUERY_DEPTH, build_postgres_json_path, calculate_json_path_depth,

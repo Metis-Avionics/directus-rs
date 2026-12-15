@@ -9,7 +9,8 @@
 //! (`api/src/services/items.ts` wraps create/update in knex transactions).
 
 use serde_json::{Map, Value};
-use sqlx::{Column, Row, ValueRef};
+use sqlx::types::Json;
+use sqlx::{Column, Row, TypeInfo, ValueRef};
 
 use crate::Dialect;
 
@@ -263,27 +264,85 @@ fn sqlite_row(row: &sqlx::sqlite::SqliteRow) -> Result<RowMap, DbError> {
     Ok(map)
 }
 
-/// Postgres cell decode: NULL → i64 → f64 → bool → text → bytes fallback. The
-/// first decode that type-checks wins. knex/pg hands the payload service the
-/// driver's raw values likewise; typed casting (booleans, JSON, dates) happens
-/// in the query engine's shaping layer.
+/// Postgres cell decode: NULL → uuid → numeric → i64 → f64 → bool → JSON →
+/// text → bytes fallback. The first decode that type-checks wins. Mirrors the
+/// fork's knex/pg surface: uuid columns return canonical text spellings, json /
+/// jsonb columns arrive **parsed** (node-pg deserializes them into JS values),
+/// and numeric columns arrive as postgres's canonical text form (node-pg keeps
+/// numeric values as strings, unrounded) — typed casting per field (booleans,
+/// dates) happens in the query engine's shaping layer, driven by schema types.
 fn decode_cell_postgres(row: &sqlx::postgres::PgRow, index: usize) -> Value {
     if matches!(row.try_get_raw(index), Ok(raw) if raw.is_null()) {
         return Value::Null;
     }
 
+    // uuid (binary wire: 16 raw bytes) → canonical 8-4-4-4-12 text. System
+    // tables carry uuid PKs/FKs; the fork's drivers surface them as strings.
+    if let Ok(value) = row.try_get::<uuid::Uuid, _>(index) {
+        return Value::String(value.to_string());
+    }
+
+    // numeric → postgres's own text rendering (a JS string at the fork). The
+    // binary wire shape is decoded to the exact bytes `numeric_out` prints —
+    // trailing dscale zeros included, e.g. avg(int) → "30.0000000000000000".
+    if let Ok(raw) = row.try_get_raw(index)
+        && raw.type_info().name() == "NUMERIC"
+    {
+        let decoded = match raw.format() {
+            sqlx::postgres::PgValueFormat::Binary => {
+                raw.as_bytes().ok().and_then(numeric_wire_to_canonical_text)
+            }
+            sqlx::postgres::PgValueFormat::Text => raw.as_str().ok().map(str::to_owned),
+        };
+
+        if let Some(value) = decoded {
+            return Value::String(value);
+        }
+        // A malformed numeric falls through to the null terminator below.
+        return Value::Null;
+    }
+
+    // int8/bigint: node-pg's default int8 parser keeps the text — the fork's
+    // payload service passes the string through untouched, so aggregate counts
+    // (`count: "5"`) and sums (`sum: "150"`) surface as JSON strings on pg.
+    // The fork's meta service alone runs `Number(...)` over counts — the meta
+    // path in the query engine mirrors that conversion.
     if let Ok(value) = row.try_get::<i64, _>(index) {
+        return Value::String(value.to_string());
+    }
+
+    // int4/int2: node-pg parses those to JS numbers (its int4/int2 parsers are
+    // numeric).
+    if let Ok(value) = row.try_get::<i32, _>(index) {
         return Value::Number(value.into());
     }
 
+    if let Ok(value) = row.try_get::<i16, _>(index) {
+        return Value::Number(value.into());
+    }
+
+    if let Ok(value) = row.try_get::<bool, _>(index) {
+        return Value::Bool(value);
+    }
+
+    // json / jsonb → parsed as a JSON document (node-pg behavior: `pg` parses
+    // json/jsonb types automatically, so the fork's payload service receives
+    // real objects — never the wire text).
+    if let Ok(value) = row.try_get::<Json<Value>, _>(index) {
+        return value.0;
+    }
+
+    // float8 has no numeric-int fallback; single floats decode via f32.
     if let Ok(value) = row.try_get::<f64, _>(index) {
         return serde_json::Number::from_f64(value)
             .map(Value::Number)
             .unwrap_or(Value::Null);
     }
 
-    if let Ok(value) = row.try_get::<bool, _>(index) {
-        return Value::Bool(value);
+    if let Ok(value) = row.try_get::<f32, _>(index) {
+        return serde_json::Number::from_f64(value as f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
     }
 
     if let Ok(value) = row.try_get::<String, _>(index) {
@@ -295,6 +354,102 @@ fn decode_cell_postgres(row: &sqlx::postgres::PgRow, index: usize) -> Value {
     }
 
     Value::Null
+}
+
+/// Decode the postgres numeric **binary wire** format into the canonical text
+/// postgres's `numeric_out` prints (the exact string node-pg hands the fork).
+///
+/// Wire shape (pg source `numeric_recv`): `int16 ndigits`, `int16 weight`,
+/// `int16 sign`, `int16 dscale`, then `ndigits` base-10000 digit groups stored
+/// most-significant-first (group `i` sits at exponent `weight - i`). Weight is
+/// the exponent of the leading group; dscale is the exact count of printable
+/// decimal digits after the point — trailing zeros carry significance (`avg`
+/// on an int column prints `"30.0000000000000000"`, never `"30"`).
+fn numeric_wire_to_canonical_text(bytes: &[u8]) -> Option<String> {
+    const NUMERIC_POS: i32 = 0x0000;
+    const NUMERIC_NEG: i32 = 0x4000;
+    const NUMERIC_NAN: i32 = 0xC000;
+    const NUMERIC_PINF: i32 = 0xD000;
+    const NUMERIC_NINF: i32 = 0xF000;
+
+    let read_i16 = |offset: usize| -> Option<i16> {
+        Some(i16::from_be_bytes(
+            bytes.get(offset..offset + 2)?.try_into().ok()?,
+        ))
+    };
+
+    let ndigits = read_i16(0)?.max(0) as usize;
+    let weight = read_i16(2)? as i32;
+    // Sign codes are 16-bit patterns (0xC000…), widen unsigned.
+    let sign = read_i16(4)? as u16 as i32;
+    let dscale = read_i16(6)?.max(0) as usize;
+
+    let mut digits = Vec::with_capacity(ndigits.min(bytes.len().saturating_sub(8) / 2));
+    for index in 0..ndigits {
+        digits.push(read_i16(8 + 2 * index)? as i32);
+    }
+
+    match sign {
+        NUMERIC_NAN => return Some("NaN".to_owned()),
+        NUMERIC_PINF => return Some("Infinity".to_owned()),
+        NUMERIC_NINF => return Some("-Infinity".to_owned()),
+        NUMERIC_NEG => {}
+        NUMERIC_POS => {}
+        other => return Some(format!("sign {other}")),
+    }
+
+    let mut output = String::new();
+    if sign == NUMERIC_NEG {
+        output.push('-');
+    }
+
+    // Integer part: groups from exponent `weight` down to `0`. The leading
+    // printable group prints unpadded (postgres shows `1`, not `0001`); every
+    // later group is zero-padded to its full base-10000 width.
+    if weight < 0 {
+        output.push('0');
+    } else {
+        for index in 0..=weight as usize {
+            let digit = digits.get(index).copied().unwrap_or(0);
+            if index == 0 {
+                output.push_str(&digit.to_string());
+            } else {
+                output.push_str(&format!("{digit:04}"));
+            }
+        }
+    }
+
+    // Fraction: exactly dscale digits. The group covering the k-th block after
+    // the decimal point sits at exponent -k, i.e. digit index `weight + k`
+    // (zero, with leading zeros filling in, when the group was suppressed).
+    // dscale prints verbatim — never trimmed.
+    if dscale > 0 {
+        output.push('.');
+
+        let mut printed = 0usize;
+        let mut block = 1usize;
+
+        while printed < dscale {
+            let index = weight + block as i32;
+            let digit = if index >= 0 && ndigits > 0 {
+                digits.get(index as usize).copied().unwrap_or(0)
+            } else {
+                0
+            };
+
+            for character in format!("{digit:04}").chars() {
+                if printed == dscale {
+                    break;
+                }
+                output.push(character);
+                printed += 1;
+            }
+
+            block += 1;
+        }
+    }
+
+    Some(output)
 }
 
 /// SQLite cell decode: NULL → i64 → f64 → bool → text → bytes fallback.
@@ -353,5 +508,86 @@ impl From<sqlx::Error> for DbError {
             }
             other => Self::Query(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod numeric_wire_tests {
+    use super::numeric_wire_to_canonical_text;
+
+    /// pg `numeric_recv` wire encoder for test vectors: ndigits, weight, sign,
+    /// dscale, then base-10000 digit groups (most-significant group first).
+    fn wire(weight: i16, dscale: i16, sign: i16, digits: &[i16]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend((digits.len() as i16).to_be_bytes());
+        bytes.extend(weight.to_be_bytes());
+        bytes.extend(sign.to_be_bytes());
+        bytes.extend(dscale.to_be_bytes());
+        for digit in digits {
+            bytes.extend(digit.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn decodes_canonical_numeric_text_like_numeric_out() {
+        // avg(int) on postgres: numeric with full dscale trailing zeros —
+        // the string node-pg surfaces, not a rounded float.
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(0, 16, 0x0000, &[30])),
+            Some("30.0000000000000000".to_owned())
+        );
+
+        // sum/count/bigint-typed values keep no fraction.
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(0, 0, 0x0000, &[150])),
+            Some("150".to_owned())
+        );
+
+        // A zero numeric (ndigits 0, leading group suppressed).
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(0, 0, 0x0000, &[])),
+            Some("0".to_owned())
+        );
+
+        // Multi-group integer with a short fraction.
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(2, 2, 0x0000, &[1, 2345, 6789, 1200])),
+            Some("123456789.12".to_owned())
+        );
+
+        // Sub-unit values: leading zero groups suppressed by the wire weight.
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(-1, 6, 0x0000, &[12, 3400])),
+            Some("0.001234".to_owned())
+        );
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(-2, 8, 0x0000, &[1234])),
+            Some("0.00001234".to_owned())
+        );
+
+        // Negative and fractional-negative spellings.
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(0, 1, 0x0000, &[12, 5000])),
+            Some("12.5".to_owned())
+        );
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(-1, 1, 0x4000, &[5000])),
+            Some("-0.5".to_owned())
+        );
+
+        // Specials print as postgres's numeric_out does.
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(0, 0, -16384, &[])),
+            Some("NaN".to_owned())
+        );
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(0, 0, -12288, &[])),
+            Some("Infinity".to_owned())
+        );
+        assert_eq!(
+            numeric_wire_to_canonical_text(&wire(0, 0, -4096, &[])),
+            Some("-Infinity".to_owned())
+        );
     }
 }
