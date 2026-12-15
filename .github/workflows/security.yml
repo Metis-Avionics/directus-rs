@@ -1,0 +1,576 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Security scanning — the continuous DAST wave for directus-rs.
+#
+# WHAT RUNS WHEN (the policy is pinned in living.toml [scanning]):
+#   * pull_request            → ZAP BASELINE (passive, warnings-not-failures
+#                               + artifacts) + NUCLEI (non-intrusive tags)
+#   * weekly cron (Mon 03:30) → ZAP FULL (active), NUCLEI (intrusive allowed,
+#                               50 rps + timeout bounds), SQLMAP (10-min budget),
+#                               each under the STRICT policy (zap-full fails on
+#                               NEW high-risk alerts vs .zap/baseline-full.json;
+#                               nuclei/log findings at high fail the job too)
+#   * workflow_dispatch       → the weekly posture, on demand
+#   * FINDINGS (always)       → the pipeline selftest, per-file schema
+#                               validation, aggregation into mitred.findings/v1
+#                               + the job summary table
+#
+# TARGET CONTRACT — READ BEFORE EDITING:
+#   Every ZAP/Nuclei/sqlmap execution targets ONLY the throwaway instance
+#   booted by `cargo xtask scan-target` (directus_api on 127.0.0.1:8057 against
+#   a fixture-seeded sqlite created via the selftest fixture APIs and destroyed
+#   on exit). The 8055 program instance, the 8060 capture reference and any
+#   long-lived persistence belong to other rungs and are NEVER in scope.
+#
+# RUNNER-LOCALITY NOTE (why "one shared localhost" cannot be what one might
+#   assume): GitHub Actions jobs do NOT share a loopback across jobs — the
+#   `setup` job proves the target boots end-to-end (build → scan-target →
+#   curl ping → state assertions); every scan job re-boots its OWN throwaway
+#   target on its own runner through the SAME xtask entrypoint and seed. Each
+#   job's target is mint-bytes-deterministic (same fixture seed ⇒ same DB, same
+#   token, same endpoint manifest), so scanning N of them is scanning the same
+#   posture N times — not a weaker guarantee. Local equivalence:
+#   scripts/security/run-scans.sh (podman), docs/SECURITY_SCANNING.md.
+#
+# AUTH (the honest path, recorded in .zap/README.md): no login route exists
+#   yet (M4 seam), so scans authenticate with the fixture token that
+#   scan-target mints at boot (fork-shaped session JWT over the committed
+#   fixture SECRET — a test constant, distributed nowhere; read fresh from
+#   target/scan-target.state.json by every job).
+#
+# PINS (exact; the update cadence is an escalation duty — see docs/
+#   SECURITY_SCANNING.md §pins): nuclei v3.11.1 (binary sha256
+#   ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6),
+#   nuclei-templates @ c57c4bb23c52adb11b48acdd986c830d02aca771, ZAP image
+#   ghcr.io/zaproxy/zaproxy:stable @ sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c,
+#   zaproxy/action-baseline v0.15.0, zaproxy/action-full-scan v0.13.0,
+#   sqlmap 1.10.12, toolchain 1.99.0 (rust-toolchain.toml is authoritative).
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: Security scanning
+
+on:
+  pull_request:
+  schedule:
+    - cron: "30 3 * * 1" # weekly (GH schedules fire on the default branch only)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  SCAN_TARGET_URL: http://127.0.0.1:8057
+  # Pinned tool versions (also recorded in living.toml [scanning]; bumping is
+  # a reviewed change, not a drive-by).
+  NUCLEI_VERSION: 3.11.1
+  NUCLEI_SHA256: ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
+  NUCLEI_TEMPLATES_COMMIT: c57c4bb23c52adb11b48acdd986c830d02aca771
+  ZAP_IMAGE: ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+  SQLMAP_VERSION: "1.10.12"
+  # Nuclei tag grammar: PR excludes intrusive/dos/fuzz; weekly drops ONLY the
+  # intrusive exclusion (dos stays excluded — destructive classes are out of
+  # scope for CI; fuzz stays excluded — that is sqlmap's weekly job, verbatim).
+  NUCLEI_TAGS: cve,cve2024,cve2025,cve2026,exposure,misconfig
+  NUCLEI_EXCLUDE_PR: intrusive,dos,fuzz
+  NUCLEI_EXCLUDE_WEEKLY: dos,fuzz
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # Shared setup — the boot proof. Builds the api, boots the throwaway scan
+  # target through the xtask entrypoint, waits for /server/ping, and asserts
+  # the published state artifacts. Scanners re-run this same sequence on their
+  # own runner (see the header note); this job is the canonical, always-on
+  # proof that the target boots on a clean CI host.
+  # ───────────────────────────────────────────────────────────────────────────
+  setup:
+    name: setup — build api + boot scan-target (boot proof)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain (1.99.0)
+        uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the api
+        run: cargo build -p directus_api
+
+      - name: Boot the throwaway scan target (cargo xtask scan-target, bounded)
+        run: |
+          mkdir -p "$RUNNER_TEMP"
+          nohup cargo xtask scan-target --secs 60 > "$RUNNER_TEMP/scan-target-boot.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/scan-target.pid"
+
+      - name: Wait for /server/ping (curl retry loop)
+        run: |
+          ok=""
+          for i in $(seq 1 150); do
+            if curl -fsS --max-time 2 "$SCAN_TARGET_URL/server/ping" | grep -q pong; then ok=1; break; fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "scan-target did not answer /server/ping — boot log tail:" >&2
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" >&2 || true
+            exit 1
+          fi
+          echo "scan-target answered /server/ping: $(curl -fsS "$SCAN_TARGET_URL/server/ping")"
+
+      - name: Assert the published state artifacts
+        run: |
+          test -f target/scan-target.state.json
+          jq -e '.url == "http://127.0.0.1:8057"' target/scan-target.state.json
+          jq -e '.token | length > 40' target/scan-target.state.json
+          jq -e '.fixture_secret_committed == true' target/scan-target.state.json
+          test -f target/scan-target.endpoints.json
+          jq -e '.endpoints | length >= 30' target/scan-target.endpoints.json
+
+      # The boot window is bounded by scan-target itself (--secs 60): it exits
+      # on its own, killing the api child and removing the throwaway tmpdir —
+      # no external kill needed, no orphans.
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # ZAP BASELINE — passive posture on PRs. warnings-not-failures (fail_action
+  # false), reports + normalized findings always uploaded.
+  # ───────────────────────────────────────────────────────────────────────────
+  zap-baseline:
+    name: ZAP baseline (passive) — PR warnings + artifacts
+    needs: setup
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain (1.99.0)
+        uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the api
+        run: cargo build -p directus_api
+
+      - name: Boot the throwaway scan target on this runner
+        run: |
+          mkdir -p "$RUNNER_TEMP"
+          nohup cargo xtask scan-target --secs 1800 > "$RUNNER_TEMP/scan-target-boot.log" 2>&1 &
+
+      - name: Wait for /server/ping (curl retry loop)
+        run: |
+          ok=""
+          for i in $(seq 1 150); do
+            if curl -fsS --max-time 2 "$SCAN_TARGET_URL/server/ping" | grep -q pong; then ok=1; break; fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "scan-target did not answer /server/ping — boot log tail:" >&2
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" >&2 || true
+            exit 1
+          fi
+
+      - name: Read the minted fixture token from the boot state
+        run: |
+          test -f target/scan-target.state.json
+          jq -e '.token | length > 40' target/scan-target.state.json
+          echo "SCAN_TARGET_TOKEN=$(jq -r .token target/scan-target.state.json)" >> "$GITHUB_ENV"
+
+      # PR posture: fail_action=false — the baseline scan WARNS, artifacts and
+      # findings still land. Exit code 3 (target unreadable) still fails the
+      # job: a dead target is a pipeline defect, never a passing scan.
+      - name: ZAP baseline scan (passive, PR warning posture)
+        uses: zaproxy/action-baseline@v0.15.0
+        env:
+          ZAP_AUTH_HEADER: Authorization
+          ZAP_AUTH_HEADER_VALUE: Bearer ${{ env.SCAN_TARGET_TOKEN }}
+        with:
+          target: ${{ env.SCAN_TARGET_URL }}
+          docker_name: ${{ env.ZAP_IMAGE }}
+          rules_file_name: .zap/baseline-rules.conf
+          # -T bounds ZAP's startup + passive window (minutes) — a wall-clock
+          # bound on the tool itself; the scan target has its own --secs bound.
+          cmd_options: "-T 6"
+          fail_action: false
+          allow_issue_writing: false
+          artifact_name: zap-baseline-scan
+
+      - name: Normalize the ZAP report into mitred.findings/v1 (passive)
+        if: always()
+        run: |
+          python3 scripts/security/normalize_findings.py \
+            --tool zap --input report_json.json \
+            --output findings/findings-zap.json --scan-kind passive \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"zap_image":"'"$ZAP_IMAGE"'","rules_file":".zap/baseline-rules.conf","posture":"baseline-pr-warn","baseline_note":"PR baseline scans warn and always publish artifacts; the STRICT gate is the weekly full scan vs .zap/baseline-full.json"}'
+
+      - name: Validate the findings file (machine-checked schema conformance)
+        if: always()
+        run: python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-zap.json
+
+      - name: Upload normalized findings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: findings-zap-baseline
+          path: findings/findings-zap.json
+          if-no-files-found: error
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # ZAP FULL — weekly + dispatch ONLY (never on PR: it actively attacks the
+  # target). STRICT gate: fails on NEW high-risk alerts vs the committed
+  # baseline (.zap/baseline-full.json) — the blanket fail_action stays off so
+  # the baseline diff, not raw alert count, is the single source of failure.
+  # ───────────────────────────────────────────────────────────────────────────
+  zap-full:
+    name: ZAP full (active) — weekly strict vs committed baseline
+    needs: setup
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain (1.99.0)
+        uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the api
+        run: cargo build -p directus_api
+
+      - name: Boot the throwaway scan target on this runner (full-scan window)
+        run: |
+          mkdir -p "$RUNNER_TEMP"
+          nohup cargo xtask scan-target --secs 3600 > "$RUNNER_TEMP/scan-target-boot.log" 2>&1 &
+
+      - name: Wait for /server/ping (curl retry loop)
+        run: |
+          ok=""
+          for i in $(seq 1 150); do
+            if curl -fsS --max-time 2 "$SCAN_TARGET_URL/server/ping" | grep -q pong; then ok=1; break; fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "scan-target did not answer /server/ping — boot log tail:" >&2
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" >&2 || true
+            exit 1
+          fi
+
+      - name: Read the minted fixture token from the boot state
+        run: |
+          test -f target/scan-target.state.json
+          echo "SCAN_TARGET_TOKEN=$(jq -r .token target/scan-target.state.json)" >> "$GITHUB_ENV"
+
+      - name: ZAP full scan (active — attacks the throwaway target)
+        uses: zaproxy/action-full-scan@v0.13.0
+        env:
+          ZAP_AUTH_HEADER: Authorization
+          ZAP_AUTH_HEADER_VALUE: Bearer ${{ env.SCAN_TARGET_TOKEN }}
+        with:
+          target: ${{ env.SCAN_TARGET_URL }}
+          docker_name: ${{ env.ZAP_IMAGE }}
+          rules_file_name: .zap/baseline-rules.conf
+          # -m 15 caps the spider at 15min; -T 6 bounds the startup window.
+          cmd_options: "-m 15 -T 6"
+          fail_action: false
+          allow_issue_writing: false
+          artifact_name: zap-full-scan
+
+      - name: Normalize the ZAP report into mitred.findings/v1 (active)
+        if: always()
+        run: |
+          python3 scripts/security/normalize_findings.py \
+            --tool zap --input report_json.json \
+            --output findings/findings-zap.json --scan-kind active \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"zap_image":"'"$ZAP_IMAGE"'","rules_file":".zap/baseline-rules.conf","posture":"full-weekly-strict"}'
+
+      - name: Validate the findings file (machine-checked schema conformance)
+        if: always()
+        run: python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-zap.json
+
+      - name: Upload normalized findings (before the strict gate decides)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: findings-zap-full
+          path: findings/findings-zap.json
+          if-no-files-found: error
+
+      # THE strict weekly gate: any high-risk alert that is NOT in the
+      # committed baseline fingerprint set fails the job (exit 2). Triaged
+      # noise is added to .zap/baseline-full.json by reviewed PR only.
+      - name: Strict gate — fail on NEW high-risk alerts vs the committed baseline
+        if: always()
+        run: python3 scripts/security/baseline_diff.py --baseline .zap/baseline-full.json --findings findings/findings-zap.json --min-severity high
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # NUCLEI — PR (non-intrusive) + weekly/dispatch (intrusive allowed, 50 rps,
+  # timeout bounds). Pinned binary + sha256; pinned template bundle.
+  # ───────────────────────────────────────────────────────────────────────────
+  nuclei:
+    name: Nuclei — PR non-intrusive / weekly rate-limited
+    needs: setup
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain (1.99.0)
+        uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the api
+        run: cargo build -p directus_api
+
+      - name: Boot the throwaway scan target on this runner
+        run: |
+          mkdir -p "$RUNNER_TEMP"
+          nohup cargo xtask scan-target --secs 1800 > "$RUNNER_TEMP/scan-target-boot.log" 2>&1 &
+
+      - name: Wait for /server/ping (curl retry loop)
+        run: |
+          ok=""
+          for i in $(seq 1 150); do
+            if curl -fsS --max-time 2 "$SCAN_TARGET_URL/server/ping" | grep -q pong; then ok=1; break; fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "scan-target did not answer /server/ping — boot log tail:" >&2
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" >&2 || true
+            exit 1
+          fi
+
+      - name: Read the minted fixture token from the boot state
+        run: |
+          test -f target/scan-target.state.json
+          echo "SCAN_TARGET_TOKEN=$(jq -r .token target/scan-target.state.json)" >> "$GITHUB_ENV"
+
+      - name: Install pinned nuclei binary (sha256-verified)
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/nuclei.zip" \
+            "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_amd64.zip"
+          echo "${NUCLEI_SHA256}  $RUNNER_TEMP/nuclei.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/nuclei.zip" -d "$RUNNER_TEMP/nuclei-bin"
+          chmod +x "$RUNNER_TEMP/nuclei-bin/nuclei"
+          echo "$RUNNER_TEMP/nuclei-bin" >> "$GITHUB_PATH"
+
+      - name: Shallow-clone the pinned nuclei-templates commit
+        uses: actions/checkout@v4
+        with:
+          repository: projectdiscovery/nuclei-templates
+          ref: ${{ env.NUCLEI_TEMPLATES_COMMIT }}
+          path: nuclei-templates
+          fetch-depth: 1
+
+      - name: Template bundle sanity (pinned list is non-empty)
+        run: |
+          count="$(nuclei -tl -t nuclei-templates -silent | wc -l)"
+          echo "pinned bundle lists $count templates"
+          [ "$count" -gt 100 ]
+
+      - name: Nuclei scan (PR posture — non-intrusive tags only)
+        if: github.event_name == 'pull_request'
+        run: |
+          nuclei -t nuclei-templates -u "$SCAN_TARGET_URL" \
+            -tags "$NUCLEI_TAGS" -exclude-tags "$NUCLEI_EXCLUDE_PR" \
+            -H "Authorization: Bearer $SCAN_TARGET_TOKEN" \
+            -j -o nuclei-findings.jsonl -silent -stats
+
+      - name: Nuclei scan (weekly posture — intrusive allowed, 50 rps + bounds)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          nuclei -t nuclei-templates -u "$SCAN_TARGET_URL" \
+            -tags "$NUCLEI_TAGS" -exclude-tags "$NUCLEI_EXCLUDE_WEEKLY" \
+            -H "Authorization: Bearer $SCAN_TARGET_TOKEN" \
+            -rl 50 -rld 1s -timeout 10 -retries 1 \
+            -j -o nuclei-findings.jsonl -silent -stats
+
+      - name: Normalize nuclei JSONL into mitred.findings/v1
+        if: always()
+        run: |
+          posture="passive"
+          extra=()
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            posture="active"
+            extra=(--fail-on high)
+          fi
+          python3 scripts/security/normalize_findings.py \
+            --tool nuclei --input nuclei-findings.jsonl \
+            --output findings/findings-nuclei.json --scan-kind "$posture" \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"nuclei_version":"'"$NUCLEI_VERSION"'","templates_commit":"'"$NUCLEI_TEMPLATES_COMMIT"'","tag_filter":"'"$NUCLEI_TAGS"'","excluded_tags_pr":"'"$NUCLEI_EXCLUDE_PR"'","excluded_tags_weekly":"'"$NUCLEI_EXCLUDE_WEEKLY"'"}' \
+            "${extra[@]}"
+
+      - name: Validate the findings file (machine-checked schema conformance)
+        if: always()
+        run: python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-nuclei.json
+
+      - name: Upload normalized findings (raw JSONL evidence + normalized)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: findings-nuclei
+          path: |
+            findings/findings-nuclei.json
+            nuclei-findings.jsonl
+          if-no-files-found: error
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # SQLMAP — weekly + dispatch ONLY, NEVER on PR (sqlmap actively attacks with
+  # write probes). Endpoints come from the scan-target endpoint manifest (the
+  # xtest fixture registry). LOUD: this runs against a disposable seeded
+  # sqlite booted by scan-target — no shared state harmed.
+  # ───────────────────────────────────────────────────────────────────────────
+  sqlmap:
+    name: sqlmap — weekly strict (throwaway seeded sqlite)
+    needs: setup
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain (1.99.0)
+        uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: Cache cargo state
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the api
+        run: cargo build -p directus_api
+
+      - name: Boot the throwaway scan target on this runner (sqlmap window)
+        run: |
+          mkdir -p "$RUNNER_TEMP"
+          nohup cargo xtask scan-target --secs 3600 > "$RUNNER_TEMP/scan-target-boot.log" 2>&1 &
+
+      - name: Wait for /server/ping (curl retry loop)
+        run: |
+          ok=""
+          for i in $(seq 1 150); do
+            if curl -fsS --max-time 2 "$SCAN_TARGET_URL/server/ping" | grep -q pong; then ok=1; break; fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then
+            echo "scan-target did not answer /server/ping — boot log tail:" >&2
+            tail -40 "$RUNNER_TEMP/scan-target-boot.log" >&2 || true
+            exit 1
+          fi
+
+      - name: Read the minted fixture token from the boot state
+        run: |
+          test -f target/scan-target.state.json
+          echo "SCAN_TARGET_TOKEN=$(jq -r .token target/scan-target.state.json)" >> "$GITHUB_ENV"
+
+      - name: Install pinned sqlmap ($SQLMAP_VERSION)
+        run: pip install --disable-pip-version-check "sqlmap==${SQLMAP_VERSION}"
+
+      - name: Derive the sqlmap target list from the fixture registry
+        run: |
+          python3 scripts/security/sqlmap_targets.py \
+            --manifest target/scan-target.endpoints.json \
+            --base "$SCAN_TARGET_URL" \
+            --urls sqlmap-urls.txt --posts sqlmap-posts.tsv
+
+      # LOUD NOTE — scanning scope: what follows sends crafted (potentially
+      # write-shaped) requests at the throwaway seeded sqlite booted above.
+      # That database exists per boot, is deleted on exit, and shares nothing
+      # with the program/capture instances (CP/authority language: this CI
+      # run has authority over exactly its own tmpdir; nothing else).
+      - name: sqlmap (batch, budget-capped at 10 minutes)
+        run: |
+          bash scripts/security/run_sqlmap.sh \
+            "$SCAN_TARGET_URL" sqlmap-urls.txt sqlmap-posts.tsv \
+            "$SCAN_TARGET_TOKEN" "$RUNNER_TEMP/sqlmap-out" sqlmap-log.txt 600 \
+            || rc=$?
+          echo "sqlmap driver rc=${rc:-0}"
+          exit "${rc:-0}"
+
+      - name: Normalize the sqlmap log into mitred.findings/v1
+        if: always()
+        run: |
+          test -f sqlmap-log.txt
+          python3 scripts/security/normalize_findings.py \
+            --tool sqlmap --input sqlmap-log.txt \
+            --output findings/findings-sqlmap.json --scan-kind active \
+            --target "$SCAN_TARGET_URL" \
+            --scan-meta '{"sqlmap_version":"'"$SQLMAP_VERSION"'","level":"2","risk":"2","budget_secs":"600","note":"confirmed injections floor at high (policy mapping)"}' \
+            --fail-on high
+
+      - name: Validate the findings file (machine-checked schema conformance)
+        if: always()
+        run: python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-sqlmap.json
+
+      - name: Upload sqlmap findings + log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: findings-sqlmap
+          path: |
+            findings/findings-sqlmap.json
+            sqlmap-log.txt
+          if-no-files-found: warn
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # FINDINGS — always() runs: pipeline selftest (validator + normalizers +
+  # baseline diff on committed fixtures, no scanner), per-file schema
+  # validation of every ingested artifact, deterministic aggregation into
+  # findings-all.json, and the job summary table. Missing tools are listed
+  # loudly; an artifact-free run is a LOUD failure, never a quiet pass.
+  # ───────────────────────────────────────────────────────────────────────────
+  findings:
+    name: FINDINGS — validate + aggregate (mitred.findings/v1)
+    needs: [zap-baseline, zap-full, nuclei, sqlmap]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Which scan jobs produced artifacts this run?
+        run: |
+          echo "event: ${{ github.event_name }}"
+          echo "zap-baseline: ${{ needs.zap-baseline.result }}"
+          echo "zap-full:     ${{ needs.zap-full.result }}"
+          echo "nuclei:       ${{ needs.nuclei.result }}"
+          echo "sqlmap:       ${{ needs.sqlmap.result }}"
+
+      - name: Download per-tool findings artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: findings-*
+          merge-multiple: true
+          path: findings/
+        continue-on-error: true # zero artifacts (all scans skipped/failed) is decided below, loudly
+
+      - name: The run must have produced at least one findings artifact
+        run: |
+          if ! ls findings/findings-*.json >/dev/null 2>&1; then
+            echo "FINDINGS job: NO findings artifacts ingested — every scan job was skipped or failed to upload. This is a loud pipeline failure, not a pass." >&2
+            exit 1
+          fi
+          ls -la findings/
+
+      - name: Pipeline conformance selftest (no scanner run)
+        run: bash scripts/security/selftest.sh
+
+      - name: Validate every ingested findings file (machine-checked conformance)
+        run: python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings/findings-*.json
+
+      - name: Aggregate + job summary table
+        run: python3 scripts/security/aggregate_findings.py --schema .scanning/findings-schema.json --findings-dir findings --output findings-all.json --step-summary
+
+      - name: Validate the aggregate (same contract)
+        run: python3 scripts/security/validate_findings.py --schema .scanning/findings-schema.json findings-all.json
+
+      - name: Upload the aggregated findings
+        uses: actions/upload-artifact@v4
+        with:
+          name: findings-all
+          path: findings-all.json
+          if-no-files-found: error
