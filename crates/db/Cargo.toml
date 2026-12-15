@@ -14,6 +14,8 @@ sqlx = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+sqlx-mssql-rs = { workspace = true, optional = true }
+openssl = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Machine-checked CONTRACT.toml parsing (include_str! gate test below).
@@ -23,6 +25,11 @@ toml = { workspace = true }
 # Heavier integration tests (pool smoke, soak battery). Deterministic tests run
 # without the flag; the loom battery is opt-in so shared-machine runs stay light.
 loom-tests = []
+# mssql rung (CONTRACT.toml [rung.mssql]): TDS bridge + its OpenSSL TLS stack.
+# Opt-in so the hermetic default battery never compiles third-party alpha glue
+# or vendored OpenSSL (the pg/myqsl/sqlite dialects ride the pinned sqlx
+# facade); the replay battery + api run with `--features mssql`.
+mssql = ["dep:sqlx-mssql-rs", "dep:openssl"]
 
 [lints]
 workspace = true

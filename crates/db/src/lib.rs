@@ -272,11 +272,14 @@ impl fmt::Display for Dialect {
 /// dialect behavior is pinned before an engine exists.
 pub trait SqlDialect {
     /// Bind placeholder for 1-based parameter `index`
-    /// (`$1` pg-family, `?` mysql/sqlite, `@n` mssql, `:n` oracle).
+    /// (`$1` pg-family, `?` mysql/sqlite, `@p1` mssql, `:n` oracle).
     ///
-    /// Conformance caveat: knex mssql/oracle placeholder rendering must be
-    /// diffed against captured generated SQL at M1 (see
-    /// `docs/CONFORMANCE.md`, golden capture plan).
+    /// The mssql spelling is the fork's real wire shape: knex's mssql client
+    /// renders `@p${questionCount}` in `positionBindings` (node_modules/knex
+    /// `lib/dialects/mssql/index.js:202`). The bridged engine keeps the
+    /// fragment `?` convention and the bridge performs the same rewrite
+    /// (`?` → `@P1…`, literal-aware); the trait documents the fork's dialect
+    /// surface for vocabulary consumers.
     fn placeholder(&self, index: usize) -> String;
 
     /// Quote and escape an identifier for `ORDER BY`/`WHERE` fragments.
@@ -295,7 +298,7 @@ impl SqlDialect for Dialect {
         match self {
             Self::Postgres | Self::CockroachDb | Self::Redshift => format!("${index}"),
             Self::MySql | Self::Sqlite => "?".to_string(),
-            Self::MsSql => format!("@{index}"),
+            Self::MsSql => format!("@p{index}"),
             Self::Oracle => format!(":{index}"),
         }
     }
@@ -359,7 +362,7 @@ mod tests {
         assert_eq!(Dialect::Redshift.placeholder(2), "$2");
         assert_eq!(Dialect::MySql.placeholder(1), "?");
         assert_eq!(Dialect::Sqlite.placeholder(9), "?");
-        assert_eq!(Dialect::MsSql.placeholder(2), "@2");
+        assert_eq!(Dialect::MsSql.placeholder(2), "@p2");
         assert_eq!(Dialect::Oracle.placeholder(2), ":2");
     }
 
