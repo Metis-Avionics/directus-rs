@@ -27,6 +27,16 @@ status = "compiled"
 command = "cargo check -p directus-ext-host --features host --target-dir /tmp/opencode/ext-host-target --jobs 3 (isolated target dir, sccache rustc wrapper, bounded jobs)"
 result = "COMPILE GREEN in 3 bounded rounds (rustc 1.99.0). Round 1 (82s): typed finding — deno_core 0.414.0 REQUIRES a reactor (E0432 crate::reactor::DefaultReactor, runtime/jsrealm.rs:35, gated behind reactor-tokio); the workspace edge now carries [v8, reactor-tokio] (deno's default set minus the heavier v8_use_custom_libcxx). Round 2 (36s): the ext-host engine.rs surface corrected against the LIVE 0.414.0 API (21 errors: deno_error must be a direct dep — JsErrorBox; op2/serde/OpState imports; the extension! macro generates a struct with init()/lazy_init() — NOT init_ops_and_esm; CoreError lives at deno_core::error::CoreError). Round 3: exit 0 — deno_core 0.414.0 + serde_v8 0.323.0 + v8 158.1.0 + deno_error 0.7.1 + ext-host (host feature) all compile on the pinned toolchain. V8 artifact nuance (recorded, loud): the v8 crate DEFAULTS to fetching the prebuilt release archive (denoland/rusty_v8 release mirror, librusty_v8_release_x86_64-unknown-linux-gnu.a.gz → 209MB static lib, ~10s) — the MACHINE-HEAVY path anticipated by this decision is V8_FROM_SOURCE=1 (gn/ninja build); the prebuilt-mirror is the default availability path, the source build is the offline fallback. Host-feature clippy: 0 warnings."
 
+# ── the capability/permission seam (W2) ────────────────────────────────────
+[capability]
+inventory = "exactly five capabilities: network:fetch, fs:scoped, env:read, time, ops:bridge (crate::capability::Capability::ALL); grant states allow/deny/ask (the deno posture, verbatim)"
+default_deny = "absence is not permission: an ungranted capability refuses with the loud typed refusal (`not requested (default-DENY)`), an explicit row refuses with `denied by policy row` — distinguishable, both refused"
+ask_posture = "ask is fail-closed headless: with no AskPrompter bound it resolves to AskUnserved, never a silent allow; ask is never an unambiguous grant for import resolution (is_allow counts only allow — module gating is deterministic, never prompt-inducing)"
+refinement_posture = "scope refinements are required to do anything: empty fs/env/op rows deny every path/key/op (fail closed, never a wildcard escape); fs write needs the explicit write flag on top of the read rows"
+layering = "capability gates run FIRST (deployment policy), fork-parity scope SECOND (SDK bytes, W1 byte-exact messages), refinement rows THIRD, transport LAST; the vocabularies stay distinct (a policy refusal is never a scope error) and log carries no capability (the fork's least-privileged surface)"
+policy_file = "ext-host.policy.v1 TOML (committed spec crates/ext-host/POLICY_SPEC.md, include_str!-pinned by tests/policy_parse.rs): top-level exactly {schema, defaults, extension}; strict grant literals allow|deny|ask; per-capability refinement keys exhausted (fetch-urls/fetch-methods, paths/write, keys, ops; time state-only); unknown keys/capabilities/grants/op-ids/fs-patterns are LOUD typed errors at parse time — deterministic walk, identical input identical outcome"
+ops_bridge = "the directus:ops bridge is allow-listed to EXACTLY the 17 flows-registry ops (directus_flows::ops::FORK_OPERATION_TYPES — ONE authority, the bridge mirrors nothing), typed payloads per op from the fork's type Options (OP_PAYLOAD_SPECS, every field oracle-cited), fixed gate order registry-allow-list → capability grant + per-op rows → typed payload, unknown option fields fail closed (documented divergence from the fork's pass-through), executor unbound = typed loud rejection (the flows adapter is the W3 seam)"
+
 # ── daf-messaging publishing posture (the platform path dep) ─────────────────
 [platform]
 daf_messaging = "git+rev dep on Metis-Avionics/theDAF @ 97a9a79 (the platform-w0-recovery 0.3.4 line), exact pin =0.3.4 — crates.io max stable is 0.3.1 (verified 2026-12-15), i.e. the line is NOT yet indexed; per AGENTS section 1 the pin is exact and the consumption is explicit (the former sibling path dep only resolved on side-by-side clones — CI and foreign clones died at workspace-manifest load)"
@@ -76,6 +86,21 @@ id = "no-direct-node"
 rule = "the crate compiles WITHOUT any Node dependency artifact; the fork binary is reference-only (doctrine resolves Q5=A toward Q1=C: packaging = embedded engines); no Node ever ships"
 checked_by = "dependency graph assertions in tests/contract.rs (no npm/node artifacts possible on the Rust side — the resolver invariant carries the boundary)"
 
+[[invariants]]
+id = "capability-default-deny"
+rule = "EVERY capability (network:fetch, fs:scoped, env:read, time, ops:bridge) is refused without a grant — absence refuses with `not requested (default-DENY)`, explicit deny rows refuse with `denied by policy row`, ask refuses headless (AskUnserved); a BARE allow with no refinement rows still refuses every scoped action (empty fs/env/op rows fail closed)"
+checked_by = "tests/policy_parse.rs fuzz subset battery (any grant subspace, per-capability per-state pins) + src/capability.rs unit rows + tests/policy_parse.rs spec example"
+
+[[invariants]]
+id = "ops-bridge-allow-list"
+rule = "the ops:bridge allow-list is EXACTLY the 17 flows-registry op ids (directus_flows::ops::FORK_OPERATION_TYPES, ONE authority); every op must own exactly one typed-payload spec row; the gate order is registry → grant+rows → payload; unknown option fields fail closed"
+checked_by = "tests/bridge_allowlist.rs (table↔registry drift detector, fixed gate-order pins, fork-shape payload pins, policy→set→bridge end-to-end) + src/bridge.rs unit rows"
+
+[[invariants]]
+id = "policy-parse-fail-closed"
+rule = "the policy parser is a deterministic, total, fail-closed function: exactly schema ext-host.policy.v1; unknown keys/capabilities/grants/op-ids are LOUD typed errors; malformed fs patterns re-validate through the model grammar; identical input yields identical outcome; an absent policy or extension holds no grants"
+checked_by = "tests/policy_parse.rs fuzz-lite battery (arbitrary-text + token-soup never-panic, schema-skew, unknown-name loudness, env/fs refinement fuzz, parse determinism) + src/policy_file.rs unit rows"
+
 # ── the event bridge + failure matrix (typed, application defers) ────────────
 [event_bridge]
 filter_semantics = "sequential in registration order, payload replacement, Result<Value>/void return contract (fork emitter.ts:34-60; register/filter.ts copy boundary)"
@@ -95,5 +120,5 @@ pot_note = "the power_of_ten scanner's forbid(unsafe) false-positive class appli
 
 # ── version planning (unpublished crate) ─────────────────────────────────────
 [version_planning]
-crate = "directus-ext-host 0.1.0 — the W1 skeleton (unpublished; this table is the in-repo version record, no changelog per the wave order)"
-next = "engine loop behind `host`: sequential JS handler execution over deno_core with the parity ops, endpoint raw-string protocol, exec-op routing note for the rquickjs wave (Q7=B — separate crate/line)"
+crate = "directus-ext-host 0.1.0 — the W1 skeleton + the W2 capability/permission seam (unpublished; this table is the in-repo version record, no changelog per the wave order)"
+next = "W3: the flows-engine bridge executor adapter (BoundBridgeExecutor over directus_flows::ops, riding the typed seam ApprovedBridgeCall) and the event-bridge JS-handler dispatch loop behind `host` — then the rquickjs exec-op wave (Q7=B, separate crate/line)"

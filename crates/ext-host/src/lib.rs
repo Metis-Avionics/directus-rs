@@ -6,6 +6,27 @@
 //! pilable always, engine glue behind the default-off `host` feature). No
 //! in-repo changelog is kept; this heading is the version-planning record.
 //!
+//! What W2 lands (the capability/permission seam):
+//! * [`capability`] — the [`capability::CapabilitySet`]: allow/deny/ask per
+//!   capability (`network:fetch`, `fs:scoped`, `env:read`, `time`,
+//!   `ops:bridge`), DEFAULT-DENY with loud, typed refusals
+//!   ([`capability::CapabilityRefusal`]); `ask` is fail-closed headless.
+//! * [`policy_file`] — the policy file format + deterministic fail-closed
+//!   parser (TOML, `ext-host.policy.v1`; spec committed at
+//!   `crates/ext-host/POLICY_SPEC.md`).
+//! * [`bridge`] — the ops:bridge: allow-listed to EXACTLY the 17 registry
+//!   operations the flows engine exposes (`crate::bridge::FLOW_OP_IDS`,
+//!   riding the flows crate's own registry table), typed payloads per op
+//!   (fork `type Options` shapes, bridge-owned allow-list of declared
+//!   fields).
+//! * `engine` gains the capability layer: policy denials gate the ops
+//!   FIRST, the fork-parity scope rides after (deployment policy above SDK
+//!   bytes), plus the `directus:ops` bridge module (import-gated by an
+//!   `ops:bridge` grant).
+//!
+//! Pure logic (`capability`, `policy_file`, `bridge`, and the rest below)
+//! compiles ALWAYS so CI gates it without a V8 build.
+//!
 //! ## Doctrine (binding)
 //!
 //! `/home/mint/metis-program/evidence/extension-host-doctrine.md` — the
@@ -58,11 +79,14 @@
 //! agents' gates pay zero engine cost. The decision + bounded probe record
 //! is `CONTRACT.toml [engine]`, machine-checked by `tests/contract.rs`.
 
+pub mod bridge;
+pub mod capability;
 pub mod contract;
 pub mod event;
 pub mod parity;
 pub mod platform;
 pub mod policy;
+pub mod policy_file;
 pub mod scope;
 
 #[cfg(feature = "host")]

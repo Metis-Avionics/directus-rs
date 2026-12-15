@@ -113,8 +113,9 @@ fn async_trait_pin_is_exact() {
 }
 
 /// The dependency SHAPE: internal deps are exactly the platform-seam set
-/// (core+agents+store) — the no-direct-DB invariant is a manifest fact, and
-/// no data-plane crate (db/query/schema/...) appears.
+/// (core+agents+store) plus the flows registry (the ops:bridge allow-list's
+/// ONE authority — the bridge mirrors nothing; doctrine Q7=B keeps exec in
+/// the flows crate). No data-plane crate (db/query/schema/...) appears.
 #[test]
 fn internal_deps_are_exactly_the_seam_set() {
     let manifest = crate_manifest();
@@ -127,8 +128,13 @@ fn internal_deps_are_exactly_the_seam_set() {
     internal.sort();
     assert_eq!(
         internal,
-        vec!["directus-agents", "directus-core", "directus-store"],
-        "internal deps: exactly core + agents + store (CONTRACT platform-sdk-no-db)"
+        vec![
+            "directus-agents",
+            "directus-core",
+            "directus-flows",
+            "directus-store"
+        ],
+        "internal deps: exactly core + agents + flows + store (CONTRACT platform-sdk-no-db + capability.ops_bridge)"
     );
     for forbidden in [
         "directus-db",
@@ -159,16 +165,19 @@ fn the_invariant_rows_are_declared() {
     assert_eq!(
         ids,
         vec![
+            "capability-default-deny",
             "durable-actions",
             "event-ordering",
             "exact-pins",
             "no-direct-node",
+            "ops-bridge-allow-list",
             "platform-sdk-no-db",
+            "policy-parse-fail-closed",
             "sandbox-scope-fail-closed",
             "sdk-surface-parity",
             "vendor-only-resolver",
         ],
-        "the eight invariants of the skeleton wave"
+        "the eleven invariants: the W1 skeleton wave eight + the W2 capability seam three"
     );
 }
 

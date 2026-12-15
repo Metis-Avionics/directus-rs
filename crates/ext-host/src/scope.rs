@@ -108,7 +108,9 @@ impl UrlScope {
 /// `glob-to-regexp` (default flags) full-match semantics: `*`/`**` → any run
 /// (greedy, `/` included), `?` → one char, all else literal. Bounded char-walk;
 /// no regex engine dependency — the pattern language is exactly this small.
-fn glob_match(pattern: &str, url: &str) -> bool {
+/// `pub(crate)`: the W2 capability scopes reuse the same pattern language
+/// (one grammar across url-scoped and fs-scoped rows — never two dialects).
+pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
     match_segment(pattern.chars(), url.chars())
 }
 

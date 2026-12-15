@@ -150,6 +150,12 @@ async-trait = "=0.1.92"
 # manifest load (runs 49587057168, 49615654484).
 daf-messaging = { git = "https://github.com/Metis-Avionics/theDAF.git", rev = "97a9a7981fa51ecc8af41c0e36722488117dc523", version = "=0.3.4" }
 daf-crypto = { git = "https://github.com/Metis-Avionics/theDAF.git", rev = "97a9a7981fa51ecc8af41c0e36722488117dc523", version = "=0.3.4" }
+# The bridge-hop bench dep (ext-host benches/bridge_hop.rs). The same row the
+# perf wave carries on the in-flight main line (criterion stages) — branched
+# from origin/main this row is introduced HERE; the merge resolves on the
+# identical byte-content (default-features OFF: no plotters/criterion-internal
+# rayon, lean dep tree).
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
 # ── flows `exec` op engine (doctrine Q7=B) ────────────────────────
 rquickjs = { version = "=0.15.0", features = ["futures"] }
 # ── Track C console (crates/web) ─────────────────────────────────
