@@ -356,6 +356,14 @@ pub fn run(options: &Options, root: &Path) -> bool {
         .expect("[scan-target] api log fd duplication failed");
 
     println!("[scan-target] spawning api: {program} {}", args.join(" "));
+    // STATE VISIBILITY RACE CLOSURE: the state file is written BEFORE the child
+    // can possibly bind the port. The first runner-vs-local failure taught this
+    // the hard way — write_state_file after the boot-ping (the 0.6-era order)
+    // let an external /server/ping succeed while the state file was not yet
+    // visible, and the CI asserts raced it nondeterministically. Post-seed, all
+    // state fields (url/token/db/log/program) are final. (tetanus R7: expect
+    // with named invariant — the write itself panics loudly on failure).
+    write_state_file(root, &config, token, &program, &args);
     let child = Command::new(&program)
         .args(&args)
         .envs(api_child_env(&config))
@@ -376,11 +384,11 @@ pub fn run(options: &Options, root: &Path) -> bool {
         return false;
     }
 
-    write_state_file(root, &config, token, &program, &args);
-
     // The scan window: hold until the bound expires or the api exits. A child
     // that dies DURING the window is a loud failure, never a clean exit —
     // the scanners would scan a target that no longer serves.
+    // (state file was already published pre-spawn — see the race-closure note
+    // above; no post-ping write remains.)
     let child_stayed = hold_until(&config, &mut child);
     if !child_stayed {
         eprintln!(
