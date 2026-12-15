@@ -30,8 +30,9 @@ impl AiSdk {
     /// behavior, not an error to mask.
     ///
     /// # Errors
-    /// The agent's own typed errors — [`DirectusError::NotImplemented`] for
-    /// the v1 valve path.
+    /// The agent's own typed errors —
+    /// [`directus_core::error::DirectusError::NotImplemented`] for the v1
+    /// valve path.
     pub fn invoke(
         &self,
         agent: &mut dyn Agent,

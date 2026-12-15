@@ -11,8 +11,8 @@
 //! Proptest: `tests/resolver_policy.rs` fuzzes arbitrary specifier strings
 //! against the classification partition (deterministic, no I/O — a pure
 //! decision function) and asserts the allowlist shape: the ONLY inputs that
-//! resolve to [`Resolution::Ok`] are the exact parity specifier and
-//! relative (vendored) specifiers.
+//! resolve successfully are the exact parity specifier and relative
+//! (vendored) specifiers.
 
 use std::fmt;
 

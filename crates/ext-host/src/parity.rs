@@ -133,7 +133,7 @@ impl RequestOutcome {
     /// (`request.ts` returns `{ status, statusText, headers, data }` exactly).
     /// Header keys ride transport order in the fork's axios object; this v1
     /// map is sorted (BTreeMap) — a byte-order parity candidate for the
-    /// golden-capture lane, recorded in CONTRACT.toml [event_bridge].
+    /// golden-capture lane, recorded in the CONTRACT.toml `event_bridge` row.
     pub fn to_js(&self) -> Value {
         serde_json::json!({
             "status": self.status,

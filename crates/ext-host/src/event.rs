@@ -23,8 +23,8 @@
 //! Return contract: filter dispatch is `Result<Value, FilterDispatchError>`
 //! (the final payload or a typed failure); action dispatch is
 //! `Result<DedupeReceipt, ActionDispatchError>` (the durable receipt or a
-//! typed failure). Handlers themselves return
-//! [`HandlerReturn::Replace(_)`] / [`HandlerReturn::KeepPayload`].
+//! typed failure). Handlers themselves return `HandlerReturn::Replace`
+//! (a replacement payload) or `HandlerReturn::KeepPayload`.
 
 use serde_json::Value;
 

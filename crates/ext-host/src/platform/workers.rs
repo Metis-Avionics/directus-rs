@@ -135,8 +135,8 @@ impl WorkersSdk {
     /// Submit ONE durable action payload (the action-lane record): the event
     /// name rides BOTH the body (`{"event": <event>, "payload": <payload>}`}
     /// — the fork's action meta parity) and the job identity
-    /// ([action_job_id]); `created_unix_seconds` is supplier-injected
-    /// (policy clock, never ambient).
+    /// (`action_job_id`'s sanitized form); `created_unix_seconds` is
+    /// supplier-injected (policy clock, never ambient).
     ///
     /// # Errors
     /// [`SubmitError`] along the topic/meta/seal path.
@@ -280,7 +280,7 @@ fn action_job_id(event: &str) -> String {
 }
 
 /// Event-grammar note: event NAMES never ride the identity directly — the
-/// job id is always [`action_job_id`]'s sanitized form. A [`ParityError`]
+/// job id is always `action_job_id`'s sanitized form. A [`ParityError`]
 /// riding an action payload is a TERMINAL substrate failure (bad payload →
 /// dead-letter) — the loud classification the failure ladder keys on
 /// (daf-messaging `JobFailure`).

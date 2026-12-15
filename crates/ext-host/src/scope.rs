@@ -3,7 +3,7 @@
 //! (packages/types/src/extensions/app-extension-config.ts: `request.urls`
 //! array, `request.methods` in `{GET, POST, PATCH, PUT, DELETE}`, `log`
 //! and `sleep` as present/absent gates). **Fail closed:** every parity op
-//! re-asserts its scope at the op boundary ([`parity`]; the engine ops in
+//! re-asserts its scope at the op boundary ([`crate::parity`]; the engine ops in
 //! `engine.rs` repeat the assertion Rust-side so JS cannot bypass it).
 //!
 //! Resource caps mirror the fork's env defaults
