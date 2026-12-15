@@ -1,0 +1,23 @@
+# content-browse — a signed-in session browses content; the rows render from
+# the API's { data } envelope. Requires the M4 auth flow + the M1 items
+# engine serving reads through the API. The scenario is the behavioral
+# contract for the wired console; the runner refuses loudly until wired.
+id = "content-browse"
+title = "Signed-in content browse renders the API data envelope as content rows"
+drivers = { primary = "ladybird-webdriver", backstop = ["playwright-chromium", "playwright-webkit"] }
+preconditions = ["seeded-admin-user", "seeded-content", "fresh-boot"]
+steps = [
+  { action = { navigate = { url = "/console" } }, expect = [
+    { element-visible = { target = "[data-testid=console-landing]" } },
+  ] },
+  { action = { navigate = { url = "/console/auth-gate" } } },
+  { action = { fill = { target = "[data-testid=auth-email]", value = "admin@example.invalid" } } },
+  { action = { fill = { target = "[data-testid=auth-password]", value = "e2e-seeded-password" } } },
+  { action = { submit = { target = "[data-testid=auth-form]" } }, expect = [
+    { route = { path = "/console" } },
+  ] },
+  { action = { wait-visible = { target = "[data-testid=console-main]" } } },
+  { action = { snapshot-a11y = { tags = ["wcag2a", "wcag2aa", "wcag22aa", "best-practice"] } }, expect = [
+    "a11y-clean",
+  ], note = "full WCAG 2.2 AA scope: zero axe findings on the content route" },
+]

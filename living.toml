@@ -144,6 +144,44 @@ enforcement = "theSix 0.6.0 contract gates + this record's platform domain; crat
 status = "in-progress"
 evidence = "docs/SESSION_NOTES.md"
 
+# ── Track C: web console (appended by the track-c/web-scaffold wave) ─────
+
+[[domains.interface]]
+name = "web console scaffold (Dioxus fullstack)"
+guarantee = "Track C console crate (crates/web, dioxus =0.7.10 exact — user-signed-off) is compile-green with real seams: an axum merge point the api crate mounts with one call (crate::router(), nested /console scope, the API's ROUTE_NOT_FOUND fallback intact outside it), SSR-first render target (hydration targets documented M2), landing + auth-gate placeholder + parity-health routes, envelope rendering in wire order (message, extensions, code last), and the consumer rule — the UI is a direct API consumer, the only internal dependency is directus-core (no data-plane crates), mirroring the agents' tools-over-DataAccess-only invariant."
+owner = "directus_rs/web (track-c wave)"
+spec = "crates/web/CONTRACT.toml (parity probes fork+record cited, a11y tags, M5 gate) + crates/web/src module docs; machine-checked by include_str! parity battery in crates/web/tests/contract.rs + render/transport/seam tests"
+enforcement = "cargo xtask ci covers the crate (fmt, clippy -D warnings, tests, deny, contract, policy); web-e2e --check gates the scenario schema"
+status = "in-progress"
+evidence = "crates/web"
+
+[[domains.interface]]
+name = "web e2e dual-driver harness"
+guarantee = "Runner-agnostic e2e scenario defs (TOML schema: login → content browse → error-surface) with Ladybird WebDriver as PRIMARY and Playwright chromium+webkit as BACKSTOP adapters — typed, loud stubs until M2 (DriverError::NotWired, no fake passes) — plus a deterministic engine-compat divergence report module (stable sort, classification: engine-compat | a11y-finding | layout | envelope-render), matrix format in docs/TRACK_C.md §5."
+owner = "directus_rs/web (track-c wave)"
+spec = "tests/web/scenarios/*.toml (schema-enforced: rooted-relative URLs, dual-engine backstop, AA a11y tags, record-cited envelope codes); schema validated by directus-web-e2e unit tests and the --check gate"
+enforcement = "cargo run -p directus-web-e2e -- --check (exit 1 on any typed finding) within cargo test -p directus-web-e2e"
+status = "in-progress"
+evidence = "tests/web"
+
+[[domains.interface]]
+name = "WCAG 2.2 AA accessibility gate"
+guarantee = "Full WCAG 2.2 AA scope (user decision) enforced at the e2e layer: every scenario's a11y steps must carry the AA tag set TODAY (schema-enforced, cross-checked against crates/web/CONTRACT.toml [a11y] by the --check gate); the runner layer — axe-core under the Playwright backstop plus the Ladybird a11y probe — is declared and typed-refusing until M2 wiring, never half-wired."
+owner = "directus_rs/web (track-c wave)"
+spec = "tags [wcag2a, wcag2aa, wcag22aa, best-practice] pinned in crates/web/CONTRACT.toml [a11y]; enforcement plan + shell hygiene in docs/TRACK_C.md §6"
+enforcement = "schema layer enforced today in tests/web/e2e; runner layer planned M2 (axe_gate typed placeholder)"
+status = "planned"
+evidence = "docs/TRACK_C.md"
+
+[[domains.interface]]
+name = "M5 Studio-replacement parity gate"
+guarantee = "The Dioxus console REPLACES the Vue Studio by M5; retirement is gated on a functional-parity definition that is OPEN — docs/TRACK_C.md §7 enumerates candidate definitions (A envelope-and-flow parity, B curated feature-surface checklist, C visual parity, D hybrid) for the user to choose; the gate stays planned until the choice is on the record."
+owner = "directus_rs/web (track-c wave)"
+spec = "docs/TRACK_C.md §7 (candidates + tradeoffs) + crates/web/CONTRACT.toml [m5.parity_gate] (parity_scenarios_min = 3 today)"
+enforcement = "e2e parity battery over the chosen definition; the gate blocks the M5 Studio-retirement step"
+status = "planned"
+evidence = "docs/TRACK_C.md"
+
 # ─────────────────────────────────────────────────────────────
 # [contract.xtest] — machine-checked rules about the harness itself.
 # Validated by crates/xtest/tests/contract.rs (reads this file via include_str!)
@@ -290,3 +328,4 @@ next_agent_instructions = """
 "2026-12-15T13:15Z" = "aggregate-parity paradox resolved by user directive: mode-flagged both-behavior (parity.crash_replication default ON); contract rule + fixture doc updated"
 "2026-12-15T13:20Z" = "SEAL EVERY TIER resolution recorded (platform/cache_sealing domain): sealing at every tier is not optional; bench battery carries the cost once cache integration lands; cache seam doc wording deferred to next cache-touching wave (outside xtest ownership)"
 "2026-12-15T13:40Z" = "reproducibility proof: two independent fresh boots on :8060 → 36/36 goldens field-identical (status+headers+body); xtest battery 45 tests green; loom model (loom-tests feature) 2/2 in <0.1s"
+"2026-12-15T17:10Z" = "Track C wave (worktree track-c/web-scaffold): web console scaffolded — directus-web (dioxus =0.7.10 fullstack, SSR-first, /console nested scope, one-call axum merge seam for the api crate, contract-test-pinned consumer rule + probe battery over loopback), directus-web-e2e (Ladybird-primary + Playwright-chromium/webkit-backstop scenario schema with --check mode and divergence report module, axe gate declared-not-wired), docs/TRACK_C.md written; M5 Studio-parity DEFINITION ESCALATED TO USER (candidates A/B/C/D, §7) — gate stays planned until decided"

@@ -1,0 +1,18 @@
+[package]
+name = "directus-web-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Track C web e2e: runner-agnostic scenario schema, dual-driver adapters (Ladybird WebDriver primary, Playwright chromium+webkit backstop), --check schema gate, engine-compat divergence reports"
+
+[[bin]]
+name = "web-e2e"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
