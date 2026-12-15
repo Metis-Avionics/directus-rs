@@ -85,3 +85,82 @@ Capture checklist (fork-verify before M1 implementation):
 Golden captures run with the fork pinned at its reference commit, a single postgres
 13 container, and `TZ=UTC`. Capture artifacts are committed only after review
 (`git add goldens/…`), never as scratch.
+
+## 6. Conformance harness (`crates/xtest`, W2)
+
+The harness that proves everything in §2–§4 lives in `crates/xtest` and is
+driven by the extended `cargo xtask ci` gate. The fork is the only oracle;
+nothing here touches `testkit` (the fault-injection stub — complementary, not
+overlapping).
+
+### 6.1 Architecture
+
+| Module | Role |
+|---|---|
+| `src/matrix.rs` | Fixture matrix **declaration**: one canonical request per query-engine surface, derived from `api/src/controllers/items.ts` + `api/src/utils/sanitize-query.ts` + the REBORN quirk ledger (`directus/docs/PARITY_HARNESS.md` §3). Persisted to `fixtures/<id>.json` by `cargo xtest matrix --write`; `tests/contract.rs` proves files == declaration byte-for-byte. |
+| `src/boot.rs` | Boots the fork per the runbook: fresh sqlite file, `pnpm cli bootstrap` **before** `pnpm dev` (the dev server refuses an uninstalled database) and **after** the file delete (an existing file makes bootstrap skip admin creation), env-only flags (`ADMIN_EMAIL`/`ADMIN_PASSWORD` are env-only on the fork), kill-on-drop guard, then login + seed via `scripts/parity-seed.py`. |
+| `src/http.rs` | Minimal blocking HTTP/1.1 client, `Connection: close`, byte-exact bodies; loud typed errors for bad response garbage and non-UTF-8 bodies. |
+| `src/normalize.rs` | The NODE_ENV-stability normalizer — the exact rules of crate docs (`lib.rs`), mirrored in the repo `living.toml` `[contract.xtest.normalizer]` and machine-checked by `tests/contract.rs`. |
+| `src/capture.rs` | Golden capture: fixture → live reference → `goldens/<id>.json` (schema 1: status + selected headers + normalized body + rules fired + provenance). |
+| `src/shadow.rs` | Shadow-diff: identical dispatch to Node and Rust; first-divergence per route with offending bytes; report merged sorted by fixture id (completion-order independent — modeled in `tests/loom.rs`). |
+| `src/negative.rs` | Negative matrix: 403/404/400/500/401 envelope byte-parity (replay-drift vs goldens + parity vs Rust when configured). |
+| `src/soak.rs` | Duration-bounded capture+diff loops; drift = loud failure. Default OFF in ci. |
+
+### 6.2 Normalization rules (exact)
+
+1. **Header selection** — only `content-type`, `x-powered-by`, `cache-control`,
+   `vary`, `allow` are recorded/compared (alphabetical stored order — wire
+   order is not parity surface). Everything else excluded by construction.
+2. **`stack_dev_redaction`** — with `NODE_ENV=development` error envelopes carry
+   `extensions.stack` (absolute host paths); the key is REMOVED from every
+   `errors[i].extensions` object on BOTH sides before any comparison; JSON key
+   order preserved (`preserve_order`), so `code` stays last as the fork emits it.
+3. **Nothing else** — success bodies byte-exact; non-JSON bodies compared
+   verbatim; non-UTF-8 refused loudly.
+
+### 6.3 The aggregate mode rule (user resolution, program directive)
+
+Aggregate endpoints are **BOTH, mode-flagged** (recorded in
+`[contract.xtest.aggregate_parity]`): the engine implements correct aggregate
+behavior as its primary path AND reproduces the fork's 500
+`"fields is not iterable"` crash bytes behind `parity.crash_replication`
+(**default ON** — the golden `aggregate_sum_field_form` is the parity target;
+the list-form aggregates (`aggregate_count_string_form`,
+`aggregate_json_string_form`) are valid on the fork and 200 in both modes).
+With the flag OFF only the map-form fixture legitimately diverges; both modes
+carry named proof tests in the engine crate.
+
+### 6.4 How M1 engine conformance is judged
+
+A state of the world where the M1 items read engine **passes** conformance:
+
+```bash
+cargo run -p directus-xtest -- capture    # fresh boot + seed, goldens committed
+cargo xtest shadow --rust-url http://127.0.0.1:8057   # full matrix, 36/36 equal
+cargo xtest negative --rust-url http://127.0.0.1:8057 # 8/8 byte-parity envelopes
+cargo xtask soak --secs 30                # ≥2 iterations, 0 drift
+```
+
+* **Shadow-diff gate**: every fixture equal on status + selected headers +
+  normalized body. Divergence report names the exact field and bytes.
+* **Golden gate**: captured once against a fresh, seeded reference; committed;
+  the negative runner proves the reference still replays them byte-identically
+  (drift = loud failure — catches fork upgrades changing shapes silently).
+* **Negative gate**: the quirk-ledger envelopes (FORBIDDEN×4, ROUTE_NOT_FOUND,
+  the removed-route 404 shape, INVALID_QUERY meta restriction, the mode-flagged
+  aggregate 500, INVALID_CREDENTIALS 401) byte-parity.
+* **Soak floor**: ≥2 full-matrix iterations inside the budget with zero drift;
+  this is what separates "works once" from "the engine is deterministic".
+
+### 6.5 Harness discipline (the mandate applied to itself)
+
+`cargo xtask ci` (7 steps: fmt-check → clippy → test → deny → loom-compile →
+contract → policy) runs the xtest battery: proptest at the normalizer/differ
+trust boundaries (`tests/property.rs`), the negative suite for malformed
+fixtures/servers/garbage responses (`tests/negative.rs`), the machine-checked
+living.toml contract (`tests/contract.rs`, `include_str!` — fixtures = matrix
+declaration, goldens schema+coverage, gates list, 72de746 pin), the cfg-gated
+loom model (`tests/loom.rs`, compile-only by default — the harness has no
+lock-free hot path, so exhaustiveness there would be a claimed-not-delivered
+coverage; documented in the file), and the env-gated soak (`XTEST_SOAK=1`,
+else loud skip — never a fake pass).
