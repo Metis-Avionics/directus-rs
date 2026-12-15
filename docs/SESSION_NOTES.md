@@ -513,3 +513,125 @@ rung.
   ride 5102 with the same `DB_CLIENT=mysql`; capture-evidence JSONs live in
   /tmp/opencode/mysql-rung (node-mysql/node-maria/rust-*/diff-*); the mysql
   fork on :8062 left running for the next consumer (pg fork still on :8056).
+
+## Session MSSQL-RUNG (2026-12-15, agent: MSSQL-RUNG)
+
+Third rung of the dialect ladder (PARITY_HARNESS.md §5), first heavy-dialect
+rung: the merged engine (HEAD cfac99c base, rung/mssql worktree
+`/home/mint/directus-rs-mssql`) proved byte-conformance against **real
+mssql/server:2025** (runbook stack, `directus_dev_mssq` @ 127.0.0.1:5103, fork
+booted `DB_CLIENT=mssql` on :8066, engine on :8067) with the fork as the only
+oracle. Exact methodology of the pg/mysql rungs.
+
+- **Headline: 56/56 byte-match** — engine bytes vs live fork bytes on mssql,
+  normalized by dev-mode `extensions.stack` strip ONLY. Evidence chain:
+  1. `crates/api/tests/goldens/mssql/matrix.json` — Node-mssql capture (live
+     fork :8066, raw bytes, same wire encoding; quirk_health_admin carries
+     `status_only` like the pg/mysql matrices).
+  2. `crates/api/tests/mssql_replay.rs` (`DIRECTUS_MSSQL_TEST=1` +
+     cargo `--features mssql`) — in-process router replays the committed
+     goldens against the SAME mssql over the TDS bridge; green live AND
+     rerun-stable (two consecutive runs byte-stable; the cascade-safe DELETE
+     + unconditional `DBCC CHECKIDENT RESEED` tidy self-heals counters).
+  3. `crates/auth/tests/cross_boot.rs` mssql variant — the fork-issued token
+     resolves its FULL identity against the fork's uniqueidentifier-bearing
+     mssql schema (roles tree ⋈ policies, `GETDATE()` session expiry), all 4
+     dialect variants green together; the shadow run itself is also HTTP-level
+     cross-boot (every admin fixture was served while holding a live fork
+     token).
+- **Fork-on-mssql boot reality: FULL PASS** — `pnpm cli bootstrap` → dev
+  :8066 → ping pong → parity-seed OK (authors 1-4, posts 1-5) → all ~90
+  migrations + admin on mssql 2025 EXIT=0 (no fork_boot_gap row). One fork
+  migration is mssql-conditional (20261005A skips mssql). The fork's knex
+  mssql client merges `useUTC:false` (api/src/database/index.ts).
+- **Driver verdict (the wave's gate, settled by evidence)**: sqlx =0.9.1
+  ships NO mssql database (docs.rs feature list — postgres/sqlite/mysql
+  only). Viable pure-Rust options mapped: tiberius 0.13 + Microsoft's
+  official mssql-rs/mssql-tds 0.5 are Tiberius-style (wrapping either into an
+  sqlx Database = its own wave); the only sqlx-shaped bridge is
+  **sqlx-mssql-rs 0.1.3** (sqlx-core ^0.9.0 → unifies with the workspace pin)
+  over Microsoft's mssql-tds 0.3, which hard-pins OpenSSL TLS on Linux (no
+  rustls option) → `openssl =0.10.82 vendored` source-build (parity box has
+  no libssl-dev; perl/make/gcc present). Feasibility spike
+  (/tmp/opencode/mssql-feas) verified the live TDS surface BEFORE any engine
+  work: connect, `?`→`@Pn` rewrite, bit→bool, intn aggregates, decimal/money
+  → exact text, uniqueidentifier, OFFSET/FETCH + TOP, OUTPUT INSERTED,
+  SCOPE_IDENTITY(), transactions, ping. Recorded in workspace Cargo.toml +
+  CONTRACT.toml; the bridge is alpha-grade (small download base) — recorded,
+  not hidden; opt-in behind the workspace `mssql` cargo feature so the
+  hermetic default battery never compiles third-party glue or OpenSSL.
+- **Dialect delta (sqlite vs mssql), 10/56, one byte family + one capture
+  artifact** — per-fixture table in
+  `crates/api/tests/goldens/mssql/DIALECT_DELTA.md`:
+  (1) bit-as-boolean — the fork's mssql DDL spells booleans `bit` and tedious
+  decodes BIT → JS booleans (`published: true`, 9 fixtures — unlike mysql
+  0/1 or sqlite 0/1); (2) client-label health check (`mssql:responseTime`
+  vs `sqlite3:responseTime`, status_only). The mysql families do NOT apply:
+  field order rides DDL/ordinal (sys.* catalog scan `ORDER BY t.name,
+  c.column_id` = definition order), integer aggregates stay JS numbers
+  (T-SQL SUM/AVG over INT is INT), avg crashes identically (canonical
+  `fields is not iterable` bytes).
+- **Engine gaps mssql exposed — all fixed inside crates, per-crate:**
+  * `crates/db` (engine.rs/lib.rs): `Db::MsSql` variant (feature-gated):
+    pool connect (`mssql://` URL + trust_certificate), fetch_rows arm (the
+    fragment `?` convention rides the bridge's literal-aware `?`→`@P1…`
+    rewrite — the fork's knex `positionBindings` behavior), transaction
+    arms, `decode_cell_mssql` (bit→bool; tinyint/int/bigint/intn→i64;
+    decimal/money→exact-text; float/real→f64; uniqueidentifier→canonical
+    text; nvarchar(+MAX)/varchar→string; varbinary→bytes; datetime2 family
+    → null recorded-gap), `SqlDialect::placeholder` mssql truth fix
+    (`@p{n}` — knex mssql index.js:202; was `@n` vocab guess, now the
+    fork's real wire spell).
+  * `crates/schema` (introspect.rs): `introspect_mssql` mirrors the fork's
+    mssql `overview()` sys* walk verbatim (columns ⋈ tables ⋈ types, single-
+    column PRIMARY projection, `is_identity` → AUTO_INCREMENT sentinel,
+    default from `dc.definition`, ordered `t.name, c.column_id`); meta.rs
+    already rode dialect quoting.
+  * `crates/auth` (verify.rs): mssql expiry rides `GETDATE()` (fork's
+    useUTC:false posture); `fetch_global_access` lowers identifiers per
+    dialect — `USER` is a reserved T-SQL keyword even qualified
+    (`directus_access.user` → "Incorrect syntax near the keyword 'user'",
+    error 156; pg parses it as a qualified column — the live-catch family:
+    caught by shadow, invisible to compile).
+  * `crates/permissions` (policy.rs): same per-dialect identifier lowering
+    on `fetch_policies` (three probes incl. `[user] IS NULL`).
+  * `crates/query` (lower.rs/engine.rs): the knex-mssql pagination duality —
+    limit-only renders `SELECT TOP (?)` in the prefix (bind order =
+    marker order), offset renders `ORDER BY … OFFSET ? ROWS [FETCH NEXT ?
+    ROWS ONLY]` (the `ROWS` suffix is mandatory even for bound params —
+    caught live), TOP suppressed when offset present; create read-back
+    lowers `SELECT TOP (1) … ORDER BY [id] DESC`.
+- **Escalations (mysql/pg-invisible mssql realities — the valuable list):**
+  * sqlx ships no mssql database — the whole rung hinges on the third-party
+    bridge verdict (above); official mssql-rs has no rustls option on Linux
+    (TLS-in-TDS needs OpenSSL or schannel-direct-on-Windows).
+  * `USER` is reserved in T-SQL even qualified — pg-style raw identifier
+    SQL compiles in Rust and fails only at the wire (shadow-catch; the same
+    discipline as the mysql backtick catch, new dialect bracket family).
+  * `OFFSET ? ROWS` — the ROWS suffix cannot bind-wrap; T-SQL grammar
+    requires it even for bound values (caught live: "Incorrect syntax near
+    the keyword 'FETCH'").
+  * `DBCC CHECKIDENT (…, RESEED, n)` lowers freely and unconditionally (the
+    anti-mysql: no persisted-counter quirk) — tidy deletes created rows
+    junction-FIRST (FKs enforced, no FOREIGN_KEY_CHECKS knob on mssql) then
+    reseeds; `IDENT_CURRENT('blog_posts')` (`numeric(18,0)` → exact-text
+    "5") is the exact display probe.
+  * `USER`/identity columns: fork mssql DDL spells system uuid columns as
+    native `uniqueidentifier` (like pg, unlike mysql char(36)) — NVARCHAR
+    binds compare through T-SQL's implicit varchar→uniqueidentifier
+    conversion (cross-boot live-green).
+  * T-SQL `AVG(int)` truncates to INT — correct-mode fork avg over views
+    10..50+99 is `41` (41.5 truncated), vs mysql `"41.5000"` (DECIMAL text)
+    and pg's 16-digit numeric text — three dialects, three agg-correctness
+    families on one fixture.
+- **Contract**: `crates/db/CONTRACT.toml` gained the `[rung.mssql]` row
+  (captured-at, evidence, parity, dialect_delta, engine_mssql_surface,
+  known_gaps) + engine_dependency wording (TDS bridge verdict + the
+  feature-gated posture).
+- Live-stack notes: fork token TTL 15 min (re-login per battery); mssql port
+  5103 per the compose service; the mssql container is torn down after the
+  capture wave (ephemeral — compose declares no volumes); evidence files
+  live in /tmp/opencode (mssq-capture.py, mssq-shadow.py, shadow-run5.txt,
+  rust-mssq-matrix.json, mssql-feas spike, mssq-bootstrap/mssq-dev logs).
+  Ports: fork :8066, engine :8067 (port-map extension per the cockroach
+  convention).
