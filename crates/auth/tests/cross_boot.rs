@@ -14,6 +14,12 @@
 //! with uuid identity columns). This is the dialect ladder's first rung cross-
 //! boot proof: uuid role-tree/policy reads must resolve the fork's uuid claims
 //! (see `crates/api/tests/goldens/pg/` for the pg golden matrix).
+//!
+//! MySQL rung (`DIRECTUS_MYSQL_TEST=1`): the same proof against the shared
+//! MySQL (`127.0.0.1:5101`, db `directus_dev_mysql`), where the fork's identity
+//! tables carry char(36) uuid spellings (not native uuid columns like pg) —
+//! text binds compare bare, the session-expiry filter rides `now()`, and every
+//! identifier lowers to backticks (see `crates/api/tests/goldens/mysql/`).
 
 #![cfg(feature = "loom-tests")]
 
@@ -26,6 +32,15 @@ fn pg_location() -> String {
     let user = std::env::var("RS_PG_USER").unwrap_or_else(|_| "postgres".to_owned());
     let password = std::env::var("RS_PG_PASSWORD").unwrap_or_else(|_| "secret".to_owned());
     format!("postgres://{user}:{password}@{host}:{port}/{db}")
+}
+
+fn mysql_location() -> String {
+    let host = std::env::var("RS_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let port = std::env::var("RS_MYSQL_PORT").unwrap_or_else(|_| "5101".to_owned());
+    let db = std::env::var("RS_MYSQL_DATABASE").unwrap_or_else(|_| "directus_dev_mysql".to_owned());
+    let user = std::env::var("RS_MYSQL_USER").unwrap_or_else(|_| "root".to_owned());
+    let password = std::env::var("RS_MYSQL_PASSWORD").unwrap_or_else(|_| "secret".to_owned());
+    format!("mysql://{user}:{password}@{host}:{port}/{db}")
 }
 
 #[tokio::test]
@@ -88,5 +103,47 @@ async fn node_issued_token_resolves_identity_on_postgres() {
     assert!(
         !identity.roles.is_empty(),
         "roles tree walks the fork's uuid parent chain"
+    );
+}
+
+/// MySQL-rung cross-boot (`DIRECTUS_MYSQL_TEST=1`): the fork-issued token
+/// resolves through the REAL fork schema on mysql — char(36) uuid identity
+/// columns compare bare (the fork's mysql DDL has no uuid column family), the
+/// TIMESTAMP session-expiry filter rides `now()` like pg, and backquoted
+/// identifiers parse where pg-style double quotes would be string literals.
+#[tokio::test]
+async fn node_issued_token_resolves_identity_on_mysql() {
+    if std::env::var("DIRECTUS_MYSQL_TEST").is_err() {
+        eprintln!("mysql cross-boot skipped: DIRECTUS_MYSQL_TEST unset");
+        return;
+    }
+
+    let Ok(token) = std::env::var("RS_NODE_TOKEN") else {
+        panic!(
+            "DIRECTUS_MYSQL_TEST set but RS_NODE_TOKEN unset — login to the fork first (dialect-stack-runbook §7, mysql env block)"
+        );
+    };
+    let secret = std::env::var("RS_NODE_SECRET").unwrap_or_default();
+
+    let db = directus_db::Db::connect(directus_db::Dialect::MySql, &mysql_location())
+        .await
+        .expect("mysql pool for cross-boot (runbook stack on 127.0.0.1:5101)");
+
+    let identity = directus_auth::verify::verify_token(&db, Some(&token), &secret, 0, "127.0.0.1")
+        .await
+        .expect("fork-issued token must resolve its identity against the mysql schema");
+
+    assert!(
+        identity.admin,
+        "the fork admin token resolves admin access over char(36) policy joins"
+    );
+    assert!(identity.app);
+    assert!(
+        identity.role.is_some_and(|role| !role.is_empty()),
+        "role claim resolves from the fork's char(36) role id"
+    );
+    assert!(
+        !identity.roles.is_empty(),
+        "roles tree walks the fork's parent chain"
     );
 }
