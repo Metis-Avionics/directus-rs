@@ -1,0 +1,252 @@
+//! Readers of the `directus_*` metadata tables (fork: `SELECT *
+//! FROM directus_*` inside `get-schema.ts` / the metadata services).
+//!
+//! These are *row* reads only — same DB, no re-derivation from code. Typed
+//! slices keep the merge logic honest while the raw rows ride along for wire
+//! fidelity (`RegistryRelation.meta`, envelope payloads).
+
+use directus_db::{Db, DbError, RowMap};
+use serde_json::Value;
+
+fn string(row: &RowMap, key: &str) -> String {
+    row.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn optional_string(row: &RowMap, key: &str) -> Option<String> {
+    row.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// `directus_collections` row subset the registry overlays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionRow {
+    pub collection: String,
+    pub singleton: bool,
+    pub note: Value,
+    pub sort_field: Option<String>,
+    pub accountability: Option<String>,
+    pub status: Option<String>,
+    /// Full raw row (fork passes `collectionMeta` through `toBoolean` etc.).
+    pub raw: RowMap,
+}
+
+/// `directus_fields` row subset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldRow {
+    pub collection: String,
+    pub field: String,
+    /// `toArray(special)` — the fork splits on ','.
+    pub special: Vec<String>,
+    pub searchable: bool,
+    pub raw: RowMap,
+}
+
+/// `directus_relations` row subset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelationRow {
+    pub many_collection: String,
+    pub many_field: String,
+    pub one_collection: String,
+    pub one_field: Option<String>,
+    pub junction_field: Option<String>,
+    pub raw: RowMap,
+}
+
+async fn select_all(db: &Db, table: &str) -> Result<Vec<RowMap>, DbError> {
+    db.fetch_rows(&directus_db::Sql::raw(format!(
+        "SELECT * FROM \"{}\"",
+        table.replace('"', "\"\"")
+    )))
+    .await
+}
+
+/// `SELECT * FROM directus_collections`.
+pub async fn read_collections(db: &Db) -> Result<Vec<CollectionRow>, DbError> {
+    let rows = select_all(db, "directus_collections").await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| CollectionRow {
+            collection: string(&row, "collection"),
+            singleton: bool_value(row.get("singleton")),
+            note: row.get("note").cloned().unwrap_or(Value::Null),
+            sort_field: optional_string(&row, "sort_field"),
+            accountability: optional_string(&row, "accountability"),
+            status: optional_string(&row, "status"),
+            raw: row,
+        })
+        .collect::<Vec<CollectionRow>>())
+}
+
+/// `SELECT * FROM directus_fields` (fork filters `no-data` specials before use).
+pub async fn read_fields(db: &Db) -> Result<Vec<FieldRow>, DbError> {
+    let rows = select_all(db, "directus_fields").await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let special_raw = row.get("special").and_then(Value::as_str).unwrap_or("");
+            let special: Vec<String> = if special_raw.is_empty() {
+                Vec::new()
+            } else {
+                special_raw.split(',').map(str::to_owned).collect()
+            };
+            FieldRow {
+                collection: string(&row, "collection"),
+                field: string(&row, "field"),
+                special,
+                searchable: bool_value(row.get("searchable")),
+                raw: row,
+            }
+        })
+        .filter(|row| !row.special.iter().any(|marker| marker == "no-data"))
+        .collect::<Vec<FieldRow>>())
+}
+
+/// `SELECT * FROM directus_relations`.
+pub async fn read_relations(db: &Db) -> Result<Vec<RelationRow>, DbError> {
+    let rows = select_all(db, "directus_relations").await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| RelationRow {
+            many_collection: string(&row, "many_collection"),
+            many_field: string(&row, "many_field"),
+            one_collection: string(&row, "one_collection"),
+            one_field: optional_string(&row, "one_field"),
+            junction_field: optional_string(&row, "junction_field"),
+            raw: row,
+        })
+        .collect::<Vec<RelationRow>>())
+}
+
+/// `toBoolean` port (`packages/utils`): numbers, booleans, common strings.
+pub fn bool_value(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        Some(Value::Null) | None => false,
+        Some(Value::String(text)) => to_boolean_str(text),
+        _ => false,
+    }
+}
+
+fn to_boolean_str(value: &str) -> bool {
+    match value {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => false,
+    }
+}
+
+/// `getDefaultValue` port (`api/src/utils/get-default-value.ts`) for the
+/// introspected column + mapped type. SQLite reports raw SQL literals
+/// (`''0''`-style) — surrounding quote pairs are stripped first.
+pub fn default_value_for(column: &crate::introspect::DbColumn, field_type: &str) -> Value {
+    let raw = match &column.default_value {
+        Value::String(text) => Value::String(strip_sql_quote_literal(text)),
+        other => other.clone(),
+    };
+
+    if raw.is_null() {
+        return Value::Null;
+    }
+
+    if raw.as_str() == Some("0000-00-00 00:00:00") {
+        return Value::Null;
+    }
+
+    match field_type {
+        "bigInteger" | "integer" | "decimal" | "float" => match &raw {
+            Value::Number(_) => raw.clone(),
+            Value::String(text) => text
+                .parse::<i64>()
+                .map(|n| Value::Number(n.into()))
+                .unwrap_or_else(|_| {
+                    text.parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                        .map(Value::Number)
+                        .unwrap_or_else(|| raw.clone())
+                }),
+            _ => raw.clone(),
+        },
+        "boolean" => Value::Bool(
+            bool_value(Some(&raw))
+                || matches!(raw, Value::Bool(true))
+                || matches!(raw, Value::Number(ref n) if n.as_i64() == Some(1)),
+        ),
+        _ => raw,
+    }
+}
+
+fn strip_sql_quote_literal(value: &str) -> String {
+    let trimmed = value.trim();
+
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+
+    trimmed.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn to_boolean_matches_the_fork_spread() {
+        assert!(bool_value(Some(&json!(1))));
+        assert!(bool_value(Some(&json!(true))));
+        assert!(bool_value(Some(&json!("true"))));
+        assert!(!bool_value(Some(&json!(0))));
+        assert!(!bool_value(Some(&json!("false"))));
+        assert!(!bool_value(Some(&json!(null))));
+        assert!(!bool_value(None));
+        assert!(!bool_value(Some(&json!("nope"))));
+    }
+
+    #[test]
+    fn default_values_cast_per_type_like_the_fork() {
+        let boolean_col = crate::introspect::DbColumn {
+            name: "published".into(),
+            data_type: "boolean".into(),
+            not_null: false,
+            default_value: json!("'0'"),
+        };
+        assert_eq!(
+            default_value_for(&boolean_col, "boolean"),
+            Value::Bool(false)
+        );
+
+        let numeric_col = crate::introspect::DbColumn {
+            name: "views".into(),
+            data_type: "INTEGER".into(),
+            not_null: false,
+            default_value: json!("10"),
+        };
+        assert_eq!(default_value_for(&numeric_col, "integer"), json!(10));
+
+        let datetime_sentinel = crate::introspect::DbColumn {
+            name: "x".into(),
+            data_type: "datetime".into(),
+            not_null: false,
+            default_value: json!("0000-00-00 00:00:00"),
+        };
+        assert_eq!(
+            default_value_for(&datetime_sentinel, "dateTime"),
+            Value::Null
+        );
+
+        let plain_col = crate::introspect::DbColumn {
+            name: "x".into(),
+            data_type: "varchar(10)".into(),
+            not_null: false,
+            default_value: json!("'hi'"),
+        };
+        assert_eq!(default_value_for(&plain_col, "string"), json!("hi"));
+    }
+}

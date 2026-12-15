@@ -1,0 +1,787 @@
+//! Query parameters — the `sanitize-query.ts` + `validate-query.ts` port for
+//! the items read engine, carrying the fork's byte-exact `InvalidQuery`
+//! reasons (captured against the :8061 reference).
+//!
+//! Structure notes:
+//! * `raw` map = the express `req.query` map (crates/query::qs),
+//! * filter values stay fork-shaped JSON trees (`{field: {_eq: value}}`),
+//!   dotted keys preserved flat — the fork's parse does **not** split dotted
+//!   filter keys,
+//! * aggregate operations keep the pre-validation shapes; the non-iterable
+//!   object form is the fork's path-extractor crash trigger (parity-mode
+//!   handled by the gate, permissions crate).
+
+use directus_core::error::DirectusError;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+/// Fork env defaults (`packages/env/src/constants/defaults.ts`).
+pub const QUERY_LIMIT_DEFAULT: i64 = 100;
+/// `packages/constants`: `QUERY_LIMIT_MAX` default -1?? — unset in the fork
+/// defaults; `undefined` disables the cap (sanitize-query `hasMaxLimit`).
+pub const QUERY_LIMIT_MAX_UNSET: bool = true;
+
+/// `Aggregate` input: `{ operation: fields }` with the sanitizer's value
+/// shapes preserved. Strings are split to CSV arrays; arrays pass; objects are
+/// the crash trigger.
+/// Aggregate entries in REQUEST order (fork: `Object.entries(aggregate)`
+/// preserves the JSON/qs insertion order — captured `min` before `max`).
+pub type Aggregate = Vec<(String, AggregateValue)>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggregateValue {
+    Fields(Vec<String>),
+    InvalidObject(Value),
+}
+
+impl AggregateValue {
+    /// `sanitizeAggregate` entry normalization: strings → CSV array, arrays →
+    /// verbatim, everything else → retained as the fork's crash shape.
+    pub fn sanitize(value: &Value) -> Self {
+        match value {
+            Value::String(text) => {
+                Self::Fields(text.split(',').map(|part| part.trim().to_owned()).collect())
+            }
+            Value::Array(items) => Self::Fields(
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            other => Self::InvalidObject(other.clone()),
+        }
+    }
+}
+
+/// The typed, validated query (`packages/types` Query subset the read engine
+/// serves; byte-invisible values stay fork-shaped).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ItemsQuery {
+    pub fields: Option<Vec<String>>,
+    pub sort: Option<Vec<String>>,
+    pub filter: Option<Value>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub page: Option<i64>,
+    /// Validated meta subset — the fork accepts ONLY total_count/filter_count.
+    pub meta: Option<Vec<String>>,
+    pub search: Option<String>,
+    pub group: Option<Vec<String>>,
+    pub aggregate: Option<Aggregate>,
+    /// Deep tree, sanitizer-shaped (sub-params under `_`-keys).
+    pub deep: Option<Value>,
+    pub alias: Option<BTreeMap<String, String>>,
+}
+
+impl ItemsQuery {
+    /// `page` sugar (fork: apply-query pagination): page N with limit L →
+    /// offset (N-1)*L when offset is absent.
+    pub fn effective_offset(&self) -> i64 {
+        if let Some(offset) = self.offset {
+            return offset.max(0);
+        }
+
+        match (self.page, self.limit) {
+            (Some(page), Some(limit)) if page > 0 && limit > 0 => (page - 1) * limit,
+            _ => 0,
+        }
+    }
+
+    /// Limit resolution (fork get-db-query): absent → `QUERY_LIMIT_DEFAULT`,
+    /// `Some(-1)` → unlimited.
+    pub fn effective_limit(&self) -> Option<i64> {
+        match self.limit {
+            Some(-1) => None,
+            Some(limit) => Some(limit),
+            None => Some(QUERY_LIMIT_DEFAULT),
+        }
+    }
+}
+
+/// The env-derived limits the sanitizer validates against (`query-limits.ts`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QueryLimits {
+    /// `QUERY_LIMIT_MAX` — `None` disables the cap (fork default).
+    pub max_limit: Option<i64>,
+}
+
+/// Sort item (`-field` → desc), fork `sanitizeSort` accepts any strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortItem {
+    pub field: String,
+    pub desc: bool,
+}
+
+/// The trust-boundary entry point: raw `req.query` map → [`ItemsQuery`] with
+/// the fork's validation order and byte-exact reasons.
+pub fn sanitize_query(
+    raw: &Map<String, Value>,
+    limits: &QueryLimits,
+) -> Result<ItemsQuery, DirectusError> {
+    let mut query = ItemsQuery::default();
+
+    // limit
+    if let Some(raw_limit) = raw.get("limit") {
+        let parsed = sanitize_number(raw_limit);
+        query.limit = apply_limit_validation(parsed, limits)?;
+    }
+
+    if let Some(raw_fields) = raw.get("fields").filter(|value| !is_nullish(value)) {
+        query.fields = Some(sanitize_fields(quote_param(raw_fields)?)?);
+    }
+
+    if let Some(raw_group) = raw.get("groupBy").filter(|value| !is_nullish(value)) {
+        query.group = Some(sanitize_fields(quote_param(raw_group)?)?);
+    }
+
+    if let Some(raw_aggregate) = raw.get("aggregate").filter(|value| !is_nullish(value)) {
+        query.aggregate = Some(sanitize_aggregate(raw_aggregate));
+    }
+
+    if let Some(raw_sort) = raw.get("sort").filter(|value| !is_nullish(value)) {
+        query.sort = Some(sanitize_sort(raw_sort));
+    }
+
+    if let Some(raw_filter) = raw.get("filter").filter(|value| !is_nullish(value)) {
+        let filters = match raw_filter {
+            Value::String(text) => serde_json::from_str::<Value>(text)
+                .map_err(|_| invalid_query("Invalid JSON for filter object"))?,
+            other => other.clone(),
+        };
+
+        // fork: parseFilter (deepMap coercion + parseFilterEntry list
+        // normalization) runs before validation
+        let coerced = parse_filter_port(filters);
+        validate_filter(&coerced)?;
+        query.filter = Some(coerced);
+    }
+
+    if let Some(raw_offset) = raw.get("offset") {
+        let parsed = sanitize_number(raw_offset);
+        if let Some(offset) = parsed {
+            if offset.is_sign_negative() || offset % 1.0 != 0.0 {
+                return Err(invalid_query(
+                    "\"offset\" must be greater than or equal to 0",
+                ));
+            }
+            query.offset = Some(offset as i64);
+        } else if matches!(raw_offset, Value::String(_) | Value::Number(_)) {
+            return Err(invalid_query("\"offset\" must be a number"));
+        }
+    }
+
+    if let Some(raw_page) = raw.get("page").filter(|value| !is_nullish(value)) {
+        let parsed = sanitize_number(raw_page);
+        if let Some(page) = parsed {
+            if page.is_sign_negative() || page % 1.0 != 0.0 {
+                return Err(invalid_query("\"page\" must be greater than or equal to 0"));
+            }
+            query.page = Some(page as i64);
+        } else {
+            return Err(invalid_query("\"page\" must be a number"));
+        }
+    }
+
+    if let Some(raw_meta) = raw.get("meta").filter(|value| !is_nullish(value)) {
+        query.meta = Some(sanitize_meta(raw_meta)?);
+    }
+
+    if let Some(raw_search) = raw.get("search").and_then(Value::as_str) {
+        let trimmed = raw_search.trim();
+
+        if trimmed.is_empty() {
+            query.search = Some(raw_search.to_owned());
+        } else {
+            query.search = Some(trimmed.to_owned());
+        }
+    }
+
+    if let Some(raw_deep) = raw.get("deep").filter(|value| !is_nullish(value)) {
+        query.deep = Some(sanitize_deep(raw_deep, limits)?);
+    }
+
+    if let Some(raw_alias) = raw.get("alias").filter(|value| !is_nullish(value)) {
+        query.alias = Some(sanitize_alias(raw_alias)?);
+    }
+
+    Ok(query)
+}
+
+fn invalid_query(reason: &str) -> DirectusError {
+    DirectusError::InvalidQuery {
+        reason: reason.to_owned(),
+    }
+}
+
+fn quote_param(value: &Value) -> Result<String, DirectusError> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(items) => {
+            let mut entries = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(text) => entries.push(text.clone()),
+                    _ => return Err(invalid_query("\"fields\" must be a string or array")),
+                }
+            }
+            Ok(entries.join(","))
+        }
+        _ => Err(invalid_query("\"fields\" must be a string or array")),
+    }
+}
+
+fn is_nullish(value: &Value) -> bool {
+    matches!(value, Value::Null)
+}
+
+/// `Number(rawLimit)` semantics: numeric strings parse; non-numbers surface
+/// as NaN (None) → validated into the fork's `"limit" must be a number`.
+fn sanitize_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        Value::Bool(_) => None,
+        Value::Null => None,
+        _ => None,
+    }
+}
+
+fn apply_limit_validation(
+    parsed: Option<f64>,
+    _limits: &QueryLimits,
+) -> Result<Option<i64>, DirectusError> {
+    let Some(value) = parsed else {
+        return Err(invalid_query("\"limit\" must be a number"));
+    };
+
+    if value % 1.0 != 0.0 {
+        return Err(invalid_query("\"limit\" must be an integer"));
+    }
+
+    if value < -1.0 {
+        return Err(invalid_query(
+            "\"limit\" must be greater than or equal to -1",
+        ));
+    }
+
+    if let Some(max) = _limits.max_limit
+        && value > max as f64
+    {
+        return Err(invalid_query(&format!(
+            "\"limit\" must be less than or equal to {max}"
+        )));
+    }
+
+    Ok(Some(value as i64))
+}
+
+/// `sanitizeFields` + `splitFields` (paren-aware CSV).
+pub fn sanitize_fields(raw: String) -> Result<Vec<String>, DirectusError> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+
+                if depth > 1 {
+                    return Err(invalid_query(
+                        "Nested functions are not supported in \"fields\"",
+                    ));
+                }
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => fields.push(std::mem::take(&mut current)),
+            other => current.push(other),
+        }
+    }
+
+    if depth != 0 {
+        return Err(invalid_query("Missing closing parenthesis in \"fields\""));
+    }
+
+    fields.push(current);
+    Ok(fields
+        .into_iter()
+        .map(|field| field.trim().to_owned())
+        .collect())
+}
+
+/// `sanitizeSort` — strings split on commas (no paren semantics upstream);
+/// entries trimmed. `-` handled by the sort lowering.
+pub fn sanitize_sort(raw: &Value) -> Vec<String> {
+    match raw {
+        Value::String(text) => text.split(',').map(|part| part.trim().to_owned()).collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .flat_map(|text| text.split(','))
+            .map(|part| part.trim().to_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `sanitizeAggregate` port: string → parseJSON (unparseable: fork logs a
+/// warning and moves on — the value then flows into Object.entries as chars;
+/// reproduced here so query shapes never diverge silently), then per-entry
+/// string-split/arrays.
+pub fn sanitize_aggregate(raw: &Value) -> Aggregate {
+    let aggregate = match raw {
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .ok()
+            .unwrap_or(Value::Object({
+                let mut map = Map::new();
+                for (index, ch) in text.chars().enumerate() {
+                    map.insert(index.to_string(), Value::String(ch.to_string()));
+                }
+                map
+            })),
+        Value::Object(map) => Value::Object(map.clone()),
+        Value::Null => Value::Object(Map::new()),
+        other => other.clone(),
+    };
+
+    let mut result = Aggregate::new();
+
+    if let Value::Object(map) = aggregate {
+        for (operation, value) in map {
+            result.push((operation, AggregateValue::sanitize(&value)));
+        }
+    }
+
+    result
+}
+
+/// `sanitizeMeta` + the fork's `validate-query` meta allowlist: ONLY
+/// `total_count` and `filter_count` (capture: `?meta=count` → 400).
+pub fn sanitize_meta(raw: &Value) -> Result<Vec<String>, DirectusError> {
+    let entries: Vec<String> = match raw {
+        Value::String(text) => {
+            if text == "*" {
+                // Fork: meta '*' → Object.values(Meta) — M1 subset keeps the
+                // two valid keys (the fork's Meta enum is exactly these two).
+                vec!["total_count".to_owned(), "filter_count".to_owned()]
+            } else if text.contains(',') {
+                text.split(',').map(|part| part.trim().to_owned()).collect()
+            } else {
+                vec![text.clone()]
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    for (index, entry) in entries.iter().enumerate() {
+        if entry != "total_count" && entry != "filter_count" {
+            return Err(invalid_query(&format!(
+                "\"meta[{index}]\" must be one of [total_count, filter_count]"
+            )));
+        }
+    }
+
+    Ok(entries)
+}
+
+/// `sanitizeDeep` port (subset): parses the deep tree; `_`-keys become
+/// sub-parameters in nested levels. Structure keeps the raw JSON shape.
+pub fn sanitize_deep(raw: &Value, _limits: &QueryLimits) -> Result<Value, DirectusError> {
+    let parsed = match raw {
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .map_err(|_| invalid_query("Invalid JSON for deep query object"))?,
+        other => other.clone(),
+    };
+
+    Ok(parsed)
+}
+
+/// `sanitizeAlias` + `validateAlias` port with the fork's exact reasons.
+pub fn sanitize_alias(raw: &Value) -> Result<BTreeMap<String, String>, DirectusError> {
+    let parsed = match raw {
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .map_err(|_| invalid_query("\"alias\" has to be an object"))?,
+        other => other.clone(),
+    };
+
+    let Value::Object(map) = parsed else {
+        return Err(invalid_query("\"alias\" has to be an object"));
+    };
+
+    let mut alias = BTreeMap::new();
+
+    for (key, value) in map {
+        let Some(alias_value) = value.as_str().map(str::to_owned) else {
+            return Err(invalid_query(&format!(
+                "\"alias\" value has to be a string. \"{}\" given",
+                kind_of(&value)
+            )));
+        };
+
+        if key.contains('.') {
+            return Err(invalid_query(
+                "\"alias\" key can't contain a period character `.`",
+            ));
+        }
+
+        if !is_json_function(&alias_value) && alias_value.contains('.') {
+            return Err(invalid_query(
+                "\"alias\" value can't contain a period character `.`",
+            ));
+        }
+
+        if is_json_function(&alias_value) {
+            // parseJsonFunction throws InvalidQueryError on invalid syntax
+            crate::params::validate_json_function(&alias_value)?;
+        }
+
+        alias.insert(key, alias_value);
+    }
+
+    Ok(alias)
+}
+
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn is_json_function(value: &str) -> bool {
+    value.starts_with("json(") && value.ends_with(')')
+}
+
+/// json() alias/sort validation entry (fork: validateAlias/validateSort call
+/// parseJsonFunction, throwing InvalidQueryError on bad syntax).
+pub fn validate_json_function(value: &str) -> Result<(), DirectusError> {
+    match directus_db::parse_json_function(value) {
+        Ok(_) => Ok(()),
+        Err(reason) => Err(invalid_query(&reason)),
+    }
+}
+
+/// `parseFilter` port (`packages/utils/shared/parse-filter.ts`), the coercion
+/// subset the wire shapes depend on:
+///
+/// * `deepMap`: the strings `true`, `false`, `null`, `NULL` become
+///   booleans/null,
+/// * `parseFilterEntry` list normalization: `_in`/`_nin`/`_between`/
+///   `_nbetween` — objects (qs numeric arrays) spread via `Object.values`,
+///   strings CSV-split via `toArray`; scalar leaves normalize to arrays.
+pub fn parse_filter_port(filter: Value) -> Value {
+    match filter {
+        Value::Object(map) => {
+            let mut parsed = Map::with_capacity(map.len());
+
+            for (key, value) in map {
+                match key.as_str() {
+                    "_in" | "_nin" | "_between" | "_nbetween" => {
+                        let values = match value {
+                            Value::Object(object) => {
+                                let collected: Vec<Value> = object.values().cloned().collect();
+                                Value::Array(collected)
+                            }
+                            Value::String(text) => Value::Array(
+                                text.split(',')
+                                    .map(|part| Value::String(part.trim().to_owned()))
+                                    .collect(),
+                            ),
+                            Value::Array(items) => Value::Array(items),
+                            other => Value::Array(vec![other]),
+                        };
+
+                        parsed.insert(key, coerce_filter_literals(values));
+                    }
+                    _ => {
+                        parsed.insert(key, parse_filter_port(value));
+                    }
+                }
+            }
+
+            Value::Object(parsed)
+        }
+        other => coerce_filter_literals(other),
+    }
+}
+
+/// `parseFilter` deepMap coercion (`packages/utils/shared/parse-filter.ts`):
+/// the strings `true`, `false`, `null`, `NULL` become booleans/null — but
+/// `$VARIABLE` strings and operator keys stay untouched.
+fn coerce_filter_literals(filter: Value) -> Value {
+    match filter {
+        Value::String(text) => match text.as_str() {
+            "true" | "false" => Value::Bool(text == "true"),
+            "null" | "NULL" => Value::Null,
+            _ => Value::String(text),
+        },
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(coerce_filter_literals).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, coerce_filter_literals(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// `validateFilter` port (`api/src/utils/validate-query.ts`) — recursive walks
+/// with the fork's exact rejection reasons.
+pub fn validate_filter(filter: &Value) -> Result<(), DirectusError> {
+    let Value::Object(map) = filter else {
+        // Top-level non-object filters reach the primitive checks below in the
+        // parent call; a bare scalar at root is invalid filter shape.
+        return Err(invalid_query("Invalid filter object"));
+    };
+
+    for (key, nested) in map {
+        if key == "_and" || key == "_or" {
+            let Value::Array(items) = nested else {
+                return Err(invalid_query("Invalid filter object"));
+            };
+
+            for item in items {
+                validate_filter(item)?;
+            }
+        } else if key == "_none" || key == "_some" {
+            validate_filter(nested)?;
+        } else if key.starts_with('_') {
+            validate_filter_operator(key, nested)?;
+        } else if nested.is_object() {
+            validate_filter(nested)?;
+        } else if !nested.is_array() {
+            validate_filter_primitive(nested, "_eq")?;
+        } else {
+            // Arrays under field keys recurse per element.
+            let Value::Array(items) = nested else {
+                unreachable!()
+            };
+            for item in items {
+                validate_filter(item)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_filter_operator(key: &str, value: &Value) -> Result<(), DirectusError> {
+    match key {
+        "_in" | "_nin" | "_between" | "_nbetween" => validate_list(value, key),
+        "_null" | "_nnull" | "_empty" | "_nempty" => validate_boolean(value, key),
+        "_intersects" | "_nintersects" | "_intersects_bbox" | "_nintersects_bbox" => {
+            validate_geometry(value, key)
+        }
+        "_json" => validate_json_filter(value),
+        // scalar comparison operator family (+ anything scalar in the fork)
+        _ => validate_filter_primitive(value, key),
+    }
+}
+
+fn validate_filter_primitive(value: &Value, key: &str) -> Result<(), DirectusError> {
+    if value.is_null() {
+        return Ok(());
+    }
+
+    match value {
+        Value::String(text) => {
+            if text.is_empty() {
+                return Err(invalid_query(&format!(
+                    "You can't filter for an empty string in \"{key}\". Use \"_empty\" or \"_nempty\" instead"
+                )));
+            }
+            Ok(())
+        }
+        Value::Number(number) => {
+            let is_finite_plain = number.as_f64().is_some_and(|f| f.is_finite());
+            let exceeds_safe_integer = number.as_f64().is_some_and(|f| f > 9_007_199_254_740_991.0);
+            let not_a_number = !is_finite_plain;
+
+            if not_a_number {
+                return Err(invalid_query(&format!(
+                    "The filter value for \"{key}\" is not a valid number"
+                )));
+            }
+
+            if exceeds_safe_integer {
+                return Err(invalid_query(&format!(
+                    "The filter value for \"{key}\" is not a valid number"
+                )));
+            }
+
+            Ok(())
+        }
+        Value::Bool(_) => Ok(()),
+        _ => Err(invalid_query(&format!(
+            "The filter value for \"{key}\" has to be a string, number, or boolean"
+        ))),
+    }
+}
+
+fn validate_list(value: &Value, key: &str) -> Result<(), DirectusError> {
+    if !value.is_array() || value.as_array().is_none_or(|items| items.is_empty()) {
+        return Err(invalid_query(&format!(
+            "\"{key}\" has to be an array of values"
+        )));
+    }
+
+    Ok(())
+}
+
+fn validate_boolean(value: &Value, key: &str) -> Result<(), DirectusError> {
+    if value.is_null() || value.as_str() == Some("") {
+        return Ok(());
+    }
+
+    if value.as_bool().is_none() {
+        return Err(invalid_query(&format!("\"{key}\" has to be a boolean")));
+    }
+
+    Ok(())
+}
+
+fn validate_geometry(value: &Value, key: &str) -> Result<(), DirectusError> {
+    if value.is_null() || value.as_str() == Some("") {
+        return Ok(());
+    }
+
+    // Minimal GeoJSON object check (fork: wellknown.stringify succeeds).
+    if !value.is_object() {
+        return Err(invalid_query(&format!(
+            "\"{key}\" has to be a valid GeoJSON object"
+        )));
+    }
+
+    Ok(())
+}
+
+/// `validateJsonFilter` port: `_json` maps hold path → operator object with
+/// the fork's nested-path/type rejections; JSON paths validate.
+fn validate_json_filter(value: &Value) -> Result<(), DirectusError> {
+    if !value.is_object() {
+        return Err(invalid_query("\"_json\" filter value must be an object"));
+    }
+
+    let Value::Object(map) = value else {
+        unreachable!()
+    };
+
+    for (path, inner) in map {
+        if path.is_empty() {
+            return Err(invalid_query(
+                "\"_json\" path key must be a non-empty string",
+            ));
+        }
+
+        if path == "_or" || path == "_and" {
+            let Value::Array(items) = inner else {
+                return Err(invalid_query(
+                    "\"_json\" logical operator \"{path}\" must be an array"
+                        .replace("{path}", path)
+                        .as_str(),
+                ));
+            };
+
+            for sub in items {
+                validate_json_filter(sub)?;
+            }
+
+            continue;
+        }
+
+        // parseJsonPath throws on invalid or unsupported json paths (fork) —
+        // normalized path is recomputed to keep the same reason.
+        directus_db::parse_json_path(path).map_err(|reason| invalid_query(&reason))?;
+
+        if !inner.is_object() {
+            return Err(invalid_query(&format!(
+                "\"_json\" inner filter for path \"{path}\" must be an object"
+            )));
+        }
+
+        let Value::Object(inner_map) = inner else {
+            unreachable!()
+        };
+
+        if let Some(nested_path_key) = inner_map.keys().find(|key| !key.starts_with('_')) {
+            return Err(invalid_query(&format!(
+                "\"_json\" path \"{path}\" cannot contain a nested path \"{nested_path_key}\"; use a single flat path like \"{path}.{nested_path_key}\""
+            )));
+        }
+
+        validate_filter(inner)?;
+    }
+
+    Ok(())
+}
+
+/// Flatten a filter tree into per-path segment lists (the
+/// `flatten-filter.ts` port: dotted keys stay ONE segment; operator keys end
+/// the path; `_`-prefixed segments are dropped; array levels walk their items
+/// without extending the path).
+pub fn flatten_filter(filter: &Value) -> Vec<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut stack = vec![(filter.clone(), Vec::<String>::new())];
+
+    while let Some((current, path)) = stack.pop() {
+        match &current {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    let is_operator = key.starts_with('_')
+                        && !matches!(key.as_str(), "_and" | "_or" | "_some" | "_none");
+
+                    if is_operator {
+                        let parts: Vec<String> = path
+                            .iter()
+                            .filter(|part| !part.starts_with('_'))
+                            .cloned()
+                            .collect();
+
+                        if !parts.is_empty() {
+                            paths.push(parts);
+                        }
+                    } else {
+                        let mut next = path.clone();
+                        next.push(key.clone());
+                        stack.push((value.clone(), next));
+                    }
+                }
+            }
+            Value::Array(items) => {
+                // Array levels walk their items with an unchanged path.
+                for item in items {
+                    stack.push((item.clone(), path.clone()));
+                }
+            }
+            _ => {
+                let parts: Vec<String> = path
+                    .iter()
+                    .filter(|part| !part.starts_with('_'))
+                    .cloned()
+                    .collect();
+
+                if !parts.is_empty() {
+                    paths.push(parts);
+                }
+            }
+        }
+    }
+
+    paths
+}

@@ -44,7 +44,7 @@ directus-xtest = { path = "crates/xtest", version = "0.1.0" }
 
 # ── external, exact pins (convention: see AGENTS.md) ─────────────
 tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net"] }
-axum = "=0.8.9"
+axum = { version = "=0.8.9", features = ["macros"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 # preserve_order keeps JSON object insertion order, which the wire parity work
 # in docs/CONFORMANCE.md depends on (Node JSON.stringify emits insertion order;
@@ -56,15 +56,28 @@ toml = { version = "=1.2.3", default-features = false, features = ["parse", "dis
 thiserror = "=2.0.21"
 tracing = "=0.1.45"
 tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+# Engine dependency (M1 cut, docs/MIGRATION_PHASES.md): sqlx replaces knex as the SQL
+# runtime for the dialects the read engine serves. `tls-none` mirrors the fork's local
+# dev posture; network TLS arrives with the M3 proxy rung on its own dependency.
+# Version verified against crates.io at stage time (max stable 0.9.1, rust_version 1.94).
+sqlx = { version = "=0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "tls-none",
+    "postgres",
+    "sqlite",
+] }
+# CONTRACT.toml machine-checking (include_str! tests parse the contract) —
+# toml is defined once above (line 55) with parse/display/serde features.
 # Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
 # See README.md and docs/PLATFORM_INTEGRATION.md.
 rig-core = "=0.48.0-rc.2"
 
 # ── dev-only ─────────────────────────────────────────────────────
 tower = { version = "=0.5.3", features = ["util"] }
-# xtest conformance-harness battery (exact pins, see AGENTS.md):
-# proptest at trust boundaries; loom behind the `loom-tests` cfg feature; toml
-# parsed by the contract test that machine-checks living.toml.
+# xtest conformance-harness battery + engine trust-boundary proptests (merged;
+# exact pins, see AGENTS.md): proptest at trust boundaries (filter grammar,
+# fields-path parsing); loom behind the `loom-tests` cfg feature; toml parsed
+# by the contract test that machine-checks living.toml.
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 loom = { version = "=0.7.3" }
 

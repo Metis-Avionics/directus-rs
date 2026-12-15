@@ -8,6 +8,20 @@ license.workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Machine-checked CONTRACT.toml parsing (include_str! gate test below).
+toml = { workspace = true }
+
+[features]
+# Heavier integration tests (pool smoke, soak battery). Deterministic tests run
+# without the flag; the loom battery is opt-in so shared-machine runs stay light.
+loom-tests = []
 
 [lints]
 workspace = true

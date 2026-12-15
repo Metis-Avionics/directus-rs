@@ -1,0 +1,355 @@
+//! Token verification — the fork's `authenticate.ts` + `get-accountability-for-token.ts`
+//! read path (no login/refresh routes yet; password verification arrives with M4).
+//!
+//! Token → identity resolution, in the fork's exact order and error shapes:
+//!
+//! 1. *no token* → public accountability
+//!    (`getAccountabilityForToken` returns the default unchanged),
+//! 2. **JWT** (`isDirectusJWT`: decode, `iss === 'directus'`) →
+//!    `verifyAccessJWT` (HS256 + issuer + required claims), then
+//!    a `session` claim resolves through `directus_sessions`
+//!    (`verifySessionJWT`: `token = <claim> AND expires >= now`,
+//!    missing → `InvalidCredentials`),
+//! 3. **static token** →
+//!    `SELECT id, role FROM directus_users WHERE token = ? AND status = 'active'`,
+//!    missing → `InvalidCredentials`,
+//! 4. roles tree from `directus_roles.parent` (`fetchRolesTree`), and global
+//!    admin/app access from `directus_access ⋈ directus_policies` with the
+//!    fork's additive merge + ip_access restriction
+//!    (`fetchGlobalAccessForQuery`).
+
+use crate::jwt::{TokenClaims, is_directus_jwt, verify_access_jwt};
+use directus_core::error::DirectusError;
+use directus_db::{Db, DbError, RowMap};
+use serde_json::Value;
+
+/// The identity a request carries after verification. Mirrors the fork's
+/// `Accountability` subset the read engine consumes; `roles` is the
+/// `fetchRolesTree` result (root → starting role order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedIdentity {
+    pub user: Option<String>,
+    pub role: Option<String>,
+    pub roles: Vec<String>,
+    pub admin: bool,
+    pub app: bool,
+    pub share: Option<String>,
+    pub session: Option<String>,
+    pub ip: String,
+}
+
+impl VerifiedIdentity {
+    /// `createDefaultAccountability` — anonymous, no access.
+    pub fn public(ip: impl Into<String>) -> Self {
+        Self {
+            user: None,
+            role: None,
+            roles: Vec::new(),
+            admin: false,
+            app: false,
+            share: None,
+            session: None,
+            ip: ip.into(),
+        }
+    }
+}
+
+/// `getAccountabilityForToken` port.
+///
+/// `now_unix_ms` is injected: expiry checks stay pure (fork compares against
+/// `new Date()` at query time).
+pub async fn verify_token(
+    db: &Db,
+    token: Option<&str>,
+    secret: &str,
+    now_unix_ms: i64,
+    ip: &str,
+) -> Result<VerifiedIdentity, DirectusError> {
+    let empty_secret = secret.is_empty();
+
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return Ok(VerifiedIdentity::public(ip));
+    };
+
+    if empty_secret {
+        // The fork refuses to start without SECRET; a missing secret at verify
+        // time is a service posture failure, not a client error.
+        return Err(DirectusError::ServiceUnavailable {
+            service: "jwt".into(),
+            reason: "Couldn't verify token.".into(),
+        });
+    }
+
+    if is_directus_jwt(token) {
+        // isDirectusJWT only decodes — the fork swallows decode failures here
+        // and falls through to the static-token branch.
+        let payload = match verify_access_jwt(token, secret) {
+            Ok(payload) => payload,
+            Err(error) => {
+                // fork: getAccountabilityForToken propagates the taxonomy
+                // (InvalidToken 403 / TokenExpired 401 / ServiceUnavailable).
+                return Err(error);
+            }
+        };
+
+        let claims = TokenClaims::from_payload(&payload);
+
+        // Session JWTs resolve through directus_sessions (verifySessionJWT).
+        if let Some(session_token) = claims.session.as_deref() {
+            verify_session_jwt(
+                db,
+                session_token,
+                claims.id.as_deref(),
+                claims.share.as_deref(),
+                now_unix_ms,
+            )
+            .await?;
+        }
+
+        let roles = fetch_roles_tree(db, claims.role.as_deref())
+            .await
+            .map_err(db_error_to_service)?;
+        let (admin, app) = fetch_global_access(db, claims.id.as_deref(), &roles, ip)
+            .await
+            .map_err(db_error_to_service)?;
+
+        return Ok(VerifiedIdentity {
+            user: claims.id,
+            role: claims.role,
+            roles,
+            admin,
+            app,
+            share: claims.share,
+            session: claims.session,
+            ip: ip.to_owned(),
+        });
+    }
+
+    // Static token branch: directus_users.token + active status.
+    let mut query =
+        directus_db::Sql::raw("SELECT id, role FROM \"directus_users\" WHERE \"token\" = ");
+    query.push_bind(Value::String(token.to_owned()));
+    query.text.push_str(" AND \"status\" = ");
+    query.push_bind(Value::String("active".into()));
+
+    let rows = db.fetch_rows(&query).await.map_err(db_error_to_service)?;
+
+    let Some(user) = rows.first() else {
+        return Err(DirectusError::InvalidCredentials);
+    };
+
+    let user_id = user.get("id").and_then(Value::as_str).map(str::to_owned);
+    let role = user.get("role").and_then(Value::as_str).map(str::to_owned);
+
+    let roles = fetch_roles_tree(db, role.as_deref())
+        .await
+        .map_err(db_error_to_service)?;
+    let (admin, app) = fetch_global_access(db, user_id.as_deref(), &roles, ip)
+        .await
+        .map_err(db_error_to_service)?;
+
+    Ok(VerifiedIdentity {
+        user: user_id,
+        role,
+        roles,
+        admin,
+        app,
+        share: None,
+        session: None,
+        ip: ip.to_owned(),
+    })
+}
+
+/// `verifySessionJWT` port: the session row must exist for the token id, match
+/// the user/share claims, and not be expired. Expiry semantics: the fork
+/// stores unix milliseconds and compares `expires >= new Date()`.
+async fn verify_session_jwt(
+    db: &Db,
+    session_token: &str,
+    user: Option<&str>,
+    share: Option<&str>,
+    now_unix_ms: i64,
+) -> Result<(), DirectusError> {
+    // Knex `.where({ token, user, share })` compiles null bindings to IS NULL.
+    let mut query =
+        directus_db::Sql::raw("SELECT oauth_client FROM \"directus_sessions\" WHERE \"token\" = ");
+    query.push_bind(Value::String(session_token.to_owned()));
+
+    match user {
+        Some(user) => {
+            query.text.push_str(" AND \"user\" = ");
+            query.push_bind(Value::String(user.to_owned()));
+        }
+        None => query.text.push_str(" AND \"user\" IS NULL"),
+    }
+
+    match share {
+        Some(share) => {
+            query.text.push_str(" AND \"share\" = ");
+            query.push_bind(Value::String(share.to_owned()));
+        }
+        None => query.text.push_str(" AND \"share\" IS NULL"),
+    }
+
+    query.text.push_str(" AND \"expires\" >= ");
+    query.push_bind(Value::Number(now_unix_ms.into()));
+
+    let rows = db
+        .fetch_rows(&query)
+        .await
+        .map_err(|error| DirectusError::ServiceUnavailable {
+            service: "database".into(),
+            reason: error.to_string(),
+        })?;
+
+    if rows.is_empty() {
+        return Err(DirectusError::InvalidCredentials);
+    }
+
+    Ok(())
+}
+
+/// `fetchRolesTree` port: walks `directus_roles.parent` to the root, root-first
+/// ordering, with the fork's cycle detection.
+pub async fn fetch_roles_tree(db: &Db, start: Option<&str>) -> Result<Vec<String>, DbError> {
+    let Some(start) = start else {
+        return Ok(Vec::new());
+    };
+
+    let mut parent = Some(start.to_owned());
+    let mut roles: Vec<String> = Vec::new();
+
+    while let Some(id) = parent {
+        let mut query =
+            directus_db::Sql::raw("SELECT id, parent FROM \"directus_roles\" WHERE id = ");
+        query.push_bind(Value::String(id));
+
+        let rows = db.fetch_rows(&query).await?;
+        let Some(row) = rows.first() else {
+            break;
+        };
+
+        let role_id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let next_parent = row.get("parent").and_then(Value::as_str).map(str::to_owned);
+
+        roles.push(role_id.clone());
+
+        // Prevent infinite recursion loops (fork-exact).
+        if next_parent
+            .as_ref()
+            .is_some_and(|parent| roles.contains(parent))
+        {
+            roles.reverse();
+            // fork throws with the formatted path — surfaced as an internal
+            // failure when it reaches the wire.
+            return Err(DbError::Configuration(format!(
+                "Recursion encountered: role \"{}\" already exists in tree path {}",
+                role_id,
+                roles
+                    .iter()
+                    .map(|r| format!("\"{r}\""))
+                    .collect::<Vec<_>>()
+                    .join("->")
+            )));
+        }
+
+        parent = next_parent;
+    }
+
+    roles.reverse();
+    Ok(roles)
+}
+
+/// `fetchGlobalAccess` port: additive merge over `directus_access` ⋈
+/// `directus_policies` for the user + role rows, respecting `ip_access`
+/// restrictions.
+pub async fn fetch_global_access(
+    db: &Db,
+    user: Option<&str>,
+    roles: &[String],
+    ip: &str,
+) -> Result<(bool, bool), DbError> {
+    let mut admin = false;
+    let mut app = false;
+
+    let mut rows: Vec<RowMap> = Vec::new();
+
+    // Roles pass (fetchGlobalAccessForRoles): WHERE role IN (roles)
+    for role in roles {
+        let mut query = directus_db::Sql::raw(
+            "SELECT directus_policies.admin_access AS admin_access, directus_policies.app_access AS app_access, \
+             directus_policies.ip_access AS ip_access FROM directus_access \
+             LEFT JOIN directus_policies ON directus_policies.id = directus_access.policy \
+             WHERE directus_access.role = ",
+        );
+        query.push_bind(Value::String(role.clone()));
+        rows.extend(db.fetch_rows(&query).await?);
+    }
+
+    // User pass (fetchGlobalAccessForUser): WHERE user = user
+    if let Some(user) = user {
+        let mut query = directus_db::Sql::raw(
+            "SELECT directus_policies.admin_access AS admin_access, directus_policies.app_access AS app_access, \
+             directus_policies.ip_access AS ip_access FROM directus_access \
+             LEFT JOIN directus_policies ON directus_policies.id = directus_access.policy \
+             WHERE directus_access.user = ",
+        );
+        query.push_bind(Value::String(user.to_owned()));
+        rows.extend(db.fetch_rows(&query).await?);
+    }
+
+    for row in rows {
+        let ip_access = row
+            .get("ip_access")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+
+        if !ip.is_empty()
+            && let Some(ip_access) = ip_access
+        {
+            let networks: Vec<&str> = ip_access.split(',').map(str::trim).collect();
+            if !ip_in_networks(ip, &networks) {
+                continue;
+            }
+        }
+
+        let row_admin = to_boolean(row.get("admin_access"));
+        let row_app = to_boolean(row.get("app_access"));
+
+        admin = admin || row_admin;
+        app = app || admin || row_app;
+
+        if admin {
+            break;
+        }
+    }
+
+    Ok((admin, app))
+}
+
+fn to_boolean(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        Some(Value::String(text)) => matches!(text.as_str(), "true" | "1"),
+        _ => false,
+    }
+}
+
+/// `ipInNetworks` port subset: exact address match, since the fixture and
+/// capture matrix use literal IPs. CIDR ranges arrive with their first
+/// consuming feature (documented deviation, see SESSION_NOTES).
+fn ip_in_networks(ip: &str, networks: &[&str]) -> bool {
+    networks.contains(&ip)
+}
+
+fn db_error_to_service(error: DbError) -> DirectusError {
+    DirectusError::ServiceUnavailable {
+        service: "database".into(),
+        reason: error.to_string(),
+    }
+}

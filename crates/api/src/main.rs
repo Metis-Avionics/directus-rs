@@ -1,21 +1,4 @@
-//! `directus-api` — the axum binary of the directus-rs migration.
-//!
-//! M0 scope: `/server/ping` + `/server/info` served natively with the
-//! fork's wire shapes, the Directus error envelope wired into axum responses,
-//! and an explicit middleware wiring point. Items/auth/etc. routes arrive
-//! through the Governor rung ladder (crates/router): until a route has a
-//! native rung, its requests fall through to the Node fork.
-//!
-//! Parity references (fork commit `68857f7`):
-//! * `/server/ping` → literal body `pong`, `Content-Type: text/html;
-//!   charset=utf-8` (express `res.send`)
-//!   (`api/src/app.ts`: `app.get('/server/ping', (_req, res) => res.send('pong'))`)
-//! * `/server/info` → `{ data: { project: … } }` envelope through the
-//!   `respond` middleware (`api/src/middleware/respond.ts`)
-//! * unknown routes → 404 `RouteNotFoundError` (`{ errors: [ … ] }`)
-
-mod http;
-mod server;
+//! Binary entry: env → AppState → router serve.
 
 use tracing_subscriber::{EnvFilter, prelude::*};
 
@@ -33,12 +16,16 @@ async fn main() {
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(8055);
 
-    let app = server::router();
+    let state = directus_api::state::AppState::from_env()
+        .await
+        .unwrap_or_else(|error| panic!("app state: {error}"));
+
+    let app = directus_api::router(state);
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
         .unwrap_or_else(|error| panic!("cannot bind {host}:{port}: {error}"));
 
-    tracing::info!(%host, %port, "directus-rs api listening (M0 scaffold; items routes fall back to Node rung)");
+    tracing::info!(%host, %port, "directus-rs api listening (M1 items-read rung)");
     axum::serve(listener, app)
         .await
         .unwrap_or_else(|error| panic!("server failed: {error}"));

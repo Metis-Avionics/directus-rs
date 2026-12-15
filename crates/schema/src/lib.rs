@@ -3,20 +3,34 @@
 //! Mirrors `packages/types/src/schema.ts` of the reference fork:
 //! `SchemaOverview = { collections: CollectionsOverview, relations: Relation[] }`,
 //! where each collection carries its `directus_*` meta, raw SQL schema, and a
-//! map of fields. In M1 this becomes the cache-adjacent read model for the
-//! items-read engine; the `directus_collections`/`directus_fields`/… system
-//! tables are its only upstream source (no DB access happens in this crate).
-//!
-//! Meta/schema payloads are kept as raw [`serde_json::Map`] on purpose — they
-//! pass through API responses verbatim today and are typed only when the M1
-//! engine actually needs a column.
+//! map of fields. The schema registry (`get-schema.ts` port) lives in
+//! [`registry`]: per-dialect introspection, `directus_*` metadata readers and
+//! the generation-sealed cache seam (theSix/daf-six integration documented
+//! there, implementation deferred to wave 3).
 
-mod overview;
+pub mod introspect;
+pub mod local_type;
+pub mod meta;
+pub mod registry;
+pub mod system_data;
 
-pub use overview::{Collection, Field, FieldType, RelationsMap, SchemaOverview};
+pub use registry::{
+    RegistryCollection, RegistryField, RegistryRelation, RegistrySchema, SchemaRegistry,
+    build_schema, is_system_collection,
+};
 
 /// `CollectionsOverview` — collections keyed by name.
 pub type CollectionsMap = overview::CollectionsMap;
 
 /// `FieldsOverview`-shaped map: fields keyed by field name within a collection.
 pub type FieldsMap = overview::FieldsMap;
+
+mod overview;
+
+pub use overview::{Collection, Field, FieldType, RelationsMap, SchemaOverview};
+
+/// The raw relational overview type as the fork passes it around
+/// (`packages/types/src/schema.ts`). Registry-level resolution is
+/// [`registry::RegistrySchema`]; this alias keeps the wire-shape types for the
+/// snapshot endpoints.
+pub use overview::Relation;

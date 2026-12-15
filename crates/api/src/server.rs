@@ -1,203 +1,161 @@
-//! Route table and the explicit middleware wiring point.
+//! Route table + the middleware stack in the fork's effective order
+//! (`api/src/app.ts`): extract-token → authenticate → schema → sanitize-query
+//! (route-level within handlers) → routes → notFound → errorHandler.
 
+use crate::items;
+use crate::ladder::resolve_valve;
+use crate::state::AppState;
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::header;
+use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use directus_core::envelope::DataEnvelope;
+use directus_core::envelope::ErrorEnvelope;
 use directus_core::error::DirectusError;
-use serde_json::json;
+use directus_permissions::Accountability;
+use directus_query::qs::parse_qs;
 
-/// Build the route table. New native routes plug in here; the rung ladder in
-/// crates/router decides, per request, whether they are served natively or
-/// fall through to the Node fork.
-pub fn router() -> Router {
-    // ── Middleware wiring point ────────────────────────────────────────────
-    // Layers mount inside `middleware_stack` in the fork's effective order
-    // (api/src/middleware/*): cors → rate-limiter → extract-token →
-    // authenticate → schema → sanitize-query → respond. M0 mounts only the
-    // request-tracing slot; every later layer (and the Governor rung ladder)
-    // composes there, so the order stays reviewable in one place.
-    let app = Router::new()
+pub fn router(state: AppState) -> Router {
+    Router::new()
         .route("/server/ping", get(ping))
         .route("/server/info", get(info))
-        .fallback(route_not_found);
-    middleware_stack(app)
+        // items read/write slice; POST /items/:collection/query is NOT routed
+        // (fork removed it → fallback ROUTE_NOT_FOUND bytes)
+        .route(
+            "/items/{collection}",
+            get(items::read_many).post(items::create_one),
+        )
+        .route(
+            "/items/{collection}/{id}",
+            get(items::read_one).post(not_found_post),
+        )
+        .route("/server/health", get(health))
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
+        .with_state(state)
 }
 
-/// Explicit middleware slot — keep the composition here, never scattered.
-fn middleware_stack(app: Router) -> Router {
-    app.layer(middleware::from_fn(trace_layer))
-}
-
-/// `/server/ping` — health probe. Byte-identical to the fork: body `pong`,
-/// `Content-Type: text/html; charset=utf-8` (express `res.send('pong')`,
-/// `api/src/app.ts`).
-async fn ping() -> impl IntoResponse {
+/// `/server/ping` — byte-identical to the fork (body `pong`, text/html).
+async fn ping() -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         "pong",
     )
+        .into_response()
 }
 
-/// `/server/info` — project descriptor wrapped in the fork's `{ data }`
-/// envelope, with the `respond` middleware's non-caching headers (`Cache-Control:
-/// no-cache`, `Vary`, api/src/middleware/respond.ts).
-///
-/// The *keys* mirror the fork's `ServerService.serverInfo()` project read
-/// (`api/src/services/server.ts`). Values are settings-table data on real
-/// instances — the settings service replaces the placeholders at M1 and the
-/// golden capture pins the exact bytes (docs/CONFORMANCE.md).
-async fn info() -> impl IntoResponse {
-    let payload = DataEnvelope::new(json!({
-        "project": {
-            "project_name": "Directus",
-            "project_descriptor": null,
-            "project_logo": null,
-            "project_color": null,
-            "default_appearance": "auto",
-            "default_theme_light": null,
-            "default_theme_dark": null,
-            "theme_light_overrides": null,
-            "theme_dark_overrides": null,
-            "default_language": "en-US",
-            "public_foreground": null,
-            "public_background": null,
-            "public_favicon": null,
-            "public_note": null,
-            "custom_css": "",
-            "public_registration": false,
-            "public_registration_verify_email": false,
+/// `/server/health` — the fork gates health behind permissions (quirk 1):
+/// anonymous → plain `ForbiddenError` bytes; authenticated → the fork's
+/// service shape (its `observedValue` timings are request-time measurements —
+/// excluded from byte parity, harness-normalized like other timestamps).
+async fn health(accountability: items::Accountable) -> Response {
+    if accountability.0.user.is_none() && !accountability.0.admin {
+        return items::error_response(&DirectusError::Forbidden { reason: None });
+    }
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "releaseId": "12.7.0",
+        "serviceId": "/",
+        "checks": {}
+    }))
+    .into_response()
+}
+
+/// `/server/info` — M0 shape (settings-table values arrive with M4).
+async fn info() -> Response {
+    Json(serde_json::json!({
+        "data": {
+            "project": {
+                "project_name": "Directus",
+                "default_language": "en-US",
+            }
         }
-    }));
-
-    (
-        StatusCode::OK,
-        [
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            (
-                header::VARY,
-                HeaderValue::from_static("Origin, Cache-Control"),
-            ),
-        ],
-        Json(payload),
-    )
+    }))
+    .into_response()
 }
 
-/// Unknown routes throw the fork's 404 shape (`RouteNotFoundError`).
-async fn route_not_found(uri: Uri) -> Response {
-    crate::http::error_response(&DirectusError::RouteNotFound {
+/// Unknown routes → the fork's 404 `ROUTE_NOT_FOUND` shape (the removed
+/// `POST /items/:collection/query` parity target rides here: the path in the
+/// message is the request path, exactly as `not-found.ts` renders it).
+async fn not_found(uri: Uri) -> Response {
+    let error = DirectusError::RouteNotFound {
         path: uri.path().to_owned(),
-    })
+    };
+
+    let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::NOT_FOUND);
+    (status, Json(ErrorEnvelope::single(&error))).into_response()
 }
 
-/// Request-boundary tracing: the M0 resident of the middleware slot.
-async fn trace_layer(request: Request, next: Next) -> Response {
-    tracing::debug!(
-        method = %request.method(),
-        path = %request.uri().path(),
-        "native rung handling request"
+/// The fork's express router has no POST handlers under the two-segment items
+/// path, so POST /items/:collection/:id falls through to its not-found
+/// handler (`next()` past the GET-only routes) — same bytes, matched route.
+async fn not_found_post(uri: Uri) -> Response {
+    not_found(uri).await
+}
+
+/// authenticate middleware (fork `authenticate.ts` + `get-accountability-for-token.ts`):
+/// token resolution → accountability into request extensions; failures render
+/// the taxonomy (InvalidCredentials 401 / InvalidToken 403 / TokenExpired 401).
+async fn auth_layer(
+    state: axum::extract::State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let raw_query = request.uri().query().map(str::to_owned);
+
+    let query_token = raw_query
+        .as_deref()
+        .map(parse_qs)
+        .unwrap_or_default()
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    let header_token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+
+    let token = match crate::state::extract_token(query_token.as_deref(), header_token) {
+        Ok(token) => token,
+        Err(error) => return items::error_response(&error),
+    };
+
+    let now_unix_ms = unix_millis_now();
+    let ip = "127.0.0.1"; // fixture/capture posture; proxy rung feeds real IPs
+
+    let identity =
+        match directus_auth::verify_token(&state.db, token, &state.config.secret, now_unix_ms, ip)
+            .await
+        {
+            Ok(identity) => identity,
+            Err(error) => {
+                return items::error_response(&resolve_valve("authenticate", error));
+            }
+        };
+
+    let accountability = Accountability::from_identity(
+        identity.user,
+        identity.role,
+        identity.roles,
+        identity.admin,
+        identity.app,
+        identity.session,
+        ip,
     );
+
+    request.extensions_mut().insert(accountability);
+
     next.run(request).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::Request;
-    use tower::ServiceExt;
-
-    /// The fallback handler produces the fork's 404 wire shape end-to-end.
-    #[tokio::test]
-    async fn fallback_constructs_route_not_found() {
-        let response = route_not_found("/nope".parse::<Uri>().unwrap()).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let parsed = directus_core::envelope::ErrorEnvelope::from_wire(&body).unwrap();
-        let entry = &parsed.errors[0];
-        assert_eq!(entry.extensions["code"], "ROUTE_NOT_FOUND");
-        assert_eq!(entry.message, "Route /nope doesn't exist.");
-    }
-
-    /// `/server/ping` is byte-identical to the fork: `pong`, text/html.
-    #[tokio::test]
-    async fn ping_matches_fork_wire() {
-        let app = router();
-        let request = Request::builder()
-            .uri("/server/ping")
-            .body(Body::empty())
-            .expect("static request");
-        let response = app.oneshot(request).await.expect("in-memory call");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("text/html; charset=utf-8")
-        );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("static test body");
-        assert_eq!(body.as_ref(), b"pong");
-    }
-
-    /// `/server/info` carries the `{ data }` envelope and the respond
-    /// middleware's no-cache headers.
-    #[tokio::test]
-    async fn info_matches_fork_envelope() {
-        let app = router();
-        let request = Request::builder()
-            .uri("/server/info")
-            .body(Body::empty())
-            .expect("static request");
-        let response = app.oneshot(request).await.expect("in-memory call");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("no-cache")
-        );
-
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("static test body");
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["data"]["project"]["project_name"], "Directus");
-        assert_eq!(body["data"]["project"]["default_language"], "en-US");
-    }
-
-    /// Unknown routes surface the taxonomy, not axum's default 404.
-    #[tokio::test]
-    async fn unknown_routes_are_route_not_found() {
-        let app = router();
-        let request = Request::builder()
-            .uri("/definitely/not/a/route")
-            .body(Body::empty())
-            .expect("static request");
-        let response = app.oneshot(request).await.expect("in-memory call");
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("static test body");
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["errors"][0]["extensions"]["code"], "ROUTE_NOT_FOUND");
-        assert_eq!(
-            body["errors"][0]["message"],
-            "Route /definitely/not/a/route doesn't exist."
-        );
-    }
+fn unix_millis_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
 }

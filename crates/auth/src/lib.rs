@@ -11,6 +11,19 @@
 //! the engine behind them will be the `daf-crypto` platform dependency (see
 //! docs/PLATFORM_INTEGRATION.md).
 
+//! Real auth flows (login/refresh/OAuth/2FA) live in the M4+ auth milestone;
+//! the engine behind them will be the `daf-crypto` platform dependency (see
+//! docs/PLATFORM_INTEGRATION.md). Token *verification* for the read engine is
+//! implemented in M1 (crate::verify): session/static token resolution with the
+//! fork's exact taxonomy errors, and HS256 access-token verification ported
+//! from `api/src/utils/jwt.ts` (crate::jwt).
+
+pub mod jwt;
+pub mod verify;
+
+pub use jwt::{TokenClaims, decode_claims, is_directus_jwt, sign_access_jwt, verify_access_jwt};
+pub use verify::{VerifiedIdentity, fetch_global_access, fetch_roles_tree, verify_token};
+
 use std::fmt;
 
 /// Bearer token: static system/API tokens, session access tokens, shares, or
