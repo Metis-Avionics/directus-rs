@@ -72,7 +72,6 @@ fn schema_lookup(collection: &str) -> std::collections::BTreeSet<String> {
     }
 }
 
-
 fn context() -> GateContext<'static> {
     GateContext {
         resolver: &BlogResolver,

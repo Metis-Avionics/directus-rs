@@ -8,7 +8,21 @@ license.workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
-thiserror = { workspace = true }
+serde = { workspace = true }
+directus-core = { workspace = true }
+directus-db = { workspace = true }
+directus-schema = { workspace = true }
+directus-permissions = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+proptest = { workspace = true }
+
+[features]
+# Heavier engine integration tests (fixture-DB reads, soak battery).
+loom-tests = []
 
 [lints]
 workspace = true
+

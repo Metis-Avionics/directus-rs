@@ -66,6 +66,10 @@ pub struct RegistryCollection {
     /// `active | archived` (fork: collectionMeta.status, system rows default active).
     pub status: String,
     pub fields: BTreeMap<String, RegistryField>,
+    /// Field names in physical/introspection order — wildcard `*` expansion
+    /// emits SELECT columns in this order (knex preserves column order; the
+    /// fork's overview object keeps it too).
+    pub field_order: Vec<String>,
 }
 
 impl RegistryCollection {
@@ -215,6 +219,7 @@ pub async fn build_schema(db: &Db) -> Result<RegistrySchema, DbError> {
 
         let collection = &table.name;
         let mut fields = BTreeMap::new();
+        let mut order = Vec::new();
 
         for column in &table.columns {
             let field_type = local_type(&column.data_type, None);
@@ -232,6 +237,8 @@ pub async fn build_schema(db: &Db) -> Result<RegistrySchema, DbError> {
                     searchable: true,
                 },
             );
+
+            order.push(column.name.clone());
         }
 
         collections.insert(
@@ -245,6 +252,7 @@ pub async fn build_schema(db: &Db) -> Result<RegistrySchema, DbError> {
                 accountability: "all".to_owned(),
                 status: "active".to_owned(),
                 fields,
+                field_order: order,
             },
         );
     }
@@ -288,6 +296,7 @@ pub async fn build_schema(db: &Db) -> Result<RegistrySchema, DbError> {
                         .unwrap_or_else(|| "all".to_owned()),
                     status: "active".to_owned(),
                     fields: BTreeMap::new(),
+                    field_order: Vec::new(),
                 },
             );
         }
@@ -424,6 +433,7 @@ mod tests {
             accountability: "all".into(),
             status: "active".into(),
             fields: BTreeMap::new(),
+            field_order: Vec::new(),
         };
         assert!(collection.is_active());
         collection.status = "archived".into();

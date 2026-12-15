@@ -1,0 +1,821 @@
+//! Engine facade: executes parsed queries against a dialect pool with a
+//! resolved registry schema (`run-ast` port subset — see lower/lower_selection
+//! module docs for scope).
+
+use crate::lower::{
+    RelationKind, aggregate_expression, build_where, collection_forbidden, db_error, invalid_query,
+    render_search_group, shaped_items,
+};
+use crate::lower_selection::{SelectionChild, parse_selection};
+use crate::params::{AggregateValue, ItemsQuery, QUERY_LIMIT_DEFAULT};
+use directus_core::error::DirectusError;
+use directus_db::Dialect;
+use directus_db::SqlDialect;
+use directus_db::{Db, RowMap, Sql};
+use directus_schema::{RegistryCollection, RegistrySchema};
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+
+/// Permission rows from the gate (non-admin): their filters merge into the
+/// query before execution (field masking M1 subset — the rows' `permissions`
+/// filter AND-jins with the query filter; per-row CASE/WHEN masking is the
+/// documented seam).
+#[derive(Clone)]
+pub struct Engine<'a> {
+    pub db: &'a Db,
+    pub schema: &'a RegistrySchema,
+    pub gate_rows: Vec<directus_permissions::policy::PermissionRow>,
+}
+
+impl Engine<'_> {
+    fn dialect(&self) -> Dialect {
+        self.db.dialect()
+    }
+
+    fn merged_permission_filter(&self) -> Option<Value> {
+        let mut merged: Option<Value> = None;
+
+        for row in &self.gate_rows {
+            let Some(filter) = &row.permissions else {
+                continue;
+            };
+            if filter.as_object().is_none_or(|map| map.is_empty()) {
+                continue;
+            }
+
+            merged = Some(match merged {
+                None => filter.clone(),
+                Some(existing) => serde_json::json!({ "_and": [existing, filter.clone()] }),
+            });
+        }
+
+        merged
+    }
+
+    /// `readByQuery` port — shaped items.
+    pub async fn read_by_query(
+        &self,
+        collection: &str,
+        query: &ItemsQuery,
+    ) -> Result<Vec<Value>, DirectusError> {
+        // Aggregate/group branch (fork: the aggregate||group code path).
+        let aggregate_present = query
+            .aggregate
+            .as_ref()
+            .is_some_and(|aggregate| !aggregate.is_empty());
+        let group_present = query.group.as_ref().is_some_and(|group| !group.is_empty());
+
+        if aggregate_present || group_present {
+            return self.run_aggregate(collection, query).await;
+        }
+
+        let Some(selection) = parse_selection(self.schema, collection, query)? else {
+            return Err(invalid_query("Aggregate query without selections"));
+        };
+
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+
+        let items = self
+            .read_by_query_selection(collection, meta, query, &selection)
+            .await?;
+
+        // Output shaping: JSON string parse + requested-key order.
+        Ok(self.shape_rows_selection(meta, items, &selection))
+    }
+
+    async fn read_by_query_selection(
+        &self,
+        collection: &str,
+        meta: &RegistryCollection,
+        query: &ItemsQuery,
+        selection: &crate::lower_selection::Selection,
+    ) -> Result<Vec<RowMap>, DirectusError> {
+        let rows = self
+            .run_root_with_children(
+                collection,
+                meta,
+                query,
+                &selection.leaves,
+                &selection.children,
+            )
+            .await?;
+
+        let mut items: Vec<RowMap> = rows;
+
+        for child in &selection.children {
+            self.merge_m2o_children(collection, child, &mut items)
+                .await?;
+        }
+
+        Ok(items)
+    }
+
+    /// `readOne` port: pk filter + row → single item; MISSING rows and
+    /// malformed keys raise the fork's plain `ForbiddenError` (privacy — capture:
+    /// `/items/blog_posts/99999` → 403 FORBIDDEN "You don't have permission to
+    /// access this.").
+    pub async fn read_one(
+        &self,
+        collection: &str,
+        key: &str,
+        query: &ItemsQuery,
+    ) -> Result<Value, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+
+        validate_key(meta, key)?;
+
+        let mut filtered = query.clone();
+        let key_filter = serde_json::json!({ meta.primary.clone(): { "_eq": key } });
+
+        filtered.filter = Some(match query.filter.clone() {
+            Some(existing) => serde_json::json!({ "_and": [ key_filter, existing ] }),
+            None => key_filter,
+        });
+
+        // readOne has no implicit limit cap.
+        filtered.limit = Some(-1);
+
+        let items = self.read_by_query(collection, &filtered).await?;
+
+        match items.into_iter().next() {
+            Some(item) => Ok(item),
+            None => Err(DirectusError::Forbidden { reason: None }),
+        }
+    }
+
+    pub async fn run_root_with_children(
+        &self,
+        collection: &str,
+        meta: &RegistryCollection,
+        query: &ItemsQuery,
+        leaves: &[crate::lower_selection::SelectionLeaf],
+        children: &[SelectionChild],
+    ) -> Result<Vec<RowMap>, DirectusError> {
+        let mut statement = crate::lower::Statement::new(self.dialect());
+
+        statement.set_from(collection);
+        statement.set_from(collection);
+
+        // Columns: requested scalar leaves (output keys), plus child FKs for
+        // batching (fork parseCurrentLevel injects required keys).
+        let mut selected: BTreeSet<String> = BTreeSet::new();
+
+        for leaf in leaves {
+            let Some(column) = meta.fields.get(&leaf.column) else {
+                return Err(invalid_query(format!("Unknown field \"{}\"", leaf.column)));
+            };
+            selected.insert(leaf.output.clone());
+            statement.select_column(collection, &column.field, Some(&leaf.output));
+        }
+
+        for child in children {
+            if meta.fields.contains_key(&child.field) && selected.insert(child.field.clone()) {
+                statement.select_column(collection, &child.field, Some(&child.field));
+            }
+        }
+
+        if statement_needs_pk_fallback(&selected, meta) {
+            statement.select_column(collection, &meta.primary, Some(&meta.primary));
+        }
+
+        if statement.columns_empty() {
+            return Err(invalid_query("Fields cannot be an empty string"));
+        }
+
+        // WHERE: base filter + gate permission filter (+ search group).
+        build_where(
+            &mut statement,
+            self.schema,
+            collection,
+            meta,
+            query.filter.as_ref(),
+            self.merged_permission_filter().as_ref(),
+        )?;
+
+        if let Some(search) = &query.search {
+            render_search_group(&mut statement, collection, meta, search)?;
+        }
+
+        // ORDER BY (fork sort; relational paths register their joins).
+        if let Some(sort_entries) = &query.sort {
+            for entry in sort_entries {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() || trimmed == "-" {
+                    return Err(invalid_query("\"sort\" entries cannot be empty"));
+                }
+
+                let (field, desc) = match trimmed.strip_prefix('-') {
+                    Some(field) if !field.is_empty() => (field, true),
+                    Some(_) => return Err(invalid_query("\"sort\" entries cannot be empty")),
+                    None => (trimmed, false),
+                };
+
+                let parts: Vec<String> = field.split('.').map(str::to_owned).collect();
+                let column = statement.column_for_path(self.schema, collection, &parts)?;
+                statement.order_by(column, desc);
+            }
+        }
+
+        // LIMIT/OFFSET: absent limit → QUERY_LIMIT_DEFAULT (fork get-db-query).
+        let limit = match query.limit {
+            Some(-1) => None,
+            Some(limit) => Some(limit),
+            None => Some(QUERY_LIMIT_DEFAULT),
+        };
+        let offset = query.effective_offset();
+        statement.limit_offset(limit, Some(offset));
+
+        let sql = statement.into_sql();
+
+        self.db.fetch_rows(&sql).await.map_err(db_error)
+    }
+
+    /// m2o child reads + merge (`mergeWithParentItems` shape). The fork runs
+    /// the child query **per parent** (nested collection node with the parent
+    /// FK filter), so deep sub-params inherit per-parent semantics naturally.
+    pub async fn merge_m2o_children(
+        &self,
+        _collection: &str,
+        child: &SelectionChild,
+        items: &mut [RowMap],
+    ) -> Result<(), DirectusError> {
+        let related_meta = self
+            .schema
+            .collection(&child.related_collection)
+            .ok_or_else(|| collection_forbidden(&child.related_collection))?;
+
+        let deep = &child.deep;
+        let child_sort = deep.get("sort").and_then(sort_entries_from_deep);
+
+        for row in items.iter_mut() {
+            let fk = row.get(&child.field).cloned().unwrap_or(Value::Null);
+
+            if fk.is_null() {
+                row.insert(child.field.clone(), Value::Null);
+                continue;
+            }
+
+            // Per-parent child SELECT: requested leaves + pk (stripped after
+            // indexing), deep filter + gate filter, LIMIT 1.
+            let mut select = crate::lower::Statement::new(self.dialect());
+            select.set_from(&child.related_collection);
+
+            let mut child_keys: Vec<String> = Vec::new();
+
+            for leaf in &child.children {
+                if let Some(column) = related_meta.fields.get(&leaf.column) {
+                    select.select_column(
+                        &child.related_collection,
+                        &column.field,
+                        Some(&leaf.output),
+                    );
+                    child_keys.push(leaf.output.clone());
+                }
+            }
+
+            // Inject the child primary key (temp column) for the single-record
+            // merge — removed from the output afterwards (fork: parseCurrentLevel
+            // required fields + removeTemporaryFields).
+            let pk_injected = child_keys.contains(&related_meta.primary);
+
+            if !pk_injected && let Some(pk_column) = related_meta.fields.get(&related_meta.primary)
+            {
+                select.select_column(
+                    &child.related_collection,
+                    &pk_column.field,
+                    Some(&related_meta.primary),
+                );
+            }
+
+            // WHERE: deep filter + gate rows + pk = fk
+            crate::lower::build_where(
+                &mut select,
+                self.schema,
+                &child.related_collection,
+                related_meta,
+                deep.get("filter"),
+                self.merged_permission_filter().as_ref(),
+            )?;
+
+            let mut pk_fragment = String::from('(');
+            pk_fragment.push_str(&crate::lower::Statement::qualified_for(
+                self.dialect(),
+                &child.related_collection,
+                &related_meta.primary,
+            ));
+            pk_fragment.push_str(" = ?)");
+            select.push_where_fragment(&pk_fragment, vec![fk.clone()]);
+
+            if let Some(sort_entries) = &child_sort {
+                for entry in sort_entries {
+                    let trimmed = entry.trim();
+                    let (field, desc) = match trimmed.strip_prefix('-') {
+                        Some(field) if !field.is_empty() => (field, true),
+                        Some(_) => continue,
+                        None => (trimmed, false),
+                    };
+                    let parts: Vec<String> = field.split('.').map(str::to_owned).collect();
+                    let column =
+                        select.column_for_path(self.schema, &child.related_collection, &parts)?;
+                    select.order_by(column, desc);
+                }
+            }
+
+            select.limit_offset(Some(1), Some(0));
+
+            let child_sql = select.into_sql();
+            let child_rows = self.db.fetch_rows(&child_sql).await.map_err(db_error)?;
+
+            let mut merged = match child_rows.into_iter().next() {
+                Some(child_row) => child_row,
+                None => {
+                    row.insert(child.field.clone(), Value::Null);
+                    continue;
+                }
+            };
+
+            // Strip the injected pk when it was not requested.
+            if !pk_injected {
+                merged.shift_remove(&related_meta.primary);
+            }
+
+            row.insert(child.field.clone(), Value::Object(merged));
+        }
+
+        Ok(())
+    }
+
+    /// Aggregate and/or group query (fork: aggregate||group code path).
+    async fn run_aggregate(
+        &self,
+        collection: &str,
+        query: &ItemsQuery,
+    ) -> Result<Vec<Value>, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+
+        let mut statement = crate::lower::Statement::new(self.dialect());
+        statement.set_from(collection);
+        statement.set_from(collection);
+        statement.skip_column_check();
+
+        let select_parts: &mut Vec<String> = &mut Vec::new();
+
+        if let Some(aggregate) = &query.aggregate {
+            for (operation, value) in aggregate {
+                match value {
+                    AggregateValue::InvalidObject(_) => {
+                        // Correct-aggregate parity: typed shape error. The
+                        // ReplicateForkBytes parity never reaches SQL — the
+                        // gate intercepts with the fork's crash bytes.
+                        return Err(invalid_query(format!(
+                            "Aggregate operation \"{operation}\" expects a field list"
+                        )));
+                    }
+                    AggregateValue::Fields(fields) => {
+                        for field in fields {
+                            select_parts.push(aggregate_expression(
+                                &mut statement,
+                                collection,
+                                operation,
+                                field,
+                                meta,
+                            )?);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(group) = &query.group {
+            for group_field in group {
+                let Some(column) = meta.fields.get(group_field) else {
+                    return Err(invalid_query(format!("Unknown field \"{group_field}\"")));
+                };
+                select_parts.push(group_column(statement.dialect(), collection, &column.field));
+            }
+        }
+
+        for part in select_parts.drain(..) {
+            statement.select_expression(part);
+        }
+
+        build_where(
+            &mut statement,
+            self.schema,
+            collection,
+            meta,
+            query.filter.as_ref(),
+            self.merged_permission_filter().as_ref(),
+        )?;
+
+        if let Some(group) = &query.group
+            && !group.is_empty()
+        {
+            let group_parts: Vec<String> = group
+                .iter()
+                .map(|field| group_column(statement.dialect(), collection, field))
+                .collect();
+            statement.group_by(group_parts);
+        }
+
+        let sql = statement.into_sql();
+        let rows = self.db.fetch_rows(&sql).await.map_err(db_error)?;
+
+        Ok(shaped_items(rows))
+    }
+
+    /// `MetaService.getMetaForQuery` port — ONLY `total_count`/`filter_count`.
+    pub async fn meta_counts(
+        &self,
+        collection: &str,
+        query: &ItemsQuery,
+    ) -> Result<Map<String, Value>, DirectusError> {
+        let Some(meta) = self.schema.collection(collection) else {
+            return Err(collection_forbidden(collection));
+        };
+
+        let mut counts = Map::new();
+
+        if let Some(requested) = &query.meta {
+            for key in requested {
+                match key.as_str() {
+                    "total_count" => {
+                        let count = self.filter_count(collection, meta, None).await?;
+                        counts.insert("total_count".into(), Value::Number(count.into()));
+                    }
+                    "filter_count" => {
+                        let count = self
+                            .filter_count(collection, meta, query.filter.as_ref())
+                            .await?;
+                        counts.insert("filter_count".into(), Value::Number(count.into()));
+                    }
+                    _ => unreachable!("meta validated upstream"),
+                }
+            }
+        }
+
+        Ok(counts)
+    }
+
+    async fn filter_count(
+        &self,
+        collection: &str,
+        meta: &RegistryCollection,
+        filter: Option<&Value>,
+    ) -> Result<i64, DirectusError> {
+        let mut statement = crate::lower::Statement::new(self.dialect());
+        statement.set_from(collection);
+        statement.set_from(collection);
+        statement.skip_column_check();
+
+        // Relational filter paths count DISTINCT primary keys (fork hasJoins).
+        let relational = filter.map(flatten_has_relation).unwrap_or(false);
+
+        let count_expression = if relational {
+            format!(
+                "COUNT(DISTINCT {}) AS {}",
+                qualified_pk(statement.dialect(), collection, &meta.primary),
+                statement.dialect().quote_identifier("count"),
+            )
+        } else {
+            format!(
+                "COUNT(*) AS {}",
+                statement.dialect().quote_identifier("count")
+            )
+        };
+
+        statement.select_expression(count_expression);
+
+        if relational && let Some(value) = filter {
+            // register the joins for the relational paths
+            for path in crate::params::flatten_filter(value) {
+                if path.len() > 1 {
+                    statement.column_for_path(self.schema, collection, &path)?;
+                }
+            }
+        }
+
+        build_where(
+            &mut statement,
+            self.schema,
+            collection,
+            meta,
+            filter,
+            self.merged_permission_filter().as_ref(),
+        )?;
+
+        let sql = statement.into_sql();
+        let rows = self.db.fetch_rows(&sql).await.map_err(db_error)?;
+
+        let count = rows
+            .first()
+            .and_then(|row| row.get("count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+
+        Ok(count)
+    }
+
+    /// Minimal create path (`createOne` returning the fork's node shape).
+    pub async fn create_one(
+        &self,
+        collection: &str,
+        payload: &Value,
+    ) -> Result<Value, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+
+        let Value::Object(fields) = payload else {
+            return Err(DirectusError::InvalidPayload {
+                reason: "No data was provided".into(),
+            });
+        };
+
+        if fields.is_empty() {
+            return Err(DirectusError::InvalidPayload {
+                reason: "No fields were provided".into(),
+            });
+        }
+
+        let mut insert = Sql::empty();
+        let mut columns = String::new();
+        let mut placeholders = String::new();
+        let mut bind_values: Vec<Value> = Vec::new();
+
+        insert.push_raw("INSERT INTO ");
+        insert.push_raw(&self.dialect().quote_identifier(collection));
+        insert.push_raw(" (");
+
+        for (field, value) in fields {
+            let Some(column) = meta.fields.get(field) else {
+                return Err(DirectusError::Forbidden {
+                    reason: Some(format!(
+                        "You don't have permission to access field \"{field}\" in collection \"{collection}\" or it does not exist. Queried in root."
+                    )),
+                });
+            };
+
+            if !columns.is_empty() {
+                columns.push_str(", ");
+                placeholders.push_str(", ");
+            }
+
+            columns.push_str(&self.dialect().quote_identifier(&column.field));
+            placeholders.push('?');
+            bind_values.push(cast_write_value(column, value));
+        }
+
+        insert.push_raw(&columns);
+        insert.push_raw(") VALUES (");
+        insert.push_raw(&placeholders);
+        insert.push_raw(")");
+
+        // Binds ride the fragment (marker order), never inline text.
+        insert.binds = bind_values;
+
+        self.db
+            .execute_in_transaction(&[insert])
+            .await
+            .map_err(db_error)?;
+
+        // Read-back: the created row (fork: readByQuery on the new key);
+        // LAST insertion trick reads the created node for the fixture shape.
+        let mut select = Sql::empty();
+        select.push_raw("SELECT * FROM ");
+        select.push_raw(&self.dialect().quote_identifier(collection));
+        select.push_raw(" ORDER BY ");
+        select.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        select.push_raw(" DESC LIMIT 1");
+
+        let rows = self.db.fetch_rows(&select).await.map_err(db_error)?;
+
+        // json shaping on the created row
+        let mut row = rows.into_iter().next().unwrap_or_default();
+        for (key, value) in row.iter_mut() {
+            if let Some(field) = meta.fields.get(key) {
+                crate::lower::shape_payload_value(Some(field), value);
+            }
+        }
+
+        Ok(Value::Object(row))
+    }
+
+    /// Shaping with the selection's requested-key order (`*.*` capture:
+    /// relational child keys come before scalars) + JSON string parse.
+    pub fn shape_rows_selection(
+        &self,
+        meta: &RegistryCollection,
+        rows: Vec<RowMap>,
+        selection: &crate::lower_selection::Selection,
+    ) -> Vec<Value> {
+        let _ = &mut shape_rows_public_marker();
+
+        rows.into_iter()
+            .map(|row| {
+                let mut object = Map::new();
+
+                for entry in &selection.order {
+                    match entry {
+                        crate::lower_selection::SelectionOrder::Leaf(index) => {
+                            let Some(leaf) = selection.leaves.get(*index) else {
+                                continue;
+                            };
+
+                            let mut value = row.get(&leaf.output).cloned().unwrap_or(Value::Null);
+
+                            if let Some(field) = meta.fields.get(&leaf.column) {
+                                crate::lower::shape_payload_value(Some(field), &mut value);
+                            }
+
+                            object.insert(leaf.output.clone(), value);
+                        }
+                        crate::lower_selection::SelectionOrder::Child(index) => {
+                            let Some(child) = selection.children.get(*index) else {
+                                continue;
+                            };
+
+                            let mut value = row.get(&child.field).cloned().unwrap_or(Value::Null);
+
+                            // JSON parse on child scalars (child objects keep
+                            // their SELECT order).
+                            if let Value::Object(child_object) = &mut value {
+                                for (key, value) in child_object.iter_mut() {
+                                    if let Some(field) = lookup_child_field(
+                                        &child.related_collection,
+                                        key,
+                                        self.schema,
+                                    ) {
+                                        crate::lower::shape_payload_value(Some(field), value);
+                                    }
+                                }
+                            }
+
+                            object.insert(child.field.clone(), value);
+                        }
+                    }
+                }
+
+                Value::Object(object)
+            })
+            .collect()
+    }
+
+    /// Row-level shape without a selection (create read-back: table order).
+    pub fn shape_rows(
+        &self,
+        collection: &str,
+        meta: &RegistryCollection,
+        rows: Vec<RowMap>,
+    ) -> Vec<Value> {
+        let _ = collection;
+
+        rows.into_iter()
+            .map(|row| {
+                let mut object = Map::new();
+
+                // JSON-typed columns parse from strings (fork payload cast).
+                for key in meta.field_order.iter().chain(row.keys()) {
+                    if let Some(mut value) = row.get(key).cloned() {
+                        if let Some(field) = meta.fields.get(key) {
+                            crate::lower::shape_payload_value(Some(field), &mut value);
+                        }
+                        object.insert(key.clone(), value);
+                    }
+                }
+
+                shaped_item_from_map(object)
+            })
+            .collect()
+    }
+}
+
+fn shape_rows_public_marker() {}
+
+fn lookup_child_field<'a>(
+    related_collection: &'a str,
+    key: &str,
+    schema: &'a RegistrySchema,
+) -> Option<&'a directus_schema::RegistryField> {
+    schema
+        .collection(related_collection)
+        .and_then(|collection| collection.fields.get(key))
+}
+
+/// `mergeWithParentItems` output key order — plain row keys first, then the
+/// nested `->` groups (aggregate alias nesting), then relational merges.
+fn shaped_item_from_map(object: Map<String, Value>) -> Value {
+    // Aggregate alias groups: `a->b` keys nest at response time.
+    let mut plain = Map::new();
+    let mut nested: Map<String, Value> = Map::new();
+
+    for (key, value) in object {
+        if key.contains("->") {
+            let mut parts = key.splitn(2, "->");
+            let group = parts.next().unwrap_or("").to_owned();
+            let rest = parts.next().unwrap_or("").to_owned();
+
+            let group_entry = nested
+                .entry(group)
+                .or_insert_with(|| Value::Object(Map::new()));
+
+            if let Value::Object(group_map) = group_entry {
+                group_map.insert(rest, value);
+            }
+        } else {
+            plain.insert(key, value);
+        }
+    }
+
+    for (group_key, group_value) in nested {
+        plain.insert(group_key, group_value);
+    }
+
+    Value::Object(plain)
+}
+
+fn group_column(dialect: Dialect, collection: &str, field: &str) -> String {
+    crate::lower::Statement::qualified_for(dialect, collection, field)
+}
+
+fn qualified_pk(dialect: Dialect, collection: &str, primary: &str) -> String {
+    crate::lower::Statement::qualified_for(dialect, collection, primary)
+}
+
+fn flatten_has_relation(value: &Value) -> bool {
+    crate::params::flatten_filter(value)
+        .iter()
+        .any(|path| path.len() > 1)
+}
+
+fn statement_needs_pk_fallback(selected: &BTreeSet<String>, _meta: &RegistryCollection) -> bool {
+    selected.is_empty()
+}
+
+fn cast_write_value(column: &directus_schema::RegistryField, value: &Value) -> Value {
+    match value {
+        Value::Number(_) | Value::Bool(_) | Value::String(_) | Value::Null => value.clone(),
+        Value::Array(_) | Value::Object(_) => match column.r#type.as_str() {
+            "json" => value.clone(),
+            _ => Value::String(value.to_string()),
+        },
+    }
+}
+
+/// `validateKeys` port: integer PKs reject non-integer keys with the fork's
+/// plain ForbiddenError (capture: `/items/blog_posts/notanumber` → 403).
+fn validate_key(meta: &RegistryCollection, key: &str) -> Result<(), DirectusError> {
+    if let Some(error) = validate_key_internal(meta, key) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_key_internal(meta: &RegistryCollection, key: &str) -> Option<DirectusError> {
+    let pk_type = meta
+        .fields
+        .get(&meta.primary)
+        .map(|field| field.r#type.clone());
+
+    match pk_type.as_deref() {
+        Some("integer") | Some("bigInteger") => {
+            if key.parse::<i64>().is_err() {
+                return Some(DirectusError::Forbidden { reason: None });
+            }
+        }
+        Some("uuid") if (key.len() != 36 || key.chars().filter(|ch| *ch == '-').count() != 4) => {
+            return Some(DirectusError::Forbidden { reason: None });
+        }
+        _ => {}
+    }
+
+    None
+}
+
+fn sort_entries_from_deep(value: &Value) -> Option<Vec<String>> {
+    let raw = value.as_str()?;
+
+    Some(
+        raw.split(',')
+            .filter(|part| !part.trim().is_empty())
+            .map(|part| part.trim().to_owned())
+            .collect(),
+    )
+}
+
+// `resolve_relation` re-export shim for engine-level joins
+#[allow(unused_imports)]
+use crate::lower::Statement as LowerStatement;
+
+#[allow(unused)]
+fn _unused(_: RelationKind) {}
