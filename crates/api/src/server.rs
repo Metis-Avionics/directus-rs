@@ -27,8 +27,11 @@
 //!   feature docs in Cargo.toml).
 
 use crate::auth;
+use crate::collections;
 use crate::items;
 use crate::ladder::resolve_valve;
+use crate::permissions;
+use crate::relations;
 use crate::state::AppState;
 use axum::extract::Request;
 use axum::http::header;
@@ -65,6 +68,16 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/login", post(auth::login))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
+        // ── the schema-apply rung (fork `app.use('/collections',
+        // collectionsRouter)` etc.): the application path POST /collections,
+        // /relations, /permissions (+ /policies) — real DDL + meta writes in
+        // the fork's single-request transaction scopes. The GET/update/delete
+        // surfaces arrive with the schema-management read rung; GETs fall to
+        // the ROUTE_NOT_FOUND fallback (recorded in CONTRACT).
+        .route("/collections", post(collections::create))
+        .route("/relations", post(relations::create))
+        .route("/permissions", post(permissions::create))
+        .route("/policies", post(permissions::create_policy))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
         .with_state(state.clone());

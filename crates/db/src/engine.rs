@@ -271,6 +271,51 @@ enum TxInner<'a> {
 }
 
 impl Transaction<'_> {
+    /// Read rows inside the open scope (the sqlite rebuild's `sqlite_master`
+    /// reads and the post-copy `foreign_key_check` probe run against the same
+    /// connection the rebuild statements ride).
+    pub async fn fetch_rows(&mut self, sql: &crate::Sql) -> Result<Vec<RowMap>, DbError> {
+        match &mut self.inner {
+            TxInner::Postgres(tx) => {
+                let text = sql.resolve(|i| format!("${i}"));
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
+                query = bind_all!(query, &sql.binds);
+                let rows = query
+                    .fetch_all(&mut **tx.as_mut().expect("transaction still open"))
+                    .await?;
+                rows.iter().map(postgres_row).collect()
+            }
+            TxInner::MySql(tx) => {
+                let text = sql.resolve(|_| "?".to_string());
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
+                query = bind_all!(query, &sql.binds);
+                let rows = query
+                    .fetch_all(&mut **tx.as_mut().expect("transaction still open"))
+                    .await?;
+                rows.iter().map(mysql_row).collect()
+            }
+            TxInner::Sqlite(tx) => {
+                let text = sql.resolve(|_| "?".to_string());
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
+                query = bind_all!(query, &sql.binds);
+                let rows = query
+                    .fetch_all(&mut **tx.as_mut().expect("transaction still open"))
+                    .await?;
+                rows.iter().map(sqlite_row).collect()
+            }
+            #[cfg(feature = "mssql")]
+            TxInner::MsSql(tx) => {
+                let text = sql.resolve(|_| "?".to_string());
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
+                query = bind_all!(query, &sql.binds);
+                let rows = query
+                    .fetch_all(&mut **tx.as_mut().expect("transaction still open"))
+                    .await?;
+                rows.iter().map(mssql_row).collect()
+            }
+        }
+    }
+
     /// Execute one fragment inside the scope.
     pub async fn execute(&mut self, sql: &crate::Sql) -> Result<(), DbError> {
         match &mut self.inner {

@@ -6,12 +6,22 @@
 //! engine. `POST /items/:collection/query` stays unrouted (fork removed it →
 //! `ROUTE_NOT_FOUND` parity). Valve: handler NotImplemented degrades loudly to
 //! SERVICE_UNAVAILABLE (no fallback rung wired inside this process).
+//!
+//! The schema-apply rung routes the fork's schema-management write slice:
+//! `POST /collections` + `/relations` + `/permissions` (+ `/policies`, the
+//! same items-create shape the fork's PoliciesService serves) — the DDL and
+//! meta-row writes `collections.rs`/`relations.rs`/`permissions.rs` own, and
+//! the db crate's DDL emitter mirrors.
 
 mod auth;
+pub mod collections;
 pub mod http;
 pub mod items;
 pub mod ladder;
+pub mod permissions;
+pub mod relations;
 pub mod server;
 pub mod state;
+pub mod translate;
 
 pub use server::router;

@@ -16,10 +16,16 @@
 //! will live behind a [`SqlDialect`] implementation per engine, keeping the
 //! read/write engine dialect-abstract.
 
+pub mod ddl;
 mod engine;
 mod fragment;
 mod helpers;
 
+pub use ddl::{
+    CreateTablePlan, DdlColumn, DdlType, ForeignKeyPlan, IndexKind, add_foreign_key_statement,
+    create_table_sql, get_simple_hash, index_name, quote_ddl_identifier, quote_ddl_literal,
+    sqlite_rebuild_foreign_key_statements,
+};
 pub use engine::{Db, DbError, RowMap, Transaction};
 pub use fragment::{Sql, cast_suffix};
 pub use helpers::{

@@ -14,6 +14,7 @@
 //! Platform integrations (theSix / daf-six / daf-crypto / daf-agents) are
 //! deliberately **not** wired here yet; see `docs/PLATFORM_INTEGRATION.md`.
 
+pub mod collection;
 pub mod envelope;
 pub mod error;
 

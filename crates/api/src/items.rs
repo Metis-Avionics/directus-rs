@@ -394,8 +394,8 @@ fn has_invalid_aggregate(query: &ItemsQuery) -> bool {
     })
 }
 
-struct RegistryResolver<'a> {
-    schema: &'a directus_schema::RegistrySchema,
+pub(crate) struct RegistryResolver<'a> {
+    pub(crate) schema: &'a directus_schema::RegistrySchema,
 }
 
 impl RelationResolver for RegistryResolver<'_> {
