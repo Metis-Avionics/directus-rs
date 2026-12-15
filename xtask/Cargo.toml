@@ -7,5 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+# living.toml policy gate (Rust port of the program's xtask_validate.py).
+toml.workspace = true
+
 [lints]
 workspace = true
