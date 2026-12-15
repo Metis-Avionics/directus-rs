@@ -1,0 +1,37 @@
+{
+  "schema": "mitred.findings/v1",
+  "generated_at": "2026-12-14T12:00:00Z",
+  "tool": "nuclei",
+  "scan_kind": "passive",
+  "target_ref": "http://127.0.0.1:8057",
+  "scan_meta": {
+    "note": "synthetic fixture — the nuclei shape with every optional ontology key populated (cwe/capec/attack/template)",
+    "nuclei_version": "3.11.1",
+    "templates_commit": "c57c4bb23c52adb11b48acdd986c830d02aca771",
+    "synthetic": "true"
+  },
+  "observations": [
+    {
+      "id": "nuclei-cve-2021-3413",
+      "title": "Command injection via parameter parsing",
+      "tool_id": "CVE-2021-3413",
+      "severity": "high",
+      "confidence": "high",
+      "cwe_id": "CWE-78",
+      "capec_id": "CAPEC-248",
+      "attack_ids": ["T1059"],
+      "template_id": "CVE-2021-3413",
+      "request_excerpt": "matched-at: http://127.0.0.1:8057/items/blog_posts curl: curl -X GET 'http://127.0.0.1:8057/items/blog_posts?probe=1'",
+      "remediation_ref": "upgrade the synthetic component (fixture note)"
+    },
+    {
+      "id": "nuclei-exposed-env-file",
+      "title": "Exposed .env file",
+      "tool_id": "exposed-env-file",
+      "severity": "low",
+      "confidence": "high",
+      "template_id": "exposed-env-file",
+      "request_excerpt": "matched-at: http://127.0.0.1:8057/.env curl: curl 'http://127.0.0.1:8057/.env'"
+    }
+  ]
+}

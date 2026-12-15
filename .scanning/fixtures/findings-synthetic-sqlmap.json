@@ -1,0 +1,23 @@
+{
+  "schema": "mitred.findings/v1",
+  "generated_at": "2026-12-14T12:00:00Z",
+  "tool": "sqlmap",
+  "scan_kind": "active",
+  "target_ref": "http://127.0.0.1:8057",
+  "scan_meta": {
+    "note": "synthetic fixture — the sqlmap shape: confirmed injection class floors at high per the documented policy mapping",
+    "sqlmap_version": "1.10.12",
+    "synthetic": "true"
+  },
+  "observations": [
+    {
+      "id": "sqlmap-boolean-blind-title",
+      "title": "AND boolean-based blind - WHERE or HAVING clause (synthetic fixture)",
+      "tool_id": "boolean-blind",
+      "severity": "high",
+      "confidence": "high",
+      "cwe_id": "CWE-89",
+      "request_excerpt": "target: http://127.0.0.1:8057/items/blog_posts?filter%5Btitle%5D%5B_eq%5D=parity%20alpha parameter: title (GET) payload: filter[title][_eq]=parity alpha' AND 1=1 AND 'x'='x"
+    }
+  ]
+}

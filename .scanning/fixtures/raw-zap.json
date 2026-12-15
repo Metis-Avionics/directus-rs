@@ -1,0 +1,80 @@
+{
+  "@version": "2.17.0",
+  "@generated": "Sat, 14 Dec 2026 10:00:00 +0000",
+  "site": [
+    {
+      "@name": "http://127.0.0.1:8057",
+      "@host": "127.0.0.1",
+      "@port": "8057",
+      "@ssl": "false",
+      "alerts": [
+        {
+          "pluginid": "40018",
+          "name": "SQL Injection",
+          "riskcode": "3",
+          "confidence": "2",
+          "riskdesc": "High (3)",
+          "desc": "<p>Synthetic fixture input for the normalizer selftest.</p>",
+          "solution": "<p>Synthetic fixture input for the normalizer selftest.</p>",
+          "cweid": "89",
+          "wascid": "19",
+          "alertRef": "40018",
+          "count": "1",
+          "instances": [
+            {
+              "uri": "http://127.0.0.1:8057/items/blog_posts",
+              "method": "GET",
+              "param": "title",
+              "attack": "a' b'c",
+              "evidence": "synthetic evidence string"
+            }
+          ]
+        },
+        {
+          "pluginid": "10015",
+          "name": "Incomplete or no cache-set and no-cache pragma header in HTTP response",
+          "riskcode": "1",
+          "confidence": "Low",
+          "riskdesc": "Low (1)",
+          "desc": "<p>Synthetic fixture input for the normalizer selftest.</p>",
+          "solution": "<p>Synthetic fixture input for the normalizer selftest.</p>",
+          "cweid": "",
+          "wascid": "13",
+          "alertRef": "10015",
+          "count": "2",
+          "instances": [
+            {
+              "uri": "http://127.0.0.1:8057/server/ping",
+              "method": "GET",
+              "param": "Cache-Control",
+              "attack": "",
+              "evidence": ""
+            }
+          ]
+        },
+        {
+          "pluginid": "10202",
+          "name": "Anti-CSRF Tokens Check",
+          "riskcode": "3",
+          "confidence": "1",
+          "riskdesc": "High (3)",
+          "desc": "<p>Synthetic fixture input for the normalizer selftest.</p>",
+          "solution": "",
+          "cweid": "352",
+          "wascid": "",
+          "alertRef": "10202",
+          "count": "0",
+          "instances": [
+            {
+              "uri": "http://127.0.0.1:8057/items/blog_posts",
+              "method": "POST",
+              "param": "body",
+              "attack": "{}",
+              "evidence": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

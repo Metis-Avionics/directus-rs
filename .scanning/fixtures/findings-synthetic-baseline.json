@@ -1,0 +1,30 @@
+{
+  "schema": "mitred.findings/v1",
+  "generated_at": "2026-12-14T12:00:00Z",
+  "tool": "zap",
+  "scan_kind": "active",
+  "target_ref": "http://127.0.0.1:8057",
+  "scan_meta": {
+    "note": "the accepted noise floor fixture for the baseline_diff selftest — fingerprints the two triaged observations of findings-synthetic-zap.json (zap-40018, zap-10015) but NOT the new zap-10202",
+    "synthetic": "true"
+  },
+  "observations": [
+    {
+      "id": "zap-40018",
+      "title": "SQL Injection",
+      "tool_id": "40018",
+      "severity": "high",
+      "confidence": "medium",
+      "cwe_id": "CWE-89",
+      "request_excerpt": "http://127.0.0.1:8057/items/blog_posts GET title"
+    },
+    {
+      "id": "zap-10015",
+      "title": "Incomplete or no cache-set and no-cache pragma header in HTTP response",
+      "tool_id": "10015",
+      "severity": "low",
+      "confidence": "low",
+      "request_excerpt": "http://127.0.0.1:8057/server/ping GET Cache-Control"
+    }
+  ]
+}
