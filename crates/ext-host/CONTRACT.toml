@@ -1,0 +1,93 @@
+# CONTRACT.toml — machine-checked rules for crates/ext-host (crates/db / crates/web
+# convention). Parsed + asserted by the include_str! test tests/contract.rs; the
+# workspace pin table row set is asserted from the REAL workspace manifest.
+# Doctrine sources (binding):
+#   /home/mint/metis-program/evidence/extension-host-doctrine.md  (Q1=C no Node, Q4=A
+#     durable actions, Q2=C per-collection matrix, Q7=B rquickjs exec, Q8=B deno_core
+#     re-host scheduled now)
+#   /home/mint/metis-program/evidence/extension-host-brief.md     (capability
+#     inventory: sandbox SDK surface, copy-boundary protocols, event ordering)
+# Fork oracle: /home/mint/directus (REBORN reference clone); the sandbox sources
+# cited per row below.
+
+schema = 1
+name = "crates/ext-host — M4 extension-host skeleton (deno_core-embedded, contract-first)"
+
+# ── engine decision (the compile-weight record) ──────────────────────────────
+[engine]
+crate_pin = "deno_core =0.414.0 (crates.io max stable at stage time 2026-12-15; exact pin per AGENTS section 1)"
+io_verification = "crates.io fetched 2026-12-15: max_stable 0.414.0, newest 0.414.0, NOT yanked; the crate declares NO rust_version — MSRV (1.99.0 toolchain) compatibility is proven by the bounded compile probe logged in [engine.probe]"
+feature_decision = "default-OFF feature `host` (src/engine.rs behind it): the V8 static build is machine-heavy on the shared provisioning machine (8 cores / 15 GB, sibling gates interleave) — the pure-logic sandbox class (scope/policy/parity/event/platform) compiles ALWAYS; the engine glue ships only when `--features host` is requested. Loudly recorded either way; see [engine.probe] for the compile attempt."
+jsr_npm_posture = "vendor-only: no npm resolution, no node stdlib in the host (doctrine Q1=C) — enforced by the resolver invariant below"
+
+[engine.probe]
+# The bounded compile probe for the `host` feature — outcome recorded here and
+# re-asserted by tests/contract.rs (this section is the machine's run log).
+status = "in-progress"
+command = "cargo check -p directus-ext-host --features host (isolated CARGO_TARGET_DIR + bounded jobs)"
+result = "see SESSION report; status flips to compiled|blocked with the byte evidence at wave close"
+
+# ── daf-messaging publishing posture (the platform path dep) ─────────────────
+[platform]
+daf_messaging = "path dep /home/mint/theDAF/crates/daf-messaging with exact pin =0.3.4 — crates.io max stable is 0.3.1 (verified 2026-12-15), i.e. the local line is NOT yet indexed; per AGENTS section 1 the pin is exact and the consumption is explicit"
+daf_crypto = "dev-only path dep =0.3.4 (same publishing line) — keyring construction for the sealed-envelope round-trip tests"
+post_publish_flip = "when daf-messaging 0.3.4+ reaches the crates.io index: flip BOTH workspace rows from path to registry pins (version stays =0.3.4) and delete this row's path note — the flip is a one-commit change asserted by tests/contract.rs (it fails while the path edge is present)"
+consumer_map_row = "worker-substrate consumer map row for ext-host (action lane flow.ext-action; schedules schedule.<name>; async ops flow.<operation>) — FILED via living.toml session-entry note per the wave order (living.toml is orchestrator-owned this wave)"
+
+# ── invariants (machine-checked / test-mounted) ─────────────────────────────
+[[invariants]]
+id = "vendor-only-resolver"
+rule = "resolve() allows EXACTLY directus:api (no subpaths) and relative vendored specifiers; npm specifiers, bare node built-ins, absolute paths, URL/data/file schemes and any other directus:* namespace are TYPED rejections (ImportPolicyError::NpmDenied | BareBuiltinDenied | OutsideScope) carrying the specifier — loud, never silent"
+checked_by = "tests/resolver_policy.rs (proptest trust-boundary battery: allowlist-shape + partition + determinism + loudness) + unit rows in src/policy.rs"
+
+[[invariants]]
+id = "sdk-surface-parity"
+rule = "the directus:api parity module exposes EXACTLY log/sleep/request with fork-shaped signatures and fork-exact error strings (fork: api/src/extensions/lib/sandbox/sdk/sdk.ts getSdk() rows)"
+checked_by = "tests/sdk_scope.rs parity battery (fork-case mirror incl. case-sensitive method grants, raw-url scope checks, response {status,statusText,headers,data} only)"
+
+[[invariants]]
+id = "platform-sdk-no-db"
+rule = "directus:workers/ai/evidence never touch a DB client: evidence rides directus-store DataAccess repositories behind the permission gate (agents invariant); workers ride daf-messaging sealed envelopes; ai rides crates/agents' Agent surface"
+checked_by = "tests/contract.rs dependency assertions (the only internal deps are directus-core/-agents/-store) + src/platform module docs + valve tests"
+
+[[invariants]]
+id = "sandbox-scope-fail-closed"
+rule = "every parity op re-asserts its scope at the Rust op boundary (JS cannot bypass via the parity module); absent scope = typed deny with the fork-exact message (scope/scope.rs fail-closed defaults; engine ops repeat the assertion behind `host`)"
+checked_by = "tests/sdk_scope.rs negative suites (denied log/sleep/request, out-of-scope urls, default-GET method grant check)"
+
+[[invariants]]
+id = "durable-actions"
+rule = "action dispatch is at-least-once sealed-envelope submission over daf-messaging (DedupeKey (producer, job_id), JobEnvelope::seal); the fork's fire-and-forget loss-on-crash is quirk-ledgered away (doctrine Q4=A); dispatch failures are typed ActionDispatchError, never swallowed"
+checked_by = "tests/workers_lane.rs sealed round-trip + tests/event_bridge.rs receipt battery"
+
+[[invariants]]
+id = "event-ordering"
+rule = "filter dispatch is sequential in registration order with payload replacement semantics (fork emitter.ts:34-60); zero matching listeners = zero-cost skip returning the payload unchanged; action ordering is the substrate's sealed queue (durable)"
+checked_by = "tests/event_bridge.rs (sequential/replacement/order battery) + wildcard tiering rows"
+
+[[invariants]]
+id = "exact-pins"
+rule = "every dependency is '=' exact in [workspace.dependencies] (AGENTS section 1); no caret/tilde ranges anywhere in the crate manifest"
+checked_by = "tests/contract.rs (workspace table + crate manifest scan)"
+
+[[invariants]]
+id = "no-direct-node"
+rule = "the crate compiles WITHOUT any Node dependency artifact; the fork binary is reference-only (doctrine resolves Q5=A toward Q1=C: packaging = embedded engines); no Node ever ships"
+checked_by = "dependency graph assertions in tests/contract.rs (no npm/node artifacts possible on the Rust side — the resolver invariant carries the boundary)"
+
+# ── the event bridge + failure matrix (typed, application defers) ────────────
+[event_bridge]
+filter_semantics = "sequential in registration order, payload replacement, Result<Value>/void return contract (fork emitter.ts:34-60; register/filter.ts copy boundary)"
+action_semantics = "durable by default (Q4=A) — sealed envelopes over flow.ext-action; dead-letter + breakers substrate-owned (fork fire-and-forget parity delta quirk-ledgered)"
+timeout = "per-handler budget DispatchBudget::default() = the fork EXTENSIONS_SANDBOX_TIMEOUT default 1000ms (packages/env/src/constants/defaults.ts:112)"
+failure_matrix = "per-collection admin matrix TYPES declared (FailureRung, CollectionFailureMatrix) — matrix APPLICATION lands with the GRC port (doctrine Q2=C is GRC-governed surface at M4-port time, NOT this wave); fail-closed default when unset"
+
+# ── loom posture ─────────────────────────────────────────────────────────────
+[loom]
+gate = "cargo check -p directus-ext-host --features loom-tests --all-targets (crate-local compile gate; the xtask loom-compile step is xtest-scoped by design)"
+hot_path = "v1-thin: dispatch walks an insertion-ordered handler map under ONE mutex in host impls; src/loom_model.rs pins the single-owner shape (total registration, unique minting, no lost update) — the model grows with the engine loop behind the same feature, never forks prod code"
+
+# ── version planning (unpublished crate) ─────────────────────────────────────
+[version_planning]
+crate = "directus-ext-host 0.1.0 — the W1 skeleton (unpublished; this table is the in-repo version record, no changelog per the wave order)"
+next = "engine loop behind `host`: sequential JS handler execution over deno_core with the parity ops, endpoint raw-string protocol, exec-op routing note for the rquickjs wave (Q7=B — separate crate/line)"

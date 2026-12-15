@@ -1,0 +1,258 @@
+//! The ext-host contract battery — machine checks over the embedded bytes
+//! (the crates/web tests/contract.rs pattern). Drift between CONTRACT.toml,
+//! the crate manifest and the workspace pin table fails THE GATE, never a
+//! client.
+
+use directus_ext_host::contract::{CONTRACT_TOML, CRATE_MANIFEST, WORKSPACE_MANIFEST};
+
+/// Parse CONTRACT.toml as a plain table (typed parses would duplicate the
+/// row set; the test asserts the rows that gate the invariants).
+fn contract() -> toml::Table {
+    toml::from_str(CONTRACT_TOML).expect("CONTRACT.toml parses as TOML")
+}
+
+fn crate_manifest() -> toml::Table {
+    toml::from_str(CRATE_MANIFEST).expect("crate Cargo.toml parses as TOML")
+}
+
+fn workspace_manifest() -> toml::Table {
+    toml::from_str(WORKSPACE_MANIFEST).expect("workspace Cargo.toml parses as TOML")
+}
+
+/// deno_core pin exactness: contract row, workspace table and crate edge
+/// agree — the optional dep edge is real (`optional = true`), pinned exact.
+#[test]
+fn deno_core_pin_and_optional_edge_agree() {
+    let contract = contract();
+    let engine_pin = contract["engine"]["crate_pin"]
+        .as_str()
+        .expect("engine pin");
+    assert!(
+        engine_pin.contains("0.414.0"),
+        "pin row names 0.414.0: {engine_pin}"
+    );
+
+    let workspace = workspace_manifest();
+    let engine = &workspace["workspace"]["dependencies"]["deno_core"];
+    assert_eq!(
+        engine["version"].as_str().expect("version string"),
+        "=0.414.0",
+        "the workspace pin is '=' exact (AGENTS section 1)"
+    );
+    assert!(
+        !engine["default-features"].as_bool().expect("bool"),
+        "default features are off — the crate enables exactly what it uses"
+    );
+
+    let manifest = crate_manifest();
+    let edge = &manifest["dependencies"]["deno_core"];
+    assert!(
+        edge["workspace"].as_bool().expect("bool"),
+        "the crate edge points at the workspace table"
+    );
+    assert!(
+        edge["optional"].as_bool().expect("bool"),
+        "deno_core is optional — the `host` feature gates it (CONTRACT [engine])"
+    );
+}
+
+/// daf-messaging: the path dep with the exact pin and the recorded
+/// post-publish flip (crates.io max stable 0.3.1 < theDAF line 0.3.4).
+#[test]
+fn daf_messaging_path_pin_and_flip_row() {
+    let workspace = workspace_manifest();
+    let messaging = &workspace["workspace"]["dependencies"]["daf-messaging"];
+    assert_eq!(
+        messaging["version"].as_str().expect("version"),
+        "=0.3.4",
+        "the exact pin rides the path dep (flip row: CONTRACT [platform])"
+    );
+    let path = messaging["path"].as_str().expect("path");
+    assert!(
+        path.ends_with("/theDAF/crates/daf-messaging"),
+        "path dep line: {path}"
+    );
+
+    let contract = contract();
+    let platform = contract["platform"]["post_publish_flip"]
+        .as_str()
+        .expect("flip row");
+    assert!(
+        platform.contains("registry pin"),
+        "the flip to registry pins is on the record: {platform}"
+    );
+
+    let crypto = &workspace["workspace"]["dependencies"]["daf-crypto"];
+    assert_eq!(
+        crypto["version"].as_str().expect("version"),
+        "=0.3.4",
+        "the keyring dep shares the publishing-line pin"
+    );
+}
+
+/// async-trait: exact pin compatible with the theDAF "0.1" line (the worker
+/// facade's object-safe Worker contract rides it).
+#[test]
+fn async_trait_pin_is_exact() {
+    let workspace = workspace_manifest();
+    let pin = workspace["workspace"]["dependencies"]["async-trait"]
+        .as_str()
+        .expect("the pin row (string-valued dep) is present");
+    assert_eq!(
+        pin, "=0.1.92",
+        "exact pin (verified crates.io 2026-12-15 max stable 0.1.92)"
+    );
+    let edge = &crate_manifest()["dependencies"]["async-trait"];
+    assert!(edge["workspace"].as_bool().expect("bool"), "single-sourced");
+}
+
+/// The dependency SHAPE: internal deps are exactly the platform-seam set
+/// (core+agents+store) — the no-direct-DB invariant is a manifest fact, and
+/// no data-plane crate (db/query/schema/...) appears.
+#[test]
+fn internal_deps_are_exactly_the_seam_set() {
+    let manifest = crate_manifest();
+    let deps = manifest["dependencies"].as_table().expect("[dependencies]");
+    let mut internal: Vec<String> = deps
+        .keys()
+        .filter(|name| name.starts_with("directus-"))
+        .cloned()
+        .collect();
+    internal.sort();
+    assert_eq!(
+        internal,
+        vec!["directus-agents", "directus-core", "directus-store"],
+        "internal deps: exactly core + agents + store (CONTRACT platform-sdk-no-db)"
+    );
+    for forbidden in [
+        "directus-db",
+        "directus-query",
+        "directus-schema",
+        "directus-permissions",
+    ] {
+        assert!(
+            !deps.contains_key(forbidden),
+            "forbidden data-plane dep {forbidden}"
+        );
+    }
+}
+
+/// Every invariant row is present (the invariants the module tests mount).
+#[test]
+fn the_invariant_rows_are_declared() {
+    let contract = contract();
+    let invariants = contract["invariants"]
+        .as_array()
+        .expect("[[invariants]] rows");
+    let mut ids: Vec<String> = invariants
+        .iter()
+        .filter_map(|row| row.get("id").and_then(|id| id.as_str()))
+        .map(str::to_string)
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![
+            "durable-actions",
+            "event-ordering",
+            "exact-pins",
+            "no-direct-node",
+            "platform-sdk-no-db",
+            "sandbox-scope-fail-closed",
+            "sdk-surface-parity",
+            "vendor-only-resolver",
+        ],
+        "the eight invariants of the skeleton wave"
+    );
+}
+
+/// SDK surface parity: the parity module exposes EXACTLY log/sleep/request
+/// (fork sandbox/sdk/sdk.ts getSdk() rows) — the contract rule and the
+/// constant agree.
+#[test]
+fn sdk_surface_is_exactly_the_fork_triple() {
+    assert_eq!(
+        directus_ext_host::parity::SDK_SURFACE,
+        ["log", "sleep", "request"],
+        "the SDK-surface-parity rule (CONTRACT invariants.sdk-surface-parity)"
+    );
+    assert_eq!(
+        directus_ext_host::parity::MODULE_SPECIFIER,
+        "directus:api",
+        "one vendor namespace, one specifier"
+    );
+}
+
+/// The loud status vocabulary: the engine probe row is a named status, not a
+/// soft guess, and flips to compiled/blocked with byte evidence at wave close.
+#[test]
+fn engine_probe_row_is_a_loud_status() {
+    let contract = contract();
+    let status = contract["engine"]["probe"]["status"]
+        .as_str()
+        .expect("status");
+    assert!(
+        matches!(status, "in-progress" | "compiled" | "blocked"),
+        "no soft statuses: {status} is one of in-progress|compiled|blocked"
+    );
+    let decision = contract["engine"]["feature_decision"]
+        .as_str()
+        .expect("decision");
+    assert!(
+        decision.contains("default-OFF"),
+        "the feature decision is loud: {decision}"
+    );
+}
+
+/// The consumer map row is filed: the durable-action lane is `flow.ext-action`
+/// (grammar-checked constant in the workers seam) and the CONTRACT carries it.
+#[test]
+fn consumer_map_row_names_the_action_lane() {
+    let contract = contract();
+    let row = contract["platform"]["consumer_map_row"]
+        .as_str()
+        .expect("row");
+    assert!(row.contains("flow.ext-action"), "the filed row: {row}");
+    assert_eq!(
+        directus_ext_host::platform::workers::LANE_EXT_ACTION,
+        "ext-action",
+        "the lane constant matches the filed row shape"
+    );
+    let topic = directus_ext_host::platform::workers::WorkersSdk::action_lane();
+    assert!(topic.is_ok(), "the lane parses under the substrate grammar");
+    assert!(
+        topic.expect("grammar-checked").is_producible(),
+        "the reserved dead-letter lane is never the action lane"
+    );
+}
+
+/// Loom + sleep feature shapes: tokio rides behind `host` with the `time`
+/// feature (sleep parity), loom behind `loom-tests` (compile gate row).
+#[test]
+fn feature_edges_match_the_contract() {
+    let manifest = crate_manifest();
+    let features = manifest["features"].as_table().expect("[features]");
+    assert!(features.contains_key("host"), "host feature declared");
+    assert!(
+        features.contains_key("loom-tests"),
+        "loom-tests feature declared"
+    );
+    let default = manifest["features"]["default"]
+        .as_array()
+        .expect("default = [] (pure logic compiles always; host is opt-in)");
+    assert!(
+        default.is_empty(),
+        "default features are empty (the engine is opt-in)"
+    );
+    let tokio = &manifest["dependencies"]["tokio"];
+    assert!(
+        tokio["optional"].as_bool().expect("bool"),
+        "tokio (sleep executor) rides behind `host`"
+    );
+    let contract = contract();
+    let loom_gate = contract["loom"]["gate"].as_str().expect("loom gate row");
+    assert!(
+        loom_gate.contains("loom-tests"),
+        "the loom gate names the feature: {loom_gate}"
+    );
+}

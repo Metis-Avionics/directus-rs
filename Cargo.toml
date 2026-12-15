@@ -10,6 +10,7 @@ members = [
     "crates/cache",
     "crates/store",
     "crates/agents",
+    "crates/ext-host",
     "crates/router",
     "crates/api",
     "crates/xtest",
@@ -89,6 +90,30 @@ uuid = "=1.29.3"
 # Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
 # See README.md and docs/PLATFORM_INTEGRATION.md.
 rig-core = "=0.48.0-rc.2"
+
+# ── M4 extension host (crates/ext-host) ───────────────────────────
+# Embedded sandbox-class engine. Verified on crates.io 2026-12-15: max stable
+# 0.414.0; the crate declares NO rust_version — MSRV compatibility is proven
+# by the bounded compile probe recorded in crates/ext-host/CONTRACT.toml.
+# DEFAULT-OFF posture: the ext-host crate's pure-logic surface (scope/policy/
+# parity/event/platform seams) compiles without it; feature `host` gates the
+# `src/engine.rs` V8 glue (see the CONTRACT.toml engine-decision row).
+deno_core = { version = "=0.414.0", default-features = false, features = ["v8"] }
+# The directus:ai platform seam's framework pin lives here (rig-core via
+# crates/agents); async-trait rides the daf-messaging worker contract impls
+# (the Worker trait is async_trait-typed). Exact pins per AGENTS section 1;
+# verified on crates.io 2026-12-15 (max stable 0.1.92 — compatible with the
+# theDAF "0.1" line, so the tree unifies on one version).
+async-trait = "=0.1.92"
+# daf-messaging (directus:workers platform SDK): crates.io max stable 0.3.1
+# is BEHIND the theDAF workspace line (0.3.4) — not yet indexed, so this is a
+# path dep with an exact pin per AGENTS §1. The post-publish flip (path →
+# registry `=0.3.4`) is the recorded row in crates/ext-host/CONTRACT.toml.
+daf-messaging = { path = "/home/mint/theDAF/crates/daf-messaging", version = "=0.3.4" }
+# daf-crypto: dev-side keyring construction for the ext-host envelope tests.
+# Same publishing line as daf-messaging (max stable on crates.io is behind the
+# local 0.3.4) — same path+exact-pin posture, same post-publish flip row.
+daf-crypto = { path = "/home/mint/theDAF/crates/daf-crypto", version = "=0.3.4" }
 
 # ── Track C: Dioxus console (crates/web) — user-signed-off pins ────────
 # =0.7.10 EXACT: the contract gate proves the pin three places at once

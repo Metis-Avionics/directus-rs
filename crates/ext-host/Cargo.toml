@@ -1,0 +1,59 @@
+[package]
+name = "directus-ext-host"
+description = "M4 extension host skeleton (deno_core-embedded sandbox class): vendor-only import policy, fork-parity directus:api surface (log/sleep/request), event bridge seams, platform SDK seams (workers/ai/evidence)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The platform-SDK and engine valve types.
+directus-core = { workspace = true }
+directus-agents = { workspace = true }
+directus-store = { workspace = true }
+# Workers seam (the directus:workers platform SDK): sealed job envelopes over
+# the daf-messaging worker substrate (JobTopic::Flow/Schedule lanes, DedupeKey,
+# JobEnvelope::seal). Path dep with exact pin — crates.io max stable (0.3.1) is
+# behind the theDAF line (0.3.4); recorded for the post-publish registry flip.
+daf-messaging = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde_json = { workspace = true }
+# The keyring type for the workers seam (Arc<Keyring> seal authority) —
+# same publishing line as daf-messaging (crates.io max stable behind the
+# local 0.3.4) — same path+exact-pin posture, same post-publish flip row.
+daf-crypto = { workspace = true }
+# Object-safe async worker impls (the daf-messaging Worker contract).
+async-trait = { workspace = true }
+# The embedded V8 engine — DEFAULT OFF (feature `host`). The V8 static build is
+# machine-heavy on the shared provisioning machine (bounded-jobs posture); the
+# sandbox class ships only when the feature is requested. Decision + probe
+# record: CONTRACT.toml [engine].
+deno_core = { workspace = true, optional = true }
+# Fork parity: `sleep` rides tokio time (the fork: node timers-promises). Only
+# needed when the engine feature is on; the pure-logic sleep instruction
+# (validation + clamped duration) compiles always (tests/sdk_scope.rs).
+tokio = { workspace = true, optional = true, features = ["time"] }
+# Loom sits behind `loom-tests` (the dispatch hot path's compile gate — the
+# daf-messaging `loom` feature pattern: prod code untouched, the model rides a
+# separate module).
+loom = { workspace = true, optional = true }
+
+[features]
+default = []
+# The deno_core-embedded V8 engine (src/engine.rs): module loader backed by the
+# vendor-only import policy, OpState carrying the SandboxScope + ResourceCaps,
+# directus:api parity ops. Off by default — documented in CONTRACT.toml [engine].
+host = ["dep:deno_core", "dep:tokio"]
+# Loom compile gate for the event-bridge hot path (`src/loom_model.rs`): the v1
+# dispatch protocol is single-owner (one mutex over the handler map), so the
+# gate is a small registration-order model, not a pool-wide exploration.
+loom-tests = ["dep:loom"]
+
+[dev-dependencies]
+proptest = { workspace = true }
+toml = { workspace = true }
