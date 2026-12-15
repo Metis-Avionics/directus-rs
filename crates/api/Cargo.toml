@@ -51,8 +51,11 @@ mssql = ["directus-schema/mssql"]
 # the lane); API-only builds compile the merge out with
 # --no-default-features and nothing changes below the seam.
 mcp = ["dep:directus-mcp"]
-oracle = ["directus-db/oracle"]
 default = ["console", "mcp"]
+# oracle rung (CONTRACT.toml [rung.oracle]): chains the schema (→ db) TNS
+# feature so `--features oracle` enables the full variant chain; the state.rs
+# DB_CLIENT=oracledb env arm is dialect-vocabulary (Dialect enum, ungated).
+oracle = ["directus-schema/oracle"]
 
 [lints]
 workspace = true

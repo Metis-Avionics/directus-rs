@@ -145,9 +145,15 @@ pub async fn verify_token(
     // quote per dialect (mysql parses `"token"` as a string literal — knex's
     // mysql2 dialect emits backticks).
     let mut query = directus_db::Sql::raw(format!(
-        "SELECT id, role FROM {} WHERE {} = ",
+        "SELECT {}.{} AS {}, {}.{} AS {} FROM {} WHERE {} = ",
         qid(db, "directus_users"),
-        qid(db, "token")
+        qid(db, "id"),
+        qid(db, "id"),
+        qid(db, "directus_users"),
+        qid(db, "role"),
+        qid(db, "role"),
+        qid(db, "directus_users"),
+        qid(db, "token"),
     ));
     query.push_bind(Value::String(token.to_owned()));
     query.text.push_str(" AND ");
@@ -201,7 +207,10 @@ async fn verify_session_jwt(
     // parse `"token"` as a string literal).
     let casts = directus_db::cast_suffix(db.dialect(), "uuid");
     let mut query = directus_db::Sql::raw(format!(
-        "SELECT oauth_client FROM {} WHERE {} = ",
+        "SELECT {}.{} AS {} FROM {} WHERE {} = ",
+        qid(db, "directus_sessions"),
+        qid(db, "oauth_client"),
+        qid(db, "oauth_client"),
         qid(db, "directus_sessions"),
         qid(db, "token")
     ));
@@ -254,6 +263,12 @@ async fn verify_session_jwt(
         // merges it into the knex mssql config so datetime comparisons stay
         // server-local); GETDATE() is the same request-time evaluation.
         directus_db::Dialect::MsSql => query.text.push_str("GETDATE()"),
+        // oracle rung (`CONTRACT.toml [rung.oracle]`): the fork's oracledb
+        // posture is the same server-side request-time evaluation —
+        // `SYSDATE`, the oracle spell of `now()` (the fork sessions carry
+        // TIMESTAMP WITH LOCAL TIME ZONE columns; the session NLS merge sets
+        // the ISO format only for serialization, not for comparison).
+        directus_db::Dialect::Oracle => query.text.push_str("SYSDATE"),
         // The sqlite fixture stores unix milliseconds.
         _ => query.push_bind(Value::Number(now_unix_ms.into())),
     }
@@ -285,8 +300,16 @@ pub async fn fetch_roles_tree(db: &Db, start: Option<&str>) -> Result<Vec<String
 
     while let Some(id) = parent {
         let mut query = directus_db::Sql::raw(format!(
-            "SELECT id, parent FROM {} WHERE id = ",
-            qid(db, "directus_roles")
+            "SELECT {}.{} AS {}, {}.{} AS {} FROM {} WHERE {}.{} = ",
+            qid(db, "directus_roles"),
+            qid(db, "id"),
+            qid(db, "id"),
+            qid(db, "directus_roles"),
+            qid(db, "parent"),
+            qid(db, "parent"),
+            qid(db, "directus_roles"),
+            qid(db, "directus_roles"),
+            qid(db, "id"),
         ));
         query.push_bind(Value::String(id));
         // directus_roles.id is a uuid PK; the text bind casts per dialect.
@@ -356,20 +379,29 @@ pub async fn fetch_global_access(
     // keyword 'user'" — mssql rung capture; pg parses it as a qualified
     // column), so the fork's knex lowering renders brackets/backticks per
     // dialect (same reason the mysql rung quotes every fork SQL identifier).
+    // Identifiers quote per dialect: `user` is a reserved function-word on
+    // oracle and unquoted identifiers case-fold to uppercase — the fork's
+    // stored columns are quoted lowercase (`"directus_access"."user"`), so
+    // the unqualified spelling resolves ORA-00904 on the runbook stack; the
+    // decoded wire shape rides the AS aliases either way (fork: knex quotes
+    // every identifier on oracle — knex core `wrapIdentifier`).
     let q = db.dialect();
     let qid = |name: &str| q.quote_identifier(name);
 
     for role in roles {
         let mut query = directus_db::Sql::raw(format!(
-            "SELECT {}.{} AS admin_access, {}.{} AS app_access, \
-             {}.{} AS ip_access FROM {} \
+            "SELECT {}.{} AS {}, {}.{} AS {}, \
+             {}.{} AS {} FROM {} \
              LEFT JOIN {} ON {}.{} = {}.{} \
              WHERE {}.{} = ",
             qid("directus_policies"),
             qid("admin_access"),
+            qid("admin_access"),
             qid("directus_policies"),
             qid("app_access"),
+            qid("app_access"),
             qid("directus_policies"),
+            qid("ip_access"),
             qid("ip_access"),
             qid("directus_access"),
             qid("directus_policies"),
@@ -388,15 +420,18 @@ pub async fn fetch_global_access(
     // User pass (fetchGlobalAccessForUser): WHERE user = user
     if let Some(user) = user {
         let mut query = directus_db::Sql::raw(format!(
-            "SELECT {}.{} AS admin_access, {}.{} AS app_access, \
-             {}.{} AS ip_access FROM {} \
+            "SELECT {}.{} AS {}, {}.{} AS {}, \
+             {}.{} AS {} FROM {} \
              LEFT JOIN {} ON {}.{} = {}.{} \
              WHERE {}.{} = ",
             qid("directus_policies"),
             qid("admin_access"),
+            qid("admin_access"),
             qid("directus_policies"),
             qid("app_access"),
+            qid("app_access"),
             qid("directus_policies"),
+            qid("ip_access"),
             qid("ip_access"),
             qid("directus_access"),
             qid("directus_policies"),

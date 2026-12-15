@@ -20,6 +20,10 @@ loom-tests = []
 # live run compiles the db TDS-bridge feature alongside this crate (auth
 # itself has no Db-enum matches; only db + schema carry gated arms).
 mssql = ["directus-db/mssql"]
+# oracle rung (CONTRACT.toml [rung.oracle]): chains the db TNS feature so the
+# auth cross-boot battery can boot an engine pool; the runtime verify.rs arms
+# are dialect-vocabulary (Dialect enum, ungated).
+oracle = ["directus-db/oracle"]
 
 [lints]
 workspace = true

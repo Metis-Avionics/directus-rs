@@ -113,6 +113,7 @@ pub enum ExecFault {
         surface: ScriptError,
     },
     /// The result marshal exceeded [`crate::exec::MARSHAL_DEPTH`]. Fork
+    /// The result marshal exceeded [`crate::marshal::MARSHAL_MAX_DEPTH`]. Fork
     /// has no guard (it would overflow the engine stack instead) — recorded
     /// in [exec.divergences] `depth_guard`.
     MarshalDepth,
@@ -129,6 +130,7 @@ pub enum ExecFault {
     /// `FLOWS_RUN_SCRIPT_MAX_MEMORY` was not a number. FORK BYTE-PARITY:
     /// "`memoryLimit` must be a number" (ivm `ReadOption<double>` →
     /// `ParamIncorrect("a number")`).
+    /// ParamIncorrect("a number")).
     /// `FLOWS_RUN_SCRIPT_MAX_MEMORY` failed the fork's number gate.
     EnvMemoryNotANumber {
         /// The non-number value received.

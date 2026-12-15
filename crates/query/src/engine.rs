@@ -669,6 +669,14 @@ impl Engine<'_> {
         select.push_raw(" ORDER BY ");
         select.push_raw(&self.dialect().quote_identifier(&meta.primary));
         select.push_raw(" DESC");
+        if self.dialect() == directus_db::Dialect::Oracle {
+            // oracle rung (CONTRACT.toml [rung.oracle]): knex-oracle has no
+            // LIMIT — the newest-row read-back rides the fork's limit-only
+            // ROWNUM wrap spell ("select * from (…) where rownum <= 1").
+            select.text = format!("select * from ({}) where rownum <= 1", select.text);
+        } else {
+            select.push_raw(" LIMIT 1");
+        }
 
         let rows = self.db.fetch_rows(&select).await.map_err(db_error)?;
 

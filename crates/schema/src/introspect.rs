@@ -64,6 +64,8 @@ pub async fn introspect(db: &Db) -> Result<DbIntrospection, DbError> {
         Db::MySql(_) => introspect_mysql(db).await,
         #[cfg(feature = "mssql")]
         Db::MsSql(_) => introspect_mssql(db).await,
+        #[cfg(feature = "oracle")]
+        Db::Oracle(_) => introspect_oracle(db).await,
     }
 }
 
@@ -471,4 +473,183 @@ async fn introspect_postgres_table(db: &Db, table: &str) -> Result<DbTable, DbEr
         columns,
         primary_key,
     })
+}
+
+// ── Oracle (rung oracle, feature-gated) ──────────────────────────────────────
+
+/// Oracle data-dictionary introspection — the fork's oracledb `overview()`
+/// verbatim (`packages/schema/src/dialects/oracledb.ts`, the "optimized for
+/// speed" query with its `MATERIALIZE` + `OPTIMIZER_FEATURES_ENABLE('11.2.
+/// 0.4')` hints riding the `USER_TAB_COLS` ⋈ `USER_CONSTRAINTS`/`USER_CONS_
+/// COLUMNS` CTE).
+///
+/// **Column order is the fork's observable oracle surface** (mssql-rung
+/// discipline, mysql-rung precedent): the fork query carries no ORDER BY, so
+/// the rows arrive in the plan's dictionary-scan order, and `*` expansion,
+/// single-read defaults and create read-backs emit keys in exactly that
+/// order — the captured oracle matrix's `{"id":…,"views":…,"title":…,…}` key
+/// family is this plan order. The engine therefore runs the SAME query text
+/// and consumes rows in return order (verified live against
+/// gvenzl/oracle-free:23-slim 23.26.4, runbook §12).
+///
+/// Semantics mirrored from the fork (`rawColumnToColumn`/`parseDefaultValue`
+/// in the same file):
+/// * `data_type` rides the raw dictionary spelling (`NUMBER`, `VARCHAR2`, …).
+/// * nullable is `NULLABLE == 'Y'`; generated rows (`VIRTUAL_COLUMN ==
+///   'YES'`) keep `null` defaults with the generation expression dropped
+///   (the fork's overview keeps it in `default_value` only for the column
+///   shape it emits to the payload service — default `null`).
+/// * `parseDefaultValue`: trim-lower `null` → null, the trailing-space
+///   `CURRENT_TIMESTAMP ` legacy literal is canonicalized, otherwise the
+///   raw literal (quote stripping stays a meta-layer concern, like pg/mysql).
+/// * `AUTO_INCREMENT` spell: numeric PK with no default (`NUMBER` + `P` key
+///   + null default) → `"AUTO_INCREMENT"` — knex-oracle has no identity
+///   support and rides sequences + BEFORE-INSERT triggers.
+/// * Primary key: the single-P constraint column (`CONSTRAINT_COUNT = 1`),
+///   the fork's `columns.find(column_key === 'P')` first match.
+#[cfg(feature = "oracle")]
+async fn introspect_oracle(db: &Db) -> Result<DbIntrospection, DbError> {
+    // The fork's overview() query, byte-for-byte (no ORDER BY by design —
+    // plan order IS the observable surface this rung documents).
+    let query = directus_db::Sql::raw(
+        r#"WITH "uc" AS (
+            SELECT /*+ MATERIALIZE */
+                "uc"."TABLE_NAME",
+                "ucc"."COLUMN_NAME",
+                "uc"."CONSTRAINT_TYPE",
+                COUNT(*) OVER(
+                    PARTITION BY
+                        "uc"."CONSTRAINT_NAME"
+                ) "CONSTRAINT_COUNT"
+            FROM "USER_CONSTRAINTS" "uc"
+            INNER JOIN "USER_CONS_COLUMNS" "ucc"
+                ON "uc"."CONSTRAINT_NAME" = "ucc"."CONSTRAINT_NAME"
+                AND "uc"."CONSTRAINT_TYPE" = 'P'
+        )
+        SELECT /*+ OPTIMIZER_FEATURES_ENABLE('11.2.0.4') */
+            "c"."TABLE_NAME" "table_name",
+            "c"."COLUMN_NAME" "column_name",
+            "c"."DATA_DEFAULT" "default_value",
+            "c"."NULLABLE" "is_nullable",
+            "c"."DATA_TYPE" "data_type",
+            "c"."DATA_PRECISION" "numeric_precision",
+            "c"."DATA_SCALE" "numeric_scale",
+            "ct"."CONSTRAINT_TYPE" "column_key",
+            "c"."CHAR_LENGTH" "max_length",
+            "c"."VIRTUAL_COLUMN" "is_generated"
+        FROM "USER_TAB_COLS" "c"
+        LEFT JOIN "uc" "ct"
+            ON "c"."TABLE_NAME" = "ct"."TABLE_NAME"
+            AND "c"."COLUMN_NAME" = "ct"."COLUMN_NAME"
+            AND "ct"."CONSTRAINT_COUNT" = 1
+        WHERE "c"."HIDDEN_COLUMN" = 'NO'"#,
+    );
+
+    let rows = db.fetch_rows(&query).await?;
+
+    let mut tables: BTreeMap<String, OracleTableAccumulator> = BTreeMap::new();
+
+    for row in rows {
+        let Some(table_name) = row.get("table_name").and_then(Value::as_str) else {
+            continue;
+        };
+
+        // Insertion order == fork order (plan order — intentionally NOT
+        // sorted; the fork's overview object keys carry this order).
+        let table = tables.entry(table_name.to_owned()).or_default();
+
+        let column_name = row
+            .get("column_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        // Fork: the primary is the FIRST row whose column_key is 'P' for the
+        // table (single-P join guard in the query).
+        if table.primary.is_none() && row.get("column_key").and_then(Value::as_str) == Some("P") {
+            table.primary = Some(column_name.to_owned());
+        }
+
+        let raw_default = row.get("default_value").cloned().unwrap_or(Value::Null);
+
+        let is_generated = row.get("is_generated").and_then(Value::as_str) == Some("YES");
+
+        // Fork parseDefaultValue + the AUTO_INCREMENT spell; generated rows
+        // keep the default the fork's overview hands back (the expression),
+        // with the columns field staying null per the fork's default_value
+        // split (`rawColumnToColumn`).
+        let parsed_default = if is_generated {
+            Value::Null
+        } else {
+            oracle_parse_default_value(&raw_default)
+        };
+
+        let data_type = row
+            .get("data_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let column_key = row.get("column_key").and_then(Value::as_str);
+
+        // Knex doesn't support AUTO_INCREMENT. Assume all numeric primary
+        // keys without a default are AUTO_INCREMENT (fork comment verbatim).
+        let default_value =
+            if parsed_default.is_null() && data_type == "NUMBER" && column_key == Some("P") {
+                Value::String("AUTO_INCREMENT".to_owned())
+            } else {
+                parsed_default
+            };
+
+        table.columns.push(DbColumn {
+            name: column_name.to_owned(),
+            data_type: data_type.to_owned(),
+            not_null: row.get("is_nullable").and_then(Value::as_str) == Some("N"),
+            default_value,
+        });
+    }
+
+    let tables = tables
+        .into_iter()
+        .map(|(name, accumulator)| {
+            let table = DbTable {
+                name,
+                columns: accumulator.columns,
+                primary_key: accumulator.primary,
+            };
+            (table.name.clone(), table)
+        })
+        .collect();
+
+    Ok(DbIntrospection { tables })
+}
+
+/// Oracle rows accumulate in plan order with the fork's first-P primary pick
+/// (the mysql accumulator's count-based primary rule doesn't apply — the
+/// fork's oracledb query joins only single-constraint PKs and takes the
+/// first 'P' row).
+#[cfg(feature = "oracle")]
+#[derive(Debug, Default)]
+struct OracleTableAccumulator {
+    columns: Vec<DbColumn>,
+    primary: Option<String>,
+}
+
+/// The fork's `parseDefaultValue` (packages/schema/src/dialects/oracledb.ts):
+/// null-or-`null` literal → null, the legacy trailing-space
+/// `CURRENT_TIMESTAMP ` spelling canonicalizes, else the literal passes
+/// through (stripQuotes remains the meta layer's normalize step, as on
+/// pg/mysql).
+#[cfg(feature = "oracle")]
+fn oracle_parse_default_value(raw: &Value) -> Value {
+    let Some(text) = raw.as_str() else {
+        return Value::Null;
+    };
+
+    if text.trim().eq_ignore_ascii_case("null") {
+        return Value::Null;
+    }
+
+    if text == "CURRENT_TIMESTAMP " {
+        return Value::String("CURRENT_TIMESTAMP".to_owned());
+    }
+
+    raw.clone()
 }
