@@ -14,14 +14,31 @@ workspace = true
 # The migration valve (`DirectusError::NotImplemented`) the unported ops
 # surface through (rung-ladder semantics, crates/core).
 directus-core = { workspace = true }
+# The notification op rides the single data-access seam (directus_notifications
+# rows persist through `DataAccess`; the M0 placeholder stays a valve).
+directus-store = { workspace = true }
 async-trait = { workspace = true }
 # The embedded QuickJS engine (doctrine Q7=B): exec is the fork's ONLY JS
 # operation, done natively. Feature/pin decision: CONTRACT.toml [exec.rquickjs].
 rquickjs = { workspace = true }
 # The exec op runs the CPU-bound QuickJS work on the blocking pool
 # (spawn_blocking) and bounds async hangs with the tokio time source
-# (`time` feature — additive to the workspace row).
+# (`time` feature — additive to the workspace row). The flows `sleep` op
+# rides the same time source (fork: node setTimeout).
 tokio = { workspace = true, features = ["time"] }
+# The daf platform SDK seams: `mail` dispatches sealed envelopes on the
+# substrate's `mail.send` lane and `trigger` on the `flow.<name>` lane
+# (the daf-messaging worker-topic taxonomy is the pinned map); daf-crypto
+# holds the ML-KEM keyring the envelopes seal with. Path deps with exact
+# pins — crates.io max stable (0.3.1) is behind the theDAF line (0.3.4);
+# the post-publish registry flip is recorded in CONTRACT.toml [lanes].
+daf-messaging = { workspace = true }
+daf-crypto = { workspace = true }
+# Record ids (notification rows, lane job ids) — the server-side mint the
+# fork gets from its DB services.
+uuid = { workspace = true }
+# `_regex` filter compare values (fork: JS RegExp — flavor ledger row).
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

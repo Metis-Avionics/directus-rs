@@ -20,7 +20,7 @@
 # (quickjs.c JS_ThrowInterrupted / JS_ThrowOutOfMemory) + our probe tests.
 
 schema = 1
-name = "crates/flows — M4 flows-operation engine (exec embedded on rquickjs, doctrine Q7=B)"
+name = "crates/flows — M4 flows-operation engine (exec embedded on rquickjs, doctrine Q7=B; the internal no-JS ops ported over their seams)"
 
 # ── engine decision (the compile-weight record) ──────────────────────────────
 [exec.rquickjs]
@@ -64,10 +64,49 @@ env_scope = "process.env comes from keyed data $env ?? {} (exec.ts:26); the Flow
 [flow_chain]
 trait = "FlowEngine::execute_operation(op_type, payload: &KeyedData, context: &OperationContext) -> Result<OperationOutcome, DirectusError> — async_trait object-safe; BuiltinFlowEngine is the seed impl"
 outcomes = "fork executeOperation shapes: resolve (successor = operation.resolve), reject (successor = operation.reject, data = classification of the thrown value: Error → {name,message,...} minus stack, string → JSON-parsed if valid JSON else the string, object → as-is; api/src/flows.ts:613-633), unknown (op type absent from the registry → warn + {successor: null, data: null}; flows.ts:567-571) — Unknown is fork-registry parity, NOT a valve"
-valve = "fork-known-but-unported ops (16 of 17) surface DirectusError::NotImplemented — the rung-ladder valve (crates/core): the CALLER routes loud, never faked as a chain reject; registry op_types are the fork's 17 (api/src/operations/* ids mirrored in src/ops.rs)"
+valve = "fork-known-but-unported ops (7 of 17: ai-image, ai-text, item-create, item-delete, item-read, item-update, json-web-token) surface DirectusError::NotImplemented — the rung-ladder valve (crates/core): the CALLER routes loud, never faked as a chain reject; the other TEN ops are natively ported (src/ops/ registry — see [ops.ports]; the 7 wait for the AI-provider, item-store and JWT seams from their own waves). Registry op_types are the fork's 17 (api/src/operations/* ids mirrored in src/ops/mod.rs)"
 keyed_data = "$trigger/$last seeded = the trigger payload; $accountability; $env = FLOWS_ENV_ALLOW_LIST pick; each op writes keyedData[op.key] + keyedData[$last] (flows.ts:460-487); options templating rides the applyOptionsData port ({{ path }} mustache, src/options.rs — micromustache subset documented there)"
 audit = "activity (Action RUN on directus_flows) when flow.accountability !== null, revisions when 'all' (flows.ts:490-531) — typed FlowAudit hooks (default no-op); DB wiring lands with the api rung; the fork's redactObject optionData pass for log/ai-text/ai-image is a recorded seam (REDACTED_OPERATION_TYPES), not ported this wave"
 error_on_reject = "manual/webhook async!==true + error_on_reject===true, and event+filter triggers, surface keyedData[$last] as the flow rejection (flows.ts:533-544) — typed FlowRejection, not a panic"
+
+# ── the ported internal ops (M4 lane A; fork api/src/operations/*) ────────────
+[ops.ports]
+log = "logger.info(optionToString(message)) — the exec log sink at the info level; ALWAYS resolves null (the fork's handler cannot reject); optionToString byte-exact (objects/arrays/null stringify, absent → 'undefined')"
+sleep = "tokio time on fork setTimeout(Number(milliseconds)): strings parse, NaN/negative → the node 1ms floor (modeled 0), ≥2³¹ truncates to 2³¹−1 (fork TimerOverflowWarning — ledger row sleep_overflow); resolves null"
+transform = "optionToObject: strings JSON.parse (a SyntaxError REJECTS — our serde wording, ledger row transform_syntax_bytes), other values pass; resolves the shaped value"
+throw_error = "createError(code ?? INTERNAL_SERVER_ERROR, message ?? 'An unexpected error occurred.', parseInt(status) ?? 500) — the reject row carries {name:'DirectusError', message, code, status} (the serializeErrors convention: the fork's non-enumerable message field rides our JSON row)"
+condition = "parseFilter(filter, accountability, skipCoercion=true) + injectFunctionResults + validatePayload(parsedFilter, keyedData, requireAll:true) — empty parsed filters resolve null; validation failures REJECT with the FAILED_VALIDATION row array; generation-level throws (joi Assert/TypeError/classes) reject as their fork row shapes ([ops.divergences] rows per corner)"
+request = "fold {header,value}[] headers (last entry wins on dup keys; missing 'header' folds under the literal 'undefined' text), default Content-Type: application/json when no exact-case Content-Type AND body is typeof-object-or-JSON (null rides the object arm), url via npm encodeurl@2.0.0 port; success → {status, statusText, headers, data}; HTTP errors with a response reject THE SAME shape (fork: throw JSON.stringify(response) → flows JSON-parses it back); transport failures reject {name:'AxiosError', message}"
+mail = "the mail record dispatches as a SEALED envelope on daf-messaging's mail.send lane (worker-topic taxonomy map: mailer queue → mail.send); send failures log at error AND resolve null (fork mailService.send().catch(logger.error)); trimmed fromName gates the from object (address = the EMAIL_FROM surface pick); type template→{name||'base', data||{}}, else body (fork md() render rides the worker's lane — ledger row mail_render_lane); the fork email limiter (RATE_LIMITER_EMAIL_FLOWS_*, default OFF) rejects EmailLimitExceededError rows (429, fork messageConstructor bytes incl. ms-long format)"
+notification = "directus_notifications rows via DataAccess: permissions $trigger/absent keep the run's accountability, $full nulls it, $public/role-uuids route the NotImplemented valve until the permissions rung (getAccountabilityForRole needs the permission vocabulary); recipient rides toArray, message/collection/item render optionToString when truthy else null; one minted record id per row, ids resolve (fork createMany keys — our mint is the ledger row notification_ids)"
+trigger = "optionToObject(payload) ?? null; ONE sealed envelope per payload on the flow.<name> lane (flow ids ride the topic grammar — lowercase uuids pass); serial/batch/parallel shape the fork's WAITING only — envelope-wise every mode dispatches every entry; resolve data is null per dispatched payload (the fork's no-return-projection AND unknown-flow-id shape; the awaited inner results ride the async lane — ledger row trigger_results); grammar-rejected names warn + resolve null (covers the fork not-found surface, never a reject)"
+
+[ops.divergences]
+row_shape = "reject rows serialize as the fork's serializeErrors output {name, message, code?, status?, extensions?} — the fork keeps LIVE Error instances in keyedData (JSON.stringify drops their non-enumerable message; the fork's stringify surface for a plain Error is {}), ours writes the JSON rows directly: same wire bytes the fork's exec-input side already carries, message included by convention (probe: exec_outcomes keyed_error_rows pins it)"
+condition_joi = "fork: joi@18.3.1 + joiValidationErrorItemToErrorExtensions + FailedValidationError (createError class name 'DirectusError', code FAILED_VALIDATION, status 400); ours: the probe-pinned Rust port (crates/flows/src/ops/validate.rs) reproducing the rule matrix, row classifications AND messageConstructor bytes — divergences ONLY where the oracle showed engine-native surfaces, each ledgered below"
+condition_number_coercion = "fork: joi number convert (numberRx + significant-digit round-trip + the validate-stage MAX_SAFE_INTEGER bound; unsafe SHADOWS the rule rows); ours: the same regex/round-trip/bound port — exotic float RENDERING in rows ('valid' rendering via JS String(number)) differs for >2^53 magnitudes (ledger: serde Display vs JS shortest-round-trip)"
+condition_date_coercion = "fork: joi date convert = number-strings → epoch ms, everything else → V8's permissive new Date(string) LOCAL-time parse; ours: epoch-number strings + the bounded ISO-8601/US-slash/month-name subset interpreted as UTC. Divergences: (a) timezone-less datetimes compare shifted by the process zone (ours UTC — date_local_tz row); (b) V8 wordier acceptances ('Tue Jan 02 2024'-style oddballs outside our subset) reject date.base-style (ours) vs parse (fork) — bounded-subset row date_parse_subset"
+date_limit_bytes = "fork: date-path reject messages render the LIMIT's JS Date.toString() ('Mon Jan 01 2024 00:00:00 GMT+0000 (Greenwich Mean Time)' — process-TZ dependent); ours renders the ISO-8601 form; the extensions.valid riding the row is the ISO text in BOTH (fork context.limit Date-instance serializes to ISO)"
+regex_flavor = "fork: _regex patterns compile with JS RegExp (lookaround/backrefs valid); ours compiles with the regex crate — lookaround/backreference patterns fail closed with a typed SyntaxError row (our wording); the starts/ends families ride pure string predicates (no regex at all), so the fork's regex extraction quirk (ends-family substring '' — probe-pinned) is reproduced textually"
+now_dynamic_equality = "fork: parseFilter replaces '$NOW' with a LIVE Date instance — the _eq branch then offers equal(Date, epoch-ms-number); ours carries the ISO-8601 text so equality compares text; compare OPERATORS (_gt/_lte/_between) route the date path in both (the ISO string Number()s to NaN exactly like the fork's Date → NaN Number())"
+fn_injection_dates = "fork: injectFunctionResults values ride date-fns parseISO/live NaN; ours ride the bounded ISO subset with unparseable inputs injecting null (the fork's NaN JSON-stringifies to null — same wire surface); fork array-indexed lodash get paths are outside the fn surface (ours is dot-paths)"
+array_contains_quirk = "contains/ncontains on ARRAY payloads: the fork errors unmappable ('Couldn't extract validation error type from Joi validation error item' → plain Error row) — ours reproduces the byte-exact row as a typed fault (ValidationFault::Unmappable)"
+in_nin_spread = "fork: ES spread of the compare value — strings spread into CHARS, non-iterables throw 'Spread syntax requires ...iterable[Symbol.iterator] to be function'; ours ports both exactly ('_eq [1]' array-compare throws the fork's AssertError 'Method no longer accepts array arguments: valid')"
+mail_render_lane = "fork: md(body) (marked + sanitize-html) renders IN-PROCESS pre-send; ours: the envelope carries the raw body + type and the mail.send worker renders (the substrate's queue boundary — the worker-topic mapping is already the fork's queue domain). The envelope body record mirrors the fork's EmailOptions shape so the consumer reconstructs the send call"
+transport_error_bytes = "fork: an axios error WITHOUT a response keeps live instances (the serializeErrors surface {name:'AxiosError', message, code}); ours rejects {name:'AxiosError', message} — the errno `code` (ECONNREFUSED-style) rides the message text at the transport seam's discretion (reqwest wording is engine-native, never rewritten to axios)"
+response_header_order = "fork: axios headers object insertion-ordered per arrival; ours BTreeMaps the snapshot (deterministic) — key order in the copied-out headers object may differ; the fork's own ordering is transport-defined"
+notification_ids = "fork: server-side uuid pks from NotificationsService.createMany; ours: the op mints uuid v4 record ids (the M0 DataAccess has no server-side id minting); ids RETURN the same shape"
+audit_ids = "fork: ActivityService/RevisionsService createOne uuid pks; ours: minted uuid v4 record ids under directus_activity/directus_revisions; NotImplemented from the store rides the Audit walk error (ladder posture)"
+lane_at_rest = "mail/trigger lane bodies are ML-KEM/AEAD SEALED at rest (daf-crypto Keyring via JobEnvelope::seal) — the fork has no queue at all (in-process sends); the substrate's at-rest rule is the recorded posture, producer 'flows'"
+sleep_overflow = "fork: setTimeout(delay ≥ 2³¹) warns 'TimerOverflowWarning' and truncates to 2³¹−1; NaN/negative ride the 1 ms timer floor; ours models the floor as 0 and truncates identically (no warning log)"
+transform_syntax_bytes = "fork: optionToObject's JSON.parse throws V8 SyntaxError wording ('Unexpected token ... is not valid JSON'); ours: our own wording ('invalid JSON text: <serde detail>') at the SAME {name:'SyntaxError'} class — engine-native bytes, never rewritten to V8"
+number_string_format = "fork String(number) vs serde Display: identical for the exact-integer and common-decimal chain; JS exponential forms (>1e21) and -0 diverge (quirk row; the chain surface carries plain numbers)"
+
+[ops.invariants_note]
+# The probe transcripts backing this table: the fork's built packages/utils +
+# packages/validation dist + joi@18.3.1 were driven against the operator
+# matrices (probe-validate/2/3/4/5/6) on the porting day; every rule row in
+# crates/flows/src/ops/validate.rs cites the oracle behavior in its doc.
 
 # ── invariants (machine-checked / test-mounted) ─────────────────────────────
 [[invariants]]
@@ -82,8 +121,8 @@ checked_by = "tests/exec_outcomes.rs + tests/exec_limits.rs assert the ledgered 
 
 [[invariants]]
 id = "fork-op-set-parity"
-rule = "the registry covers EXACTLY the fork's 17 operation ids (api/src/operations/*); exec is implemented; every other id is a ValveOperation; ids outside the fork set route as unknown (fork flows.ts:567-571)"
-checked_by = "tests/flow_chain.rs op-set battery + tests/contract.rs manifest cross-check"
+rule = "the registry covers EXACTLY the fork's 17 operation ids (api/src/operations/*); TEN are ported natively ([ops.ports]); the 7 seam-dependent ids (ai-*, item-*, json-web-token) stay ValveOperation; ids outside the fork set route as unknown (fork flows.ts:567-571)"
+checked_by = "tests/flow_chain.rs valve battery (VALVED_OPERATION_TYPES) + tests/contract.rs op-set pin + ops/registry count assert"
 
 [[invariants]]
 id = "exact-pins"
@@ -103,4 +142,4 @@ hot_path = "NONE in v1: every exec call owns a fresh Runtime/Context (no shared 
 # ── version planning (unpublished crate) ─────────────────────────────────────
 [version_planning]
 crate = "directus-flows 0.1.0 — the W2 skeleton (unpublished; this table is the in-repo version record, no changelog per the wave order)"
-next = "op-by-op porting beyond exec (request/sleep/log/transform next per the fork op surface), FlowAudit DB wiring with the api rung, redactObject optionData pass, micromustache edge cases beyond the documented subset"
+next = "the 7 remaining valves (ai-image/ai-text need the AI-provider seam; item-* need the item-store + permission rung; json-web-token needs the JWT crypto seam), FlowAudit DataAccess wiring landing with the api rung (the adapter is in src/audit.rs), micromustache edge cases beyond the documented subset, the fork's md() render moving off the mail worker lane if a Rust sanitize-html port lands"

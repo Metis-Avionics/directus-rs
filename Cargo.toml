@@ -93,9 +93,10 @@ sqlx = { version = "=0.9.1", default-features = false, features = [
 # CONTRACT.toml machine-checking (include_str! tests parse the contract) —
 # toml is defined once above (line 55) with parse/display/serde features.
 # pg wire decode of uuid columns (canonical text spelling — the fork's knex/pg
-# driver hands uuid values back as strings). Version already resolved in the
-# lock via rig-core.
-uuid = "=1.29.3"
+# driver hands uuid values back as strings). `v4` generates the server-side
+# record ids the flows notification rows and sealed-lane job ids need.
+# Version already resolved in the lock via rig-core.
+uuid = { version = "=1.29.3", features = ["v4"] }
 # ── mssql rung (CONTRACT.toml [rung.mssql]) ─────────────────────────────────
 # The fork's `DB_CLIENT=mssql` boots knex's mssql client over tedious — full
 # pass on mssql/server:2025 (runbook §11). sqlx 0.9.1 ships NO mssql database
@@ -142,6 +143,10 @@ oracledb = { version = "=26.0.0-beta.6" }
 # Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
 # See README.md and docs/PLATFORM_INTEGRATION.md.
 rig-core = "=0.48.0-rc.2"
+# The flows `condition` op compares `_regex` filter values (fork: JS RegExp);
+# default features trimmed to the automata core — see CONTRACT.toml
+# [ops.divergences] `regex_flavor` for the JS-vs-Rust flavor ledger row.
+regex = { version = "=1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
 # Conformance battery deps lost in the exec-embed union (restored): proptest
 # at trust boundaries, loom behind the loom-tests cfg feature.
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }

@@ -2159,9 +2159,13 @@ name = "directus-flows"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "daf-crypto",
+ "daf-messaging",
  "directus-core",
+ "directus-store",
  "loom",
  "proptest",
+ "regex",
  "rquickjs",
  "serde",
  "serde_json",
@@ -2169,6 +2173,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -13,9 +13,8 @@
 //!   text `"null"` (typeof null === 'object'), and — for keys listed in
 //!   `skipUndefinedKeys` — keeps the `{{ path }}` template text.
 //!
-//! Subset ledger (CONTRACT \[flow_chain\] `keyed_data` + \[version_planning\].
-//! Subset ledger (CONTRACT \[flow_chain\] `keyed_data` + `[version_planning]`.
-//! next): micromustache bracket edge syntax (`a['k']`, `a[0]`) is supported;
+//! Subset ledger (CONTRACT.toml `[flow_chain]` `keyed_data` + `[version_planning]`
+//! next rows): micromustache bracket edge syntax (`a['k']`, `a[0]`) is supported;
 //! quoted-in-quoted or nested-bracket paths beyond that parse as plain
 //! property names (fork's toPath treats the bracket content as a literal
 //! prop as well — parity except exotic corner cases that fail loudly in

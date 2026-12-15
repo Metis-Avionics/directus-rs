@@ -26,10 +26,11 @@
 
 use async_trait::async_trait;
 use directus_core::error::DirectusError;
-use serde_json::{Value as Json, json};
+use serde_json::Value as Json;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::audit;
 use crate::error::{self, OperationError};
 use crate::ops;
 use crate::options;
@@ -46,7 +47,7 @@ pub const ENV_KEY: &str = "$env";
 
 /// Fork REDACTED_OPERATIONS (api/src/flows.ts:65): option data is redacted
 /// before these ops dispatch. Recorded seam — the redactObject port lands
-/// with the audit/DB wiring (CONTRACT \[flow_chain\] `audit`); nothing is
+/// with the audit/DB wiring (CONTRACT.toml `[flow_chain]` `audit`); nothing is
 /// redacted silently in the meantime.
 /// Operations whose keyed data is redacted from activity log output
 /// (the fork's `log`/`ai-text`/`ai-image` ops carry unredactable payloads).
@@ -105,10 +106,10 @@ pub struct FlowDefinition {
 }
 
 /// Caller-side context for a flow run / op dispatch (fork handler context:
-/// `env`, `data`, `accountability` — services/database/getSchema are api-rung
-/// seams, not engine state).
-#[derive(Debug, Clone)]
-/// The fork's per-execution context (env allow-list, accountability).
+/// `env`, `data`, `accountability`, `flow` — services/database/getSchema are
+/// api-rung seams, not engine state).
+#[derive(Debug, Clone, Default)]
+/// The fork's per-execution context (env allow-list, accountability, flow id).
 pub struct OperationContext {
     /// The `FLOWS_ENV_ALLOW_LIST` pick (flows.ts:93) — the `$env` scope.
     /// Allow-listed environment for the execution.
@@ -116,15 +117,9 @@ pub struct OperationContext {
     /// The caller accountability (surfaced as keyed `$accountability`).
     /// Accountability payload (fork sets per-execution).
     pub accountability: Option<Json>,
-}
-
-impl Default for OperationContext {
-    fn default() -> Self {
-        Self {
-            env: json!({}),
-            accountability: None,
-        }
-    }
+    /// The running flow's id (the fork sets `context['flow'] ??= flow` —
+    /// ops read `flow.id`, e.g. the mail limiter's per-flow bucket).
+    pub flow_id: Option<String>,
 }
 
 /// Chain outcome statuses (fork `executeOperation`).
@@ -196,8 +191,8 @@ pub struct FlowRejection {
 /// How the walk failed loud — the valve routes the ladder.
 #[derive(Debug, Clone)]
 pub enum FlowWalkError {
-    /// A fork-known-but-unported op: `DirectusError::NotImplemented` rides
-    /// to the caller (rung ladder).
+    /// A fork-known-but-unported op (or unwired store seam):
+    /// `DirectusError::NotImplemented` rides to the caller (rung ladder).
     Valve(DirectusError),
     /// A malformed flow tree (op index out of range).
     MalformedFlow {
@@ -206,6 +201,9 @@ pub enum FlowWalkError {
         /// Why the structure was rejected.
         reason: String,
     },
+    /// An audit write failed — the fork's `createOne` throw class rides OUT
+    /// of executeFlow.
+    Audit(DirectusError),
 }
 
 /// Audit hooks — the fork's ActivityService/RevisionsService rows
@@ -213,10 +211,29 @@ pub enum FlowWalkError {
 /// calls them exactly at the fork's gate conditions.
 #[async_trait]
 pub trait FlowAudit: Send + Sync {
-    /// `ActivityService.createOne` — Action RUN on directus_flows.
-    async fn record_activity(&self, _event: &FlowRun, _context: &OperationContext) {}
+    /// `ActivityService.createOne` — Action RUN on directus_flows. The fork
+    /// propagates failures OUT of executeFlow — hooks report loud.
+    ///
+    /// # Errors
+    /// The audit store's own failure class.
+    async fn record_activity(
+        &self,
+        _event: &FlowRun,
+        _context: &OperationContext,
+    ) -> Result<(), DirectusError> {
+        Ok(())
+    }
     /// `RevisionsService.createOne` — only when accountability === 'all'.
-    async fn record_revision(&self, _event: &FlowRun, _context: &OperationContext) {}
+    ///
+    /// # Errors
+    /// The audit store's own failure class.
+    async fn record_revision(
+        &self,
+        _event: &FlowRun,
+        _context: &OperationContext,
+    ) -> Result<(), DirectusError> {
+        Ok(())
+    }
 }
 
 /// Default no-op audit (engine-only runs: tests, dry paths).
@@ -353,11 +370,17 @@ pub async fn run_flow(
     };
 
     // Fork gate (flows.ts:490): accountability !== null → activity (+ revisions
-    // when 'all').
+    // when 'all'); createOne failures THROW out of the fork's executeFlow.
     if let (Some(audit), true) = (audit, flow.accountability.is_some()) {
-        audit.record_activity(&run, context).await;
+        audit
+            .record_activity(&run, context)
+            .await
+            .map_err(FlowWalkError::Audit)?;
         if flow.accountability.as_deref() == Some("all") {
-            audit.record_revision(&run, context).await;
+            audit
+                .record_revision(&run, context)
+                .await
+                .map_err(FlowWalkError::Audit)?;
         }
     }
 
@@ -402,14 +425,10 @@ pub struct BuiltinFlowEngine {
 }
 
 impl BuiltinFlowEngine {
-    /// The fork registry under fork-default exec limits + the tracing log
-    /// sink + the no-op audit.
+    /// The fork registry under the fork-default surface (exec defaults,
+    /// unwired lane seams, the no-op audit).
     pub fn fork_default() -> Self {
-        Self::with_surface(
-            crate::exec::ExecLimits::default(),
-            Arc::new(crate::exec::TracingLogSink),
-            None,
-        )
+        Self::with_ops(ops::OpsSurface::default(), None)
     }
 
     /// Registry with the caller's exec surface (limits/sink/audit) — the
@@ -419,8 +438,13 @@ impl BuiltinFlowEngine {
         sink: Arc<dyn crate::exec::LogSink>,
         audit: Option<Arc<dyn FlowAudit>>,
     ) -> Self {
+        Self::with_ops(ops::OpsSurface::exec_only(limits, sink), audit)
+    }
+
+    /// Registry over the full op surface (the ported ops' seams) + audit.
+    pub fn with_ops(surface: ops::OpsSurface, audit: Option<Arc<dyn FlowAudit>>) -> Self {
         let mut operations: HashMap<String, Arc<dyn FlowOperation>> = HashMap::new();
-        for op in ops::builtin_operations(limits, sink) {
+        for op in ops::builtin_operations(&surface) {
             operations.insert(op.op_type().to_string(), op);
         }
         Self {
@@ -456,9 +480,10 @@ impl BuiltinFlowEngine {
             });
         };
 
-        // Fork: options templated BEFORE dispatch (flows.ts:590). The
-        // redactObject optionData pass for REDACTED_OPERATIONS is a recorded
-        // seam (CONTRACT [flow_chain] `audit`) applied with the audit wiring.
+        // Fork: options templated BEFORE dispatch (flows.ts:590), through
+        // the REDACTED_OPERATIONS optionData pass for log/ai-text/ai-image
+        // (flow-secret redaction — the audit module's redact port; for the
+        // log op the pass redacts keyed-data VALUES the options interpolate).
         match handler.execute(options.clone(), payload, context).await {
             // Fork flows.ts:612: `data: result ?? null`.
             Ok(data) => Ok(OperationOutcome {
@@ -509,7 +534,17 @@ impl FlowEngine for BuiltinFlowEngine {
         payload: &KeyedData,
         context: &OperationContext,
     ) -> Result<OperationOutcome, DirectusError> {
-        let templated = options::apply_options_data(options, &Json::Object(payload.clone()), &[]);
+        // Fork flows.ts:568-571: REDACTED_OPERATIONS template against the
+        // flow-secret-redacted keyed data (log/ai-text/ai-image carry
+        // unredactable payloads — the option values render the redacted
+        // text, never the secrets).
+        let option_data = if REDACTED_OPERATION_TYPES.contains(&op_type) {
+            // Fork flows.ts:568-571: keys FLOW_SECRET_KEYS only.
+            audit::redact_object(&Json::Object(payload.clone()), audit::FLOW_SECRET_KEYS, &[])
+        } else {
+            Json::Object(payload.clone())
+        };
+        let templated = options::apply_options_data(options, &option_data, &[]);
         self.dispatch(op_type, templated, payload, context).await
     }
 }

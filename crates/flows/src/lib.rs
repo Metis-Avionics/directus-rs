@@ -20,10 +20,15 @@
 //! * [`engine`] — the [`engine::FlowEngine`] seam (+ [`engine::BuiltinFlowEngine`])
 //!   and the chain walk (`run_flow`): keyed data, successors, statuses,
 //!   activity/revision audit hooks, `error_on_reject` and `return:` semantics.
-//! * [`ops`] — the fork's 17 operation types; `exec` implemented, the
-//!   remaining 16 as typed `NotImplemented` valves ([`ops::ValveOperation`]) —
-//!   the rung-ladder semantics from `crates/core`, routes loud, never fakes a
-//!   chain reject.
+//! * [`ops`] — the fork's 17 operation types; TEN ported natively (exec on
+//!   rquickjs, plus log/sleep/transform/throw-error/condition/request/mail/
+//!   notification/trigger over their seams), the remaining 7 as typed
+//!   `NotImplemented` valves ([`ops::ValveOperation`]) — the rung-ladder
+//!   semantics from `crates/core`, routes loud, never fakes a chain reject.
+//! * [`audit`] — the flow-run activity/revision rows (fork flows.ts:490-531)
+//!   through DataAccess + the `redactObject` port (FLOW_SECRET_KEYS +
+//!   env-value substring redaction).
+//! * [`audit`] — the flow-run audit rows + the fork's redactObject port.
 //! * [`marshal`] — the JS ↔ JSON boundary with the fork's deepMap semantics
 //!   (undefined → null; the stringify validation runs in-context first, exactly
 //!   like the fork, so circular/bigint rejects carry native engine bytes).
@@ -48,6 +53,7 @@
 //! to the next rung. Unknown operation types keep the fork's `unknown`
 //! chain outcome. Neither is ever folded into a success.
 
+pub mod audit;
 pub mod contract;
 pub mod engine;
 pub mod error;
