@@ -709,3 +709,65 @@ main tree.
   tree carried a missing_docs sweep (staged Cargo.toml lint + unstaged doc hunks across
   crates) — commits here add only MITRED-WATCH-owned files (new files + living.toml +
   SESSION_NOTES) and leave the sweep untouched.
+Session notes — M4 wave 2 EXEC-EMBED (m4/exec-embed worktree, crates/flows)
+
+- **Done** (2026-12-15): `crates/flows` 0.1.0 skeleton compiles green in the
+  worktree gate. The fork's ONLY JS operation, `exec`, now runs on an
+  embedded **rquickjs =0.15.0** engine (crates.io max stable 2026-11-27,
+  not yanked, MSRV 1.87 < toolchain 1.99.0; verified via the crates.io API).
+  Fork parity: fresh Runtime+Context per call (fork: fresh ivm.Isolate per
+  call), fork globals (`global`/`process.env` from keyed `$env ?? {}`/
+  `module.exports = null`/`console.*` → LogSink with unpackArgs), the ivm
+  env-knob check bytes mirrored (`memoryLimit must be a number` / `must be
+  at least 8` / `timeout must be a 32-bit number`), per-phase interrupt-
+  deadline + wall-clock backstop for parked promises (ivm promise:true
+  semantics), the fork's exact outcome classification (Error → {name,message}
+  minus stack; string throws JSON-parse-else-raw incl. the __proto__ guard;
+  objects as-is; `result ?? null`), and the fork's in-context
+  JSON.stringify validation FIRST so circular/BigInt rejects ride native
+  engine bytes. Limits: FLOWS_RUN_SCRIPT_MAX_MEMORY (32 MB default) +
+  FLOWS_RUN_SCRIPT_TIMEOUT (10000 ms default) mirrored; script-size cap is
+  FLOW-RS-ONLY (fork has NO script-size knob — recorded, default 1 MiB).
+  Flow-chain seam: `FlowEngine::execute_operation(op_type, payload,
+  context)` (+ options-carrying variant, the fork's actual dispatch shape),
+  `run_flow` walks the fork chain (keyed data $trigger/$last/$accountability/
+  $env, resolve/reject/unknown successors, activity/revision FlowAudit
+  hooks at the fork gates, error_on_reject → typed FlowRejection carrying
+  keyedData[$last] verbatim, `return: $all|<path>`), options templating =
+  applyOptionsData port ({{ path }} full-tag rides objects; inline
+  stringify semantics incl. `typeof null === 'object'`), and ALL 17 fork op
+  ids registered — exec real, 16 typed `ValveOperation`s raising
+  `DirectusError::NotImplemented` (rung-ladder, never folded into a chain
+  reject); unknown ids keep the fork's `unknown` outcome.
+- **Divergence ledger**: `crates/flows/CONTRACT.toml [exec.divergences]` —
+  fork-byte vs our-byte for timeouts ({InternalError,interrupted} vs
+  'Script execution timed out.'), OOM ({InternalError,out of memory} vs
+  'Array buffer allocation failed'), syntax/import (quickjs SyntaxError
+  bytes vs V8+ivm frames), BigInt/circular (in-context stringify natives),
+  export-not-callable + code-not-string + env-knobs = BYTE-PARITY rows
+  (surfaces we own emit fork bytes), plus parity RECORDS: require/import
+  denial + stack overflow carry fork-identical bytes ('require is not
+  defined', 'Maximum call stack size exceeded'). Surface bytes asserted by
+  tests so a quickjs bump flips rows loud. Live-oracle check: the fork's
+  own `operations/exec` vitest suite 13/13 on this machine at stage time.
+- **Tests**: 45 green (7 contract incl. manifest/pin scans, 11 negative
+  limits/surface, 15 outcome battery mirroring index.test.ts, 2 proptest =
+  payload round-trip + size guard, 10 chain battery: keyed data, reject
+  branches, unknown, valves ×16, templating, audit gates, error_on_reject,
+  return projection). Loom: compile-gate green (`--features loom-tests`);
+  no shared-state hot path — posture pinned in src/loom_model.rs ( Send/
+  Sync assertions), documented in CONTRACT [loom].
+- **Next**: api-rung wiring (FlowEngine behind the flows rung; env knob
+  binding incl. an env NAME for the ours-only script-size cap — pick e.g.
+  FLOWS_RUN_SCRIPT_MAX_SIZE with the api env row), op-by-op ports beyond
+  exec (request/sleep/log/transform natural next), FlowAudit DB wiring +
+  redactObject optionData pass, micromustache edge cases beyond the subset.
+- **Risks**: rquickjs OOM is CATCHABLE in quickjs (ivm's was fatal) — a
+  catch+retry loop still terminates via the interrupt deadline ✓ but
+  scripts touching $last.message bytes (timeout/BigInt/circular/syntax
+  wording) see engine-native text, not ivm's — templating users must not
+  match on ivm error strings (ledgered, loud); quickjs stack is smaller
+  (256 KiB vs V8 isolate) → deep recursion fails earlier (no knob selects
+  it; recorded). Engine compile weight is moderate (quickjs-ng C build via
+  cc; workspace clippy ~2 min warm), no bindgen/libclang needed.
+

@@ -13,6 +13,7 @@ members = [
     "crates/ext-host",
     "crates/router",
     "crates/api",
+    "crates/flows",
     "crates/xtest",
     "crates/web",
     "tests/web/e2e",
@@ -47,6 +48,7 @@ directus-cache = { path = "crates/cache", version = "0.1.0" }
 directus-store = { path = "crates/store", version = "0.1.0" }
 directus-agents = { path = "crates/agents", version = "0.1.0" }
 directus-router = { path = "crates/router", version = "0.1.0" }
+directus-flows = { path = "crates/flows", version = "0.1.0" }
 directus-web = { path = "crates/web", version = "0.1.0" }
 directus-testkit = { path = "testkit", version = "0.1.0" }
 directus-xtest = { path = "crates/xtest", version = "0.1.0" }
@@ -95,62 +97,30 @@ uuid = "=1.29.3"
 # Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
 # See README.md and docs/PLATFORM_INTEGRATION.md.
 rig-core = "=0.48.0-rc.2"
-
-# ── M4 extension host (crates/ext-host) ───────────────────────────
-# Embedded sandbox-class engine. Verified on crates.io 2026-12-15: max stable
-# 0.414.0; the crate declares NO rust_version — MSRV compatibility is proven
-# by the bounded compile probe recorded in crates/ext-host/CONTRACT.toml.
-# Feature set: default-features OFF, exactly [v8, reactor-tokio] (probe
-# finding: 0.414.0 hard-requires a reactor — DefaultReactor is gated behind
-# reactor-tokio, runtime/jsrealm.rs:35 fails E0432 without it; the heavier
-# v8_use_custom_libcxx default stays off).
-# DEFAULT-OFF posture: the ext-host crate's pure-logic surface (scope/policy/
-# parity/event/platform seams) compiles without it; feature `host` gates the
-# `src/engine.rs` V8 glue (see the CONTRACT.toml engine-decision row).
-deno_core = { version = "=0.414.0", default-features = false, features = ["v8", "reactor-tokio"] }
-# The directus:ai platform seam's framework pin lives here (rig-core via
-# crates/agents); async-trait rides the daf-messaging worker contract impls
-# (the Worker trait is async_trait-typed). Exact pins per AGENTS section 1;
-# verified on crates.io 2026-12-15 (max stable 0.1.92 — compatible with the
-# theDAF "0.1" line, so the tree unifies on one version).
-async-trait = "=0.1.92"
-# daf-messaging (directus:workers platform SDK): crates.io max stable 0.3.1
-# is BEHIND the theDAF workspace line (0.3.4) — not yet indexed, so this is a
-# path dep with an exact pin per AGENTS §1. The post-publish flip (path →
-# registry `=0.3.4`) is the recorded row in crates/ext-host/CONTRACT.toml.
-daf-messaging = { path = "/home/mint/theDAF/crates/daf-messaging", version = "=0.3.4" }
-# Same publishing line as daf-messaging (max stable on crates.io is behind the
-# local 0.3.4) — same path+exact-pin posture, same post-publish flip row.
-daf-crypto = { path = "/home/mint/theDAF/crates/daf-crypto", version = "=0.3.4" }
-# deno_error — the deno_core 0.414.0 op-error type (JsErrorBox); already in
-# the lock through deno_core's own =0.7.1 pin, so one exact version unifies.
-deno_error = "=0.7.1"
-
-# ── Track C: Dioxus console (crates/web) — user-signed-off pins ────────
-# =0.7.10 EXACT: the contract gate proves the pin three places at once
-# (crates/web/tests/contract.rs reads this table). default-features OFF —
-# the console enables exactly the features its sources use (feature
-# inventory: crates/web/src/lib.rs; machete-clean per AGENTS.md §1).
-# Deliberately off: launch (the api crate runs the merged router), logger,
-# devtools, asset/cli-config/mounted (M2 asset wave), web/desktop/hydration.
-dioxus = { version = "=0.7.10", default-features = false, features = [
-    "macro", "html", "signals", "hooks", "document", "warnings",
-    "router", "fullstack", "server",
-] }
-# Direct edge to the fullstack runtime the console consumes — its reqwest
-# re-export drives the UI→API probe transport (crates/web/src/api.rs), and
-# the #[server] macro rides the same runtime.
-dioxus-fullstack = { version = "=0.7.10", default-features = false }
-
-# ── dev-only ─────────────────────────────────────────────────────
-tower = { version = "=0.5.3", features = ["util"] }
-# xtest conformance-harness battery + engine trust-boundary proptests (merged;
-# exact pins, see AGENTS.md): proptest at trust boundaries (filter grammar,
-# fields-path parsing); loom behind the `loom-tests` cfg feature; toml parsed
-# by the contract test that machine-checks living.toml.
+# Conformance battery deps lost in the exec-embed union (restored): proptest
+# at trust boundaries, loom behind the loom-tests cfg feature.
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 loom = { version = "=0.7.3" }
+# Dev-only integration glue (tower Server util used in the api harness).
+tower = { version = "=0.5.3", features = ["util"] }
+# ── M4 extension host (crates/ext-host) ───────────────────────────
+# Embedded sandbox-class engine. deno_core 0.414.0 verified by the bounded
+# compile probe (crates/ext-host/CONTRACT.toml [engine.probe], prebuilt V8);
+# reactor-tokio hard-required (runtime/jsrealm.rs:35). DEFAULT-OFF `host`
+# feature gates the V8 glue.
+deno_core = { version = "=0.414.0", default-features = false, features = ["v8", "reactor-tokio"] }
+deno_error = "=0.7.1"
+async-trait = "=0.1.92"
+# daf-messaging / daf-crypto (platform SDK deps): crates.io max stable 0.3.1
+# is behind the theDAF 0.3.4 line — path+exact-pin until the batch publishes
+# (post-publish flip row in ext-host CONTRACT.toml [platform]).
+daf-messaging = { path = "/home/mint/theDAF/crates/daf-messaging", version = "=0.3.4" }
+daf-crypto = { path = "/home/mint/theDAF/crates/daf-crypto", version = "=0.3.4" }
+# ── flows `exec` op engine (doctrine Q7=B) ────────────────────────
+rquickjs = { version = "=0.15.0", features = ["futures"] }
+# ── Track C console (crates/web) ─────────────────────────────────
+# dioxus 0.7.10 — user-signed-off pin (alpha 0.8 line deliberately deferred);
+# fullstack server mode; the axum 0.8.9 unification is the router-merge seam.
+dioxus = { version = "=0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "document", "warnings", "router", "fullstack", "server"] }
+dioxus-fullstack = { version = "=0.7.10", default-features = false }
 
-[profile.release]
-strip = "debuginfo"
-lto = "thin"
