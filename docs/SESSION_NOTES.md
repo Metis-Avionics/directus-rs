@@ -109,3 +109,82 @@ ends without an entry here is unfinished.
 - Shared machine load: loom full run + soak stay OFF by default in ci
   (`--loom` opt-in; soak is a separate subcommand). Full loom model measures
   <0.1s if ever enabled by default.
+
+---
+
+## Session W3-ci-repair-hooks (2026-12-15)
+
+**done**
+- CI failure (GitHub run 49545412705) root-caused:
+  `policy::tests::accepts_the_well_formed_record` (xtask/src/policy.rs:371)
+  built its synthetic record with the record's dev-host absolute repos paths
+  (`/home/mint/directus-rs`); a CI host cannot resolve them, the policy report
+  flagged `repos.*: path does not exist`, and the assert panicked. A dev-host
+  literal in a test, not a logic bug.
+- Policy gate made **host-aware** (port of the program's xtask_validate.py
+  semantics kept identical otherwise; no gate-step reordering): declared
+  absolute paths (repos paths, enforced evidence) that do not exist on this
+  host now degrade LOUDLY-TYPED to the note class
+  `path-unresolvable-nonhost` (`PATH_UNRESOLVABLE_NONHOST`) — still listed in
+  gate output (`POLICY NOTE:`), never failing CI. Where the absolute path
+  exists (its own host) it still resolves and links exactly as before, with
+  no note. Relative paths keep loud semantics on every host (missing relative
+  path = failure), so both sides are testable portably. The one host literal
+  the port carried (`directus/…` cross-repo evidence under the dev home)
+  now resolves from `$HOME` at runtime. Tests rebuilt on tempdir synthetic
+  records (`TempRecord`, serial-numbered, drop-cleaned): zero `/home/mint`
+  literals anywhere under xtask/.
+- xtask gate reshaped for the mirror mandate: `GATE_FULL` declared ONCE
+  (seven steps, unchanged order — `gate_order_is_seven_steps` now derives from
+  it); `cargo xtask ci --fast` is the gate's compilation prefix derived from
+  the same declaration (slots 1–2 verbatim: fmt-check, clippy; slot 3 in its
+  compilation-only form: `cargo check --workspace --all-targets`). Unit tests
+  pin: fast-prefix-of-full, and the exact invocations in
+  hooks/ci.yml/living.toml `[contract.githooks]` — one gate, three invocation
+  sites, no drifting copies. New standalone `cargo xtask check` exposes the
+  compile slot.
+- `.githooks/{pre-commit,commit-msg,pre-push}` created (`chmod +x`) and wired
+  with `git config core.hooksPath .githooks`:
+  * **pre-commit** — `cargo xtask ci --fast` (rustfmt, clippy `-D warnings`,
+    workspace compile — CI's semantics at fast scope), THEN additive tetanus
+    quick-greps on staged ADDED lines (theDAF power_of_ten_rust.py 7/1 quick
+    mirror): no added `.unwrap()` in `crates/` outside tests/ffi paths, no
+    added `unsafe {` outside `crates/*ffi*`; deny with file:line, exit 1.
+  * **commit-msg** — authorship gate (theSix `[verification.attribution]`
+    trailer-key parity): rejects lines whose pre-colon key normalizes
+    (lowercase, `-`/`_`/whitespace removed) to `coauthoredby`, any
+    `generated with/by` trailer, any 🤖 (U+1F916) marker; banned VALUES are
+    never echoed. The sims caught an awk defect before it shipped (default FS
+    kept the colon glued to the key, so the ban never fired) — fixed with
+    `-F:` and re-verified across six spellings.
+  * **pre-push** — full `cargo xtask ci` (the seven-step gate, same as CI).
+- Machine-checked hook contract: living.toml `[contract.githooks]` (exact
+  invocations, lane model, bypass warning) is proven by
+  crates/xtest/tests/contract.rs with include_str!-pinned hook files AND by
+  the xtask invocation test; AGENTS.md §7 + §2 document the lanes, the
+  structural mirror, and the `--no-verify` emergency (bypassed pushes are
+  escalated to the user). ci.yml untouched (already invokes `cargo xtask ci`).
+- Verification battery: `bash -n` on all hooks; pre-commit sims (baseline
+  pass; staged `.unwrap()` → fast lane green then tetanus deny file:line;
+  staged `unsafe {` in a non-ffi path → rule 1 deny file:line; staged
+  `.unwrap()` in an ffi path → exempt, pass); commit-msg sims (clean pass,
+  six trailer spellings reject, robot marker rejects, `Generated with/by`
+  reject, value redaction verified, trailer-less textual mentions pass);
+  end-to-end `git commit` with a banned trailer rejected (HEAD unchanged) and
+  a clean commit accepted through the fast lane (reset away after the probe).
+
+**next**
+- Orchestrator pushes; watch the CI run: `POLICY NOTE:` lines for the four
+  dev-host repos paths are EXPECTED (listed, non-fatal — the point of the
+  nonhost class).
+- Consider a history-scanning authorship gate inside xtask for pre-existing
+  commits (commit-msg covers only new messages).
+- If the record ever wants strict CI parity, relative repos paths would make
+  every path resolvable everywhere — a future wave's decision.
+
+**risks**
+- pre-commit runs clippy + workspace check on every commit (mirror mandate:
+  no skip logic); first runs after cache eviction pay compile cost.
+- commit-msg bans only NEW messages; history scanning is future work.
+- The nonhost note class is a deliberate softening for absolute paths only;
+  relative path checks stay loud — keep tests relative or tempdir-anchored.
