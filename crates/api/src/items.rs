@@ -34,6 +34,13 @@ use directus_query::qs::parse_qs;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Gate actions (fork `PermissionsAction` — `read`/`create`/`update`/`delete`).
+/// The read paths gate with `read`; the create path gates with `create`
+/// (fork: `createOne` → `assertCollectionActive('create')`,
+/// services/items.ts:123).
+const READ_ACTION: &str = "read";
+const CREATE_ACTION: &str = "create";
+
 pub fn error_response(error: &DirectusError) -> Response {
     let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(ErrorEnvelope::single(error))).into_response()
@@ -134,8 +141,15 @@ async fn handle_read_many(
         return Ok(aggregate_crash_response(state, accountability.admin));
     }
 
-    let gate_outcome =
-        run_gate(state, &registry_schema, collection, accountability, &query).await?;
+    let gate_outcome = run_gate(
+        state,
+        &registry_schema,
+        collection,
+        accountability,
+        READ_ACTION,
+        &query,
+    )
+    .await?;
 
     let engine = directus_query::engine::Engine {
         db: &state.db,
@@ -252,8 +266,15 @@ async fn handle_read_one(
         return Ok(aggregate_crash_response(state, accountability.admin));
     }
 
-    let gate_outcome =
-        run_gate(state, &registry_schema, collection, accountability, &query).await?;
+    let gate_outcome = run_gate(
+        state,
+        &registry_schema,
+        collection,
+        accountability,
+        READ_ACTION,
+        &query,
+    )
+    .await?;
 
     let engine = directus_query::engine::Engine {
         db: &state.db,
@@ -312,6 +333,7 @@ async fn handle_create_one(
         &registry_schema,
         collection,
         accountability,
+        CREATE_ACTION,
         &gate_query,
     )
     .await?;
@@ -332,6 +354,19 @@ async fn handle_create_one(
 
 /// The create gate: requested fields = the payload keys (fork processAst on
 /// the create payload projection).
+///
+/// GRC control-test rung: the gate now runs with action `"create"` — fork
+/// `services/items.ts:123` `createOne` opens with
+/// `assertCollectionActive('create')`, whose non-admin miss renders
+/// `createCollectionForbiddenError` (`api/src/permissions/modules/assert-collection-active/assert-collection-active.ts:26-31`).
+/// Before this rung the port gated creates with `"read"` rows, so a
+/// read-only principal (the GRC auditor) could write findings — exposed and
+/// closed with the pack's permission matrix (CONTRACT-grc.toml
+/// `create-gate-action-is-create`). Parity note: the fork's createOne runs
+/// NO field-level processAst over create payload keys (collection-level
+/// access only); the port additionally validates payload keys against the
+/// create row's fields CSV — with `fields='*'` create rows the outcomes are
+/// identical.
 fn create_gate_query(payload: &Map<String, Value>) -> ItemsQuery {
     ItemsQuery {
         fields: Some(payload.keys().cloned().collect()),
@@ -346,6 +381,7 @@ async fn run_gate(
     registry_schema: &directus_schema::RegistrySchema,
     collection: &str,
     accountability: &Accountability,
+    action: &str,
     query: &ItemsQuery,
 ) -> Result<GateOutcome, DirectusError> {
     let context = GateContext {
@@ -374,7 +410,7 @@ async fn run_gate(
         &state.db,
         &context,
         accountability,
-        "read",
+        action,
         collection,
         &field_map_query,
         state.config.aggregate_parity(),
