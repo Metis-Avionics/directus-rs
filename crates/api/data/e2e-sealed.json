@@ -1,0 +1,18 @@
+{
+  "label": "e2e",
+  "duration_secs": 12.005525279,
+  "concurrency": 8,
+  "matrix_shapes": 56,
+  "requests": 20437,
+  "req_per_sec": 1702.0,
+  "latency_ns": {
+    "p50": 2120157,
+    "p95": 7610244,
+    "p99": 11855842,
+    "max": 33734846
+  },
+  "mode": "sealed",
+  "seal_layer": "theSealedEntry tier: thesix 0.6.1 Keyring.seal_self → open (ML-KEM-1024 + AEAD)",
+  "matrix": "crates/api/tests/goldens/matrix.json (56 shapes)",
+  "db": "sqlite in-memory, shadow-selftest seed shape"
+}
