@@ -15,3 +15,6 @@
 # Test / golden capture outputs (committed only when explicitly reviewed)
 /goldens/scratch/
 /shadow-diff/
+
+# Local security-scan outputs (run-scans.sh; findings land by review, not by default)
+/scan-local/

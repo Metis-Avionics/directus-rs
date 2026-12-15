@@ -37,6 +37,8 @@
 
 mod policy;
 
+mod tasks;
+
 use std::process::{Command, ExitCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +66,11 @@ enum Task {
     Ci,
     /// Duration-bounded capture+diff drift loop (default OFF in ci).
     Soak,
+    /// Boot the throwaway seeded scan target for the security scanners
+    /// (.github/workflows/security.yml, scripts/security/run-scans.sh):
+    /// directus_api on 127.0.0.1:<port> against a fixture-seeded sqlite,
+    /// bounded hold, cleanup on every exit path.
+    ScanTarget,
 }
 
 impl Task {
@@ -83,16 +90,32 @@ impl Task {
                 "check" if named.is_none() => named = Some(Self::Check),
                 "ci" if named.is_none() => named = Some(Self::Ci),
                 "soak" if named.is_none() => named = Some(Self::Soak),
+                "scan-target" if named.is_none() => named = Some(Self::ScanTarget),
                 "--loom" => options.loom = true,
                 "--fast" => options.fast = true,
                 "--keep-alive" => options.keep_alive = true,
                 "--secs" => options.secs_pending = true,
+                "--port" => options.port_pending = true,
+                "--binary" => options.binary_pending = true,
                 other => {
                     if options.secs_pending {
                         options.secs = other
                             .parse()
                             .map_err(|_| format!("--secs {other:?} is not a number of seconds"))?;
                         options.secs_pending = false;
+                    } else if options.port_pending {
+                        options.scan_port = Some(
+                            other
+                                .parse()
+                                .map_err(|_| format!("--port {other:?} is not a port number"))?,
+                        );
+                        options.port_pending = false;
+                    } else if options.binary_pending {
+                        if other.starts_with('-') {
+                            return Err(format!("--binary expects a path before {other:?}"));
+                        }
+                        options.scan_binary = Some(other.to_owned());
+                        options.binary_pending = false;
                     } else {
                         return Err(format!("unknown task or flag: {other}"));
                     }
@@ -100,6 +123,9 @@ impl Task {
             }
         }
         let task = named.ok_or("no task given")?;
+        if options.secs_pending || options.port_pending || options.binary_pending {
+            return Err("a trailing --secs/--port/--binary has no value".to_owned());
+        }
         if options.fast && task != Self::Ci {
             return Err("--fast is a scope of the ci gate (the pre-commit lane)".to_owned());
         }
@@ -146,16 +172,19 @@ impl Task {
                 &["test", "-p", "directus-xtest", "--test", "contract"],
             ),
             // `ci` is the composite gate (name sentinel in run()); `policy`
-            // runs in-process; `soak` delegates to the xtest binary.
+            // runs in-process; `soak` delegates to the xtest binary;
+            // `scan-target` boots + owns the api child (tasks/scan_target.rs).
             Self::Ci => ("ci", &[]),
-            Self::Policy | Self::Soak => ("", &[]),
+            Self::Policy | Self::Soak | Self::ScanTarget => ("", &[]),
             Self::Check => ("check", &["check", "--workspace", "--all-targets"]),
         }
     }
 }
 
-/// Flags accepted alongside a task (`ci --fast`, `ci --loom`, `soak --secs N`).
-#[derive(Debug, Default, Clone, Copy)]
+/// Flags accepted alongside a task (`ci --fast`, `ci --loom`, `soak --secs N`,
+/// `scan-target --secs N --port P --binary PATH`). Not `Copy`: the scan-target
+/// value flags carry owned options.
+#[derive(Debug, Default, Clone)]
 struct Options {
     /// ci: run the compilation prefix (pre-commit lane) instead of the full
     /// seven-step gate.
@@ -164,12 +193,20 @@ struct Options {
     loom: bool,
     /// soak: reuse a running reference instead of booting a fresh one.
     keep_alive: bool,
-    /// soak: wall-clock budget in seconds (xtask default 10).
+    /// soak: wall-clock budget in seconds (xtask default 10). scan-target:
+    /// maximum hold window in seconds (default `scan_target::DEFAULT_HOLD_SECS`).
     secs: u64,
     secs_pending: bool,
+    /// scan-target: `--port` override (`None` → 8057).
+    scan_port: Option<u16>,
+    port_pending: bool,
+    /// scan-target: `--binary PATH` — launch the prebuilt api binary directly
+    /// instead of `cargo run -p directus_api` (CI artifact fast path).
+    scan_binary: Option<String>,
+    binary_pending: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]>";
+const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]>";
 
 fn cargo_command() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo")))
@@ -312,7 +349,7 @@ fn run_loom_tests() -> bool {
 }
 
 /// The soak driver — delegates to the xtest binary (duration-bounded).
-fn run_soak(options: Options) -> bool {
+fn run_soak(options: &Options) -> bool {
     let mut command = cargo_command();
     command.args([
         "run",
@@ -341,12 +378,15 @@ fn run_soak(options: Options) -> bool {
     matches!(command.status(), Ok(status) if status.success())
 }
 
-fn run(task: Task, options: Options) -> bool {
+/// Run one task; the process exit verdict. Options are shared by reference —
+/// the ci gate re-runs its slots against the same flags.
+fn run(task: Task, options: &Options) -> bool {
     let (name, args) = task.cargo_args();
     if name != "ci" {
         return match task {
             Task::Policy => run_policy(),
             Task::Soak => run_soak(options),
+            Task::ScanTarget => tasks::scan_target::run(options, &workspace_root()),
             _ => execute(task, args),
         };
     }
@@ -390,7 +430,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match Task::parse(&args) {
-        Ok((task, options)) if run(task, options) => ExitCode::SUCCESS,
+        Ok((task, options)) if run(task, &options) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("[xtask] {error}\n{USAGE}");
@@ -486,7 +526,7 @@ mod tests {
             ("ci", &[] as &[&str]),
             "ci keeps its sentinel name"
         );
-        for task in [Task::Policy, Task::Soak] {
+        for task in [Task::Policy, Task::Soak, Task::ScanTarget] {
             assert_eq!(task.cargo_args().1, &[] as &[&str], "{task:?}");
         }
     }

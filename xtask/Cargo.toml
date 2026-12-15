@@ -10,6 +10,15 @@ publish = false
 [dependencies]
 # living.toml policy gate (Rust port of the program's xtask_validate.py).
 toml.workspace = true
+# scan-target: throwaway seeded sqlite via the SAME fixture APIs the selftest
+# uses (Db::connect + Sql::raw + execute_in_transaction; never network
+# mutation) and the fork-shaped session JWT mint (sign_access_jwt). All
+# workspace-pinned path deps (AGENTS.md §1; crates untouched — read-use only).
+directus-db.workspace = true
+directus-auth.workspace = true
+serde_json.workspace = true
+# scan-target seeding runs the async db calls on a current-thread runtime.
+tokio.workspace = true
 
 [lints]
 workspace = true
