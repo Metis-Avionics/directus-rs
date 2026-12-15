@@ -1,0 +1,113 @@
+# CONTRACT.toml — Track C machine-checked invariants (theDAF contract files
+# move with the code). Machine-checked by `crates/web/tests/contract.rs`,
+# which `include_str!`s BOTH this file and the workspace root `Cargo.toml`
+# and `living.toml`, proving:
+#   * the dioxus pin here equals the pin actually compiled,
+#   * the consumer rule holds against the real manifest,
+#   * the WCAG 2.2 AA e2e contract is declared where the runner can find it,
+#   * the M5 Studio-replacement parity gate is on the record,
+#   * every parity probe code exists in living.toml [contract.xtest.error_codes].
+
+schema = 1
+name = "track-c — web console (Dioxus)"
+record = "living.toml [[domains.interface]] rows (appended by the track-c wave)"
+
+[console]
+ssr_default = true
+# The console is mounted under one scoped prefix, nested INSIDE the api
+# crate's router (see src/router.rs). Paths outside the scope stay on the
+# API's own route table + ROUTE_NOT_FOUND fallback untouched.
+scope_prefix = "/console"
+# SSR is the default target. Hydration targets are NOT enabled in this
+# scaffold (no `web` facade feature, no wasm client bin yet): they arrive
+# with the M2 wave, both documented in docs/TRACK_C.md §roadmap.
+hydration_targets = ["web (planned M2)", "desktop (planned M2)"]
+# USER SIGNED OFF (program decision): exact pin, never drift without a new
+# sign-off. Enforced byte-for-byte against the workspace dependency table.
+dioxus_pin = "=0.7.10"
+
+[consumer]
+# The UI is a direct API consumer — mirrors the agents invariant (data access
+# ONLY through the gated store DataAccess repositories): the console never
+# links the data plane. It talks HTTP to the API and consumes envelope types.
+rule = "the UI is a direct API consumer; no server-side data access bypassing the API"
+allowed_internal_crates = ["directus-core"]
+forbidden_internal_crates = [
+    "directus-store",
+    "directus-db",
+    "directus-query",
+    "directus-schema",
+    "directus-permissions",
+    "directus-auth",
+    "directus-cache",
+    "directus-router",
+    "directus-agents",
+]
+
+[parity]
+# Error and data envelopes are rendered from the directus-core types
+# (ErrorEnvelope / DataEnvelope), in wire order (message, extensions…, code
+# last — serde_json preserve_order), NOT as freeform prose.
+standard = "UI renders API envelopes in the wire order of the API spec (code last)"
+probe_transport = "out-of-process HTTP via the fullstack runtime's reqwest re-export; unreachable API degrades LOUDLY (typed TransportFailure rendered on the page), never silently"
+
+[[parity.probes]]
+id = "ping"
+path = "/server/ping"
+method = "GET"
+expect_kind = "raw-text"
+expect_status = 200
+expect_text = "pong"
+fork_note = "api/src/app.ts: express res.send('pong') — text/html body"
+
+[[parity.probes]]
+id = "server_info"
+path = "/server/info"
+method = "GET"
+expect_kind = "data-envelope"
+expect_status = 200
+fork_note = "api/src/services/server.ts serverInfo() project read, { data } respond envelope"
+
+[[parity.probes]]
+id = "health_anonymous"
+path = "/server/health"
+method = "GET"
+expect_kind = "error-envelope"
+expect_status = 403
+expect_code = "FORBIDDEN"
+fork_note = "REBORN policy gate: /server/health is user-gated — anonymous 403 FORBIDDEN (api/src/middleware + negative suite)"
+record = "living.toml [contract.xtest.error_codes] FORBIDDEN"
+
+[a11y]
+# Full WCAG 2.2 AA scope (user decision): the gate is the E2E layer, not a
+# unit-level lint. Dual driver: axe-core rules under the Playwright backstop
+# (chromium + webkit) and a Ladybird WebDriver probe as the primary's own
+# cross-check (axerc/axe-core placeholder — documented, NOT wired: the M2
+# skeleton ships the scenario schema + typed adapter stubs only).
+standard = "WCAG 2.2 AA"
+axe_runner = "axe-core under playwright backstop drivers (chromium + webkit); placeholder documented in tests/web/e2e/src/a11y.rs — NOT wired in this scaffold (the M2 seam)"
+ladybird_probe = "Ladybird WebDriver (primary driver run carries its own a11y probe findings; divergences reported to the engine-compat matrix)"
+tags = ["wcag2a", "wcag2aa", "wcag22aa", "best-practice"]
+# The e2e SCHEMA enforces the AA tag set on every snapshot-a11y step today.
+schema_enforced_tags = ["wcag2a", "wcag2aa", "wcag22aa"]
+
+[a11y.status]
+scenario_schema = "enforced"
+axe_wiring = "planned"
+ladybird_probe = "planned"
+
+[m5.parity_gate]
+# The console REPLACES the Vue Studio by M5 ("Studio decision" in the record's
+# handover). What "functional parity" MEANS at the gate is an OPEN question —
+# docs/TRACK_C.md §Studio-parity enumerates candidate definitions for the
+# user; nothing declares parity until that choice is on the record.
+goal = "the Dioxus console replaces the Vue Studio by M5; retirement of the Studio is gated on functional parity"
+definition = "OPEN — decision needed (docs/TRACK_C.md §Studio-parity: candidates A/B/C)"
+parity_scenarios_min = 3
+
+[statuses]
+# Loud status vocabulary, same discipline as living.toml: no soft statuses.
+# enforced rows are backed by on-disk evidence (tests/contract.rs resolves
+# every enforced row's evidence path).
+schema = 1
+rows = ["planned", "in-progress", "enforced"]

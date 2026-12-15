@@ -13,6 +13,8 @@ members = [
     "crates/router",
     "crates/api",
     "crates/xtest",
+    "crates/web",
+    "tests/web/e2e",
     "xtask",
     "testkit",
 ]
@@ -80,6 +82,22 @@ uuid = "=1.29.3"
 # Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
 # See README.md and docs/PLATFORM_INTEGRATION.md.
 rig-core = "=0.48.0-rc.2"
+
+# ── Track C: Dioxus console (crates/web) — user-signed-off pins ────────
+# =0.7.10 EXACT: the contract gate proves the pin three places at once
+# (crates/web/tests/contract.rs reads this table). default-features OFF —
+# the console enables exactly the features its sources use (feature
+# inventory: crates/web/src/lib.rs; machete-clean per AGENTS.md §1).
+# Deliberately off: launch (the api crate runs the merged router), logger,
+# devtools, asset/cli-config/mounted (M2 asset wave), web/desktop/hydration.
+dioxus = { version = "=0.7.10", default-features = false, features = [
+    "macro", "html", "signals", "hooks", "document", "warnings",
+    "router", "fullstack", "server",
+] }
+# Direct edge to the fullstack runtime the console consumes — its reqwest
+# re-export drives the UI→API probe transport (crates/web/src/api.rs), and
+# the #[server] macro rides the same runtime.
+dioxus-fullstack = { version = "=0.7.10", default-features = false }
 
 # ── dev-only ─────────────────────────────────────────────────────
 tower = { version = "=0.5.3", features = ["util"] }

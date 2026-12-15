@@ -1,0 +1,26 @@
+# auth-login-flow — login attempt with bad credentials must surface the
+# API's own INVALID_CREDENTIALS envelope (wire parity at the UI layer).
+# The login flow itself is wired at M4 (auth wave); the schema + selectors
+# are pinned now so the wired page cannot drift from the contract.
+id = "auth-login-flow"
+title = "Console login with invalid credentials surfaces the API error envelope"
+drivers = { primary = "ladybird-webdriver", backstop = ["playwright-chromium", "playwright-webkit"] }
+preconditions = ["seeded-admin-user", "fresh-boot"]
+steps = [
+  { action = { navigate = { url = "/console" } }, expect = [
+    { element-visible = { target = "[data-testid=console-landing]" } },
+  ] },
+  { action = { navigate = { url = "/console/auth-gate" } }, expect = [
+    { element-visible = { target = "[data-testid=auth-gate]" } },
+    { element-visible = { target = "[data-testid=auth-form]" } },
+  ] },
+  { action = { fill = { target = "[data-testid=auth-email]", value = "e2e-runner@example.invalid" } } },
+  { action = { fill = { target = "[data-testid=auth-password]", value = "wrong-password" } } },
+  { action = { submit = { target = "[data-testid=auth-form]" } }, expect = [
+    { error-envelope = { code = "INVALID_CREDENTIALS", status = 401 } },
+    { text-visible = { text = "Invalid user credentials." } },
+  ], note = "the envelope must render message-first, code-last (render parity); message is the fork-cited taxonomy text" },
+  { action = { snapshot-a11y = { tags = ["wcag2a", "wcag2aa", "wcag22aa", "best-practice"] } }, expect = [
+    "a11y-clean",
+  ] },
+]

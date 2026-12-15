@@ -1,0 +1,57 @@
+[package]
+name = "directus-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Track C — the Dioxus fullstack console: SSR-first UI that is a direct consumer of the Directus API envelopes"
+
+[features]
+# The #[server] macro requires a `server` feature on the calling crate so
+# its cfg arms are checkable: the console IS a server-side build by default
+# (SSR-first). The M2 client/wasm build will compile this crate with the
+# `web` facade feature and no-default-features, selecting the client arm —
+# same sources, no re-plumbing.
+default = ["server"]
+server = []
+
+[dependencies]
+# Track C consumer rule (crates/web/CONTRACT.toml [consumer]): the console is a
+# direct API consumer. The ONLY internal crate it may link is directus-core —
+# the wire envelopes ({ errors: [...] } / { data }) and the exception taxonomy
+# it renders. Everything else (store/db/query/schema/permissions/…) is an
+# API-internal; the machine check lives in tests/contract.rs.
+directus-core = { workspace = true }
+
+# Router merge seam: crates/web::router() returns this exact axum type. The
+# workspace pin (=0.8.9) is what the api crate uses, and dioxus-server's own
+# requirement (^0.8.4) unifies onto the SAME axum instance — see the module
+# docs of src/router.rs for the merge contract.
+axum = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Typed error payloads (the loud-degradation failures: ContractError,
+# ContractProbeFailure).
+thiserror = { workspace = true }
+# CONTRACT.toml is parsed at run time (compile-time-embedded bytes) to drive
+# the parity probes; the same toml crate is re-used for the living.toml
+# cross-checks in tests.
+toml = { workspace = true }
+
+# The Dioxus facade, features chosen in [workspace.dependencies] — exact
+# user-signed-off pin =0.7.10, default-features off, exactly what the sources
+# use (inventory: crates/web/src/lib.rs).
+dioxus = { workspace = true }
+# Direct edge to the fullstack runtime: the reqwest re-export drives the
+# UI→API probe transport (see src/api.rs). Declared explicitly so the seam is
+# visible in the manifest and machete-clean.
+dioxus-fullstack = { workspace = true }
+
+[dev-dependencies]
+# ServiceExt::oneshot for the router merge-seam tests, and the loopback axum
+# server the probe wire-tests drive (tests/probe_live.rs) — the M0 API
+# surfaces are replayed behind an in-memory router.
+tokio = { workspace = true }
+tower = { workspace = true }

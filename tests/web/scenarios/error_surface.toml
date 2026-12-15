@@ -1,0 +1,24 @@
+# error-surface — failure surfaces must render the API's own envelope shape.
+# The scaffold-exercisable slice: the parity-health probe battery renders the
+# anonymous /server/health 403 FORBIDDEN envelope (REBORN policy gate quirk,
+# living.toml [contract.xtest.error_codes]) — wire-shaped, code-last. The
+# broader anonymous-content journey rides the M4 auth/content pages.
+id = "error-surface"
+title = "Failure surfaces render the API error envelope verbatim (code last)"
+drivers = { primary = "ladybird-webdriver", backstop = ["playwright-chromium", "playwright-webkit"] }
+preconditions = ["anonymous-session", "fresh-boot"]
+steps = [
+  { action = { navigate = { url = "/console" } }, expect = [
+    { element-visible = { target = "[data-testid=console-landing]" } },
+  ] },
+  { action = { navigate = { url = "/console/parity-health" } }, expect = [
+    { element-visible = { target = "[data-testid=parity-report]" } },
+  ] },
+  { action = { wait-visible = { target = "[data-testid=parity-probe]" } }, expect = [
+    { error-envelope = { code = "FORBIDDEN", status = 403 } },
+    { text-visible = { text = "You don't have permission to access this." } },
+  ], note = "the FORBIDDEN probe row renders the failure envelope in wire order — message first, code last" },
+  { action = { snapshot-a11y = { tags = ["wcag2a", "wcag2aa", "wcag22aa", "best-practice"] } }, expect = [
+    "a11y-clean",
+  ], note = "the envelope surfaces (error + malformed + transport) must themselves be a11y-clean" },
+]
