@@ -643,7 +643,13 @@ impl Engine<'_> {
         // pg/sqlite, MySQL's alphabetical dictionary order on mysql), and a
         // raw `SELECT *` would ride the table's definition order instead.
         let mut select = Sql::empty();
-        select.push_raw("SELECT ");
+        select.push_raw(if self.dialect() == Dialect::MsSql {
+            // knex-mssql lowering: `SELECT TOP (1) …` (the limit renders in
+            // the prefix; no LIMIT suffix exists in T-SQL).
+            "SELECT TOP (1) "
+        } else {
+            "SELECT "
+        });
         select.push_raw(
             &meta
                 .field_order
@@ -656,7 +662,7 @@ impl Engine<'_> {
         select.push_raw(&self.dialect().quote_identifier(collection));
         select.push_raw(" ORDER BY ");
         select.push_raw(&self.dialect().quote_identifier(&meta.primary));
-        select.push_raw(" DESC LIMIT 1");
+        select.push_raw(" DESC");
 
         let rows = self.db.fetch_rows(&select).await.map_err(db_error)?;
 

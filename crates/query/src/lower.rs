@@ -216,15 +216,36 @@ impl Statement {
 
     /// Final assembly: `SELECT … FROM … [joins] [WHERE …] [GROUP BY …]
     /// [ORDER BY …] [LIMIT … OFFSET …]` with binds in marker order.
+    ///
+    /// mssql (knex-mssql `top()`/`offset()` lowering — the fork's duality):
+    /// limit-only renders `SELECT TOP (?)` in the prefix; an offset renders
+    /// `offset ? rows[ fetch next ? rows only]` after ORDER BY (T-SQL
+    /// requires the ORDER BY, which every paginated fixture carries) and
+    /// suppresses TOP. The limit/offset ride as bound parameters exactly
+    /// where knex's `_getValueOrParameterFromAttribute` binds them.
     pub fn into_sql(mut self) -> Sql {
         let debug = std::env::var("RS_DEBUG_SQL").is_ok();
-        let mut sql = String::from("SELECT ");
+        let is_mssql = self.dialect == Dialect::MsSql;
+        let mssql_offset_only = is_mssql && self.offset.is_some_and(|offset| offset > 0);
+        let mssql_top = is_mssql && self.limit.is_some() && !mssql_offset_only;
+
+        let mut sql = String::from(if mssql_top {
+            "SELECT TOP (?) "
+        } else {
+            "SELECT "
+        });
         sql.push_str(&self.columns);
         sql.push_str(" FROM ");
         sql.push_str(&self.from);
         sql.push_str(&self.joins);
 
         let mut binds = Vec::new();
+
+        if mssql_top {
+            // Marker order == bind order: the TOP prefix is the first
+            // parameter in the sent text.
+            binds.push(Value::Number(self.limit.expect("top limit").into()));
+        }
 
         if !self.where_.is_empty() {
             sql.push_str(" WHERE ");
@@ -249,12 +270,28 @@ impl Statement {
             );
         }
 
-        if let Some(limit) = self.limit {
+        if is_mssql {
+            match (self.offset, self.limit) {
+                (Some(offset), limit) if offset > 0 => {
+                    // T-SQL requires the ROWS suffix on OFFSET even bound.
+                    sql.push_str(" OFFSET ? ROWS");
+                    binds.push(Value::Number(offset.into()));
+                    if let Some(limit) = limit {
+                        sql.push_str(" FETCH NEXT ? ROWS ONLY");
+                        binds.push(Value::Number(limit.into()));
+                    }
+                }
+                // limit-only rode the TOP prefix; limit<0/-1 and offsetless
+                // limit-zero are the unlimited read (fork `limit=-1` strips).
+                _ => {}
+            }
+        } else if let Some(limit) = self.limit {
             sql.push_str(" LIMIT ?");
             binds.push(Value::Number(limit.into()));
         }
 
-        if let Some(offset) = self.offset
+        if !is_mssql
+            && let Some(offset) = self.offset
             && offset > 0
         {
             if self.limit.is_none() {
