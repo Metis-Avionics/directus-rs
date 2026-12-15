@@ -419,3 +419,97 @@ stack, `directus_dev_pg` @ 127.0.0.1:5100) with the fork as the only oracle.
   multi-terminal hyperedges (junctions) decompose pairwise; mitred owners
   should confirm that representation before the report tiers depend on
   junction fan-in counts.
+
+## Session MYSQL-RUNG-mysql-conformance (2026-12-15, agent: MYSQL-RUNG)
+
+Second rung of the dialect ladder (PARITY_HARNESS.md §5): the merged engine
+(HEAD 82c8677 base, post Track-C + hypergraph-emitter) proved byte-conformance
+against **real MySQL 9.7.4** (runbook stack, `directus_dev_mysql` @
+127.0.0.1:5101, fork booted `DB_CLIENT=mysql` on :8062 per the dialect-stack
+runbook) with the fork as the only oracle. Exact methodology of the postgres
+rung.
+
+- **Headline: 56/56 byte-match** — engine bytes vs live fork bytes on mysql,
+  normalized by dev-mode `extensions.stack` strip ONLY. Evidence chain:
+  1. `crates/api/tests/goldens/mysql/matrix.json` — Node-mysql capture (live
+     fork :8062, raw bytes, same wire encoding).
+  2. `crates/api/tests/mysql_replay.rs` (`DIRECTUS_MYSQL_TEST=1` +
+     `RS_NODE_TOKEN`) — in-process router replays the committed goldens
+     against the SAME mysql; green live AND rerun-stable on a drifted db (the
+     TRUNCATE counter rebuild self-heals; two consecutive runs byte-stable).
+  3. `crates/auth/tests/cross_boot.rs` mysql variant — the fork-issued token
+     resolves its FULL identity against the fork's char(36)-bearing mysql
+     schema (roles tree ⋈ policies, `now()` session expiry), live-green.
+- **Dialect delta (sqlite vs mysql), 10/56, two byte families** — documented
+  with the per-fixture table in `crates/api/tests/goldens/mysql/DIALECT_DELTA.md`:
+  (1) alphabetical field order (8 fixtures — MySQL 9.7's data dictionary
+  hands the fork's inspector alphabetical columns where sqlite/pg ride DDL
+  order); (2) decimal-as-string (2 fixtures — SUM(int) rides DECIMAL, mysql2
+  keeps NEWDECIMAL as text via decimalNumbers-off). Pg families do NOT
+  apply: TINYINT(1) booleans stay `1/0`, bigint stays a JS number — mysql
+  matches sqlite on both.
+- **Engine gaps mysql exposed — all fixed inside crates, per-crate:**
+  * `crates/db` (engine.rs): `Db::MySql` variant; `decode_cell_mysql` mirrors
+    the mysql2 text-parser casting table — TINY(1) → 0/1 numbers, LONGLONG →
+    numbers, NEWDECIMAL → text (via sqlx `rust_decimal`, since sqlx keeps
+    mysql raw bytes crate-private — Display preserves server scale:
+    sum `"150"`, avg `"41.5000"`), JSON auto-parse, char(36)/varchar strings,
+    `int unsigned` via the u64 arm. DATE/DATETIME decode to null (no chrono;
+    no matrix/registry surface carries dates — recorded as a known gap).
+  * `crates/schema` (introspect.rs): mysql data-dictionary reader mirrors
+    the fork's mysql `overview()` (TABLES-join BASE TABLE rows, single
+    `COLUMN_KEY='PRI'` primary, `COLUMN_TYPE` size-suffix strip with the
+    tinyint(1)→boolean override, `AUTO_INCREMENT` sentinel default) with an
+    explicit `ORDER BY COLUMN_NAME` — verified equal to the fork's observed
+    alphabetical order; the DD's no-ORDER-BY plan order flips on churn
+    (TRUNCATE/rebuild cycle), so the explicit sort is load-bearing. meta.rs:
+    `directus_*` reads quote identifiers per dialect (mysql parses pg-style
+    double quotes as string literals).
+  * `crates/auth` (verify.rs): same dialect-aware quoting on
+    token/session/roles reads; session expiry rides `now()` on mysql like pg
+    (fork binds `new Date()`); char(36) uuid columns bind bare (`cast_suffix`
+    empty).
+  * `crates/query` (engine.rs): group-by injects the fork's
+    `get-allowed-sort.ts` `sort = group[0]` ordering — MySQL 8.0.13+ removed
+    implicit GROUP BY sort, so the InnoDB scan order leaked to the wire (the
+    pg rung matched only by hash-order coincidence — noted as a latent pg
+    fragility). Create read-back selects the registry field order explicitly
+    (raw `SELECT *` rides table DDL order, not the schema order the fork's
+    readByQuery re-serves).
+  * `crates/api` (state.rs): `DB_CLIENT=mysql` env arm.
+- **Escalations (sqlite/pg-invisible mysql realities — the valuable list):**
+  * `ALTER TABLE … AUTO_INCREMENT` cannot lower an advanced InnoDB counter
+    (verified live); deletion never resets, restart never resets on 8+
+    (persisted counter), TRUNCATE re-derives the dictionary to 1, and
+    `information_schema.AUTO_INCREMENT` is a dynamic estimate that LAGS
+    (DDL probe said 6 while the estimate read 8 → false panic; `SHOW CREATE
+    TABLE` is the exact display). pg's `RESTART WITH` has no mysql analog —
+    the replay tidy rebuilds via TRUNCATE + explicit ids 1..5 in one
+    FOREIGN_KEY_CHECKS=0 scope (session-scoped SET ⇒ one connection), and
+    `parity-seed.py` does NOT help either (row reinsert inherits the
+    counter).
+  * `FOREIGN_KEY_CHECKS` is session-scoped, not global — multi-connection
+    tidies silently re-enable checks mid-rebuild.
+  * MySQL identifiers must lower to backticks: the fork's mysql2 driver
+    backquotes; pg-style `"token"` raw SQL parses as a *string literal* on
+    mysql (caught by the live cross-boot run, not by compile).
+  * the fork's registry-typing and the wire disagree on booleans: the mysql
+    field type IS `boolean` (fork's tinyint(1)→boolean override) while reads
+    hand back `0/1` numbers — any Rust path casting by field type diverges.
+  * MySQL 8/9 DD no-ORDER-BY plans are churn-sensitive — introspection order
+    must be pinned (ORDER BY) to be a contract, not inherited by luck.
+  * MariaDB 12.3 (rides the fork's mysql client): 48/56 vs fork-on-mysql —
+    the order family flips to DDL-ordinal (maria's DD serves definition
+    order); engine-on-maria tracks fork-on-maria identically (48/56, same 8
+    fixtures). A future mariadb rung needs ONLY its own introspection
+    ordering. `ALTER TABLE … AUTO_INCREMENT` lowers freely on maria (no
+    persisted-counter quirk) and the fork's /server/info carries NO
+    database-version block in this build.
+- **Contract**: `crates/db/CONTRACT.toml` gained the `[rung.mysql]` row
+  (captured-at, parity, dialect_delta, engine_mysql_surface, known_gaps) +
+  feature-set wording (+mysql +rust_decimal on the rung).
+- Live-stack notes: fork token TTL 15 min (re-login per battery); the fork's
+  mysql port is 5101 per the compose service (DB_PORT env), MariaDB probes
+  ride 5102 with the same `DB_CLIENT=mysql`; capture-evidence JSONs live in
+  /tmp/opencode/mysql-rung (node-mysql/node-maria/rust-*/diff-*); the mysql
+  fork on :8062 left running for the next consumer (pg fork still on :8056).
