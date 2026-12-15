@@ -18,10 +18,22 @@ tokio = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros"] }
 proptest = { workspace = true }
+# Stage-bench battery ([[bench]] stages.rs, perf wave): criterion only — the
+# fixture-DB setup rides the crate's own directus-db/directus-schema/tokio
+# deps. Dev-only: benches never ride the shipped binary.
+criterion = { workspace = true }
 
 [features]
 # Heavier engine integration tests (fixture-DB reads, soak battery).
 loom-tests = []
+
+# Stage bench battery (perf wave): criterion stages over qs/params/selection/
+# lowering/row-shape/gate (see benches/stages.rs). `cargo test --workspace`
+# compiles it (`--all-targets`); only `cargo bench` RUNS it — the gate stays
+# hermetic and fast.
+[[bench]]
+name = "stages"
+path = "benches/stages.rs"
 
 [lints]
 workspace = true
