@@ -771,3 +771,116 @@ Session notes — M4 wave 2 EXEC-EMBED (m4/exec-embed worktree, crates/flows)
   it; recorded). Engine compile weight is moderate (quickjs-ng C build via
   cc; workspace clippy ~2 min warm), no bindgen/libclang needed.
 
+
+## Session ORACLE-RUNG-oracle-conformance (2026-12-15, agent: ORACLE-RUNG)
+
+Fifth rung of the dialect ladder (PARITY_HARNESS.md §5): the merged engine
+(main 14b75bb base) proved byte-conformance against **real Oracle Free 23**
+(gvenzl/oracle-free:23-slim, server `23.26.4.0.0`, service `FREEPDB1` @
+127.0.0.1:5104) with the fork as the only oracle — executed entirely in the
+isolated worktree `/home/mint/directus-rs-oracl` (branch `rung/oracle`),
+never touching the main tree.
+
+- **Driver feasibility verdict FIRST (the rung's gate, live data)**: sqlx
+  0.9.1 ships no oracle database. The pure-Rust TNS/TTC landscape was
+  checked from crates.io and spiked live: `oracle-rs` 0.1.7 connects and
+  executes but **non-deterministically drops the session**
+  (`ORA-00000: Server rejected the operation and closed the connection` on
+  identical static DDL — 2 of 3 runs on a clean, freshly-restarted
+  container; the connection flips `state=Closed`; README API ≠ published
+  source; NUMBERs decode as text) — **rejected on live evidence**.
+  **Adopted: `oracledb` 26.0.0-beta.6** (github.com/oracle/rust-oracledb —
+  Oracle's OWN pure-Rust thin driver, the node-oracledb lineage the fork's
+  knex client rides): every matrix primitive green **3/3 stable**
+  (connect, version 23.26.4.0.0, DDL, name+position binds,
+  commit/rollback, aliased joins, exact-i64 aggregates, LIKE, GROUP BY,
+  bound OFFSET/FETCH, statement re-query). Rides
+  `directus-db/oracle` (opt-in workspace dep `=26.0.0-beta.6`); sync API →
+  every engine call wraps `spawn_blocking`; pooled sessions return to the
+  pool via the driver Drop (verified `close → return_connection`).
+  OCI-based `oracle`/`odpic-sys` ruled out on the no-OCI posture;
+  `sqlx-oracledb` = yanked 2020 placeholder.
+- **Fork boot on oracle: FULL PASS** — fresh `SECRETSYSUSER` schema →
+  `pnpm cli bootstrap`: **all 112 fork migrations** EXIT=0 + admin seed, no
+  oracle-conditional skips, no `DB_VERSION` knob (knex-oracle
+  `checkVersion` auto-detects, unlike the cockroach pg-wire hazard) →
+  `pnpm dev` :8068 → ping pong → login → parity-seed "OK" → anon health 403.
+  **The pinned `SECRET` env is load-bearing**: without it the fork mints a
+  random `nanoid(32)` (`api/src/utils/get-secret.ts`) and no engine can
+  verify the fork token. Fork access tokens expire at 15 min
+  (`expires: 900000`) — re-login before each replay session.
+- **Headline: 56/56 byte-match** — engine (in-process router, Oracle
+  dialect over the official driver) vs live fork bytes on oracle,
+  normalized by the single stack-strip (`crates/api/tests/oracle_replay.rs`,
+  `DIRECTUS_ORACLE_TEST=1` + cargo `--features oracle` + fresh fork token),
+  byte-stable across reruns (DELETE + `ALTER SEQUENCE "blog_posts_seq"
+  RESTART START WITH 6` tidy) — plus the cross-boot proof (fork token →
+  full identity over the quoted-lowercase schema, SYSDATE expiry) and the
+  CorrectAggregate **NUMBER** pins (avg 30; count 5/sum 150/min 10/max 50
+  — all JS numbers, live-captured).
+- **Delta: 8/56, ONE oracle byte family** — **field order rides the fork's
+  oracledb `overview()` plan order** (the fork's USER_TAB_COLS query has no
+  ORDER BY; the materialized-CTE + `OPTIMIZER_FEATURES_ENABLE('11.2.0.4')`
+  plan serves `id,views,title,published,author` for blog_posts — plan order,
+  not DDL, not alphabetical). The engine's `introspect_oracle` runs the
+  fork's query **verbatim** and consumes rows in return order.
+  Booleans stay `1/0` numbers (knex oracle boolean DDL = `NUMBER(1)`;
+  knex oracledb `prepBindings` maps JS bool → `1/0` — sqlite-shaped, not
+  pg's driver-decode booleans); aggregates stay JS numbers (NUMBER →
+  node-oracledb NUMERIC — no int8-as-text, no DECIMAL-as-text). The 15
+  dev-stack fixtures are the sibling posture (pg/mysql/cockroach carry the
+  same 15/56; sqlite base 0). Full table:
+  `crates/api/tests/goldens/oracle/DIALECT_DELTA.md`.
+- **Engine-surface fixes oracle exposed**:
+  * crates/db: `Db::Oracle(Arc<oracledb::Pool>)` + `decode_cell_oracle`
+    (NUMBER → i64/f64 exact; VARCHAR2/NVARCHAR2/CHAR/CLOB strings; decode
+    gaps recorded for TIMESTAMP (driver ISO text vs node JS-Date spine),
+    native BOOLEAN/OSON/RAW — no matrix surface carries them). Type
+    dispatch by **`DbType::num()`** — pointer identity against the
+    published consts is NOT stable across the driver's fresh describes
+    (caught live: COUNT(*) decoded Null under `ptr::eq`).
+    `oracle_params` binds bools as `1/0` per knex posture.
+  * crates/schema: `introspect_oracle` (fork overview() query verbatim;
+    AUTO_INCREMENT spell for numeric PKs with null default; parseDefaultValue).
+  * crates/auth + crates/permissions: **every raw-SQL identifier + AS
+    alias now quotes per dialect** — the fork's knex-oracle schema is
+    quoted-lowercase, unquoted identifiers fold to UPPERCASE
+    (ORA-00904 on `SELECT id, role`, `WHERE id`, `directus_access.user` —
+    the USER function-word hazard — and unquoted aliases hand back
+    uppercase RowMap keys the decode misses). SYSDATE joins the now()
+    expiry family.
+  * crates/query: **ROWNUM pagination duality** (knex-oracle
+    `_surroundQueryWithLimitAndOffset`): limit-only (zero offset = JS
+    falsy) → `select * from (<q>) where rownum <= ?`; offset →
+    `select * from (select row_.*, ROWNUM rownum_ from (<q>) row_ where
+    rownum <= ?) where rownum_ > ?` (endRow = offset+limit, offset-only
+    rides the fork's 10_000_000_000_000 sentinel); wrap binds trail inner
+    binds. Create read-back = limit-only wrap over ORDER BY pk DESC.
+  * crates/api: `DB_CLIENT=oracledb` env arm + the
+    `oracle → directus-schema/oracle → directus-db/oracle` feature chain.
+- **Gate**: `cargo xtask ci` green AND `cargo xtask ci --loom` green in the
+  worktree. Note: the gate's fresh doc slot exposed **pre-existing
+  rustdoc lints on main HEAD** in crates/flows (committed by the
+  missing_docs sweep 14b75bb — backticked `ReadOption<double>`,
+  escaped CONTRACT bracket refs, and
+  `crate::exec::MARSHAL_MAX_DEPTH` → `crate::marshal::MARSHAL_MAX_DEPTH`);
+  fixed doc-only here so the wave's gate could go green — flows behavior
+  untouched.
+- **Machine notes**: oracle-free needs headroom (image 1.97GB, SGA+shm ~1GB;
+  booted with 7Gi available). Disk hit 100% mid-build (other rung worktrees'
+  + sccache) — cleaned my own spike targets; the flows session restarted
+  sccache concurrently. Leaked spike sessions against the container can
+  reach 86+ v$session rows (client crashes leave ACTIVE sessions; the PDB
+  bounce did not clear them — they fade on dead-session detection); restart
+  the container for a clean slate before captures.
+- **Next**: (a) cockroach rung's postgres-wire knob story suggests no oracle
+  analog — the fork boots only its native oracledb client here (no
+  "honest second client" question — oracle wire is a private protocol);
+  (b) mssql rung (branch `rung/mssql`) is NOT merged to main — when it
+  lands, check for contract/delta collisions with the oracle rung row and
+  the placeholder doc divergence (main documents `@{index}` mssql, the
+  mssql branch pins `@p{index}`); (c) `deadpool-oracle` (oracle-rs
+  companion) is the alternate-pool footnote if the official crate's own
+  Pool shape ever blocks; (d) the 15-min fork token expiry makes
+  `RS_NODE_TOKEN` a session credential — the runbook §12 recipe includes
+  the fresh-login step.
