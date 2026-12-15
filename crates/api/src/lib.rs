@@ -15,6 +15,7 @@
 
 mod auth;
 pub mod collections;
+pub mod grc;
 pub mod http;
 pub mod items;
 pub mod ladder;

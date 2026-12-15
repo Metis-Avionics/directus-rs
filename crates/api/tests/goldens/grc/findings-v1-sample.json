@@ -1,0 +1,37 @@
+{
+ "schema": "mitred.findings/v1",
+ "generated_at": "2026-12-15T18:45:00Z",
+ "tool": "aggregate",
+ "scan_kind": "active",
+ "target_ref": "http://127.0.0.1:8057",
+ "scan_meta": {
+  "contributing_files": "findings-zap.json, findings-nuclei.json",
+  "provenance": "GRC control-test sample — first observation byte-traces to /home/mint/metis-program/evidence/security-first-green-findings.json (the enforced CI's emitted schema); the second is the GRC-flavored high-severity counterpart shaped by the same contract",
+  "contract": ".scanning/findings-schema.json"
+ },
+ "observations": [
+  {
+   "id": "zap-10049",
+   "title": "Non-Storable Content",
+   "tool_id": "10049",
+   "severity": "info",
+   "confidence": "medium",
+   "cwe_id": "CWE-524",
+   "attack_ids": [],
+   "request_excerpt": "http://127.0.0.1:8057 GET evidence: authorization:",
+   "remediation_ref": "<p>The content may be marked as storable by ensuring that the following conditions are satisfied:</p><p>The request method must be understood by the cache and defined as being cacheable (\"GET\", \"HEAD\""
+  },
+  {
+   "id": "nuclei-exposed-panels",
+   "title": "Exposed administrative panel on scan target",
+   "tool_id": "CVE-2026-00042",
+   "severity": "high",
+   "confidence": "high",
+   "cwe_id": "CWE-798",
+   "capec_id": "CAPEC-16",
+   "attack_ids": ["T1078.004"],
+   "template_id": "exposed-panels-directus-rs",
+   "request_excerpt": "http://127.0.0.1:8057 GET /console — 200 text/html"
+  }
+ ]
+}

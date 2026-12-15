@@ -70,6 +70,7 @@ hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 directus-xtest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+toml = { workspace = true }
 
 [[bench]]
 name = "e2e"
