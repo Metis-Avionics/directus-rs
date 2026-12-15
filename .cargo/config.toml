@@ -1,3 +1,5 @@
 # Makes `cargo xtask <task>` available as a cargo subcommand.
 [alias]
 xtask = "run --package xtask --"
+# The conformance-harness binary (golden capture, shadow-diff, negative, soak).
+xtest = "run --package directus-xtest --"

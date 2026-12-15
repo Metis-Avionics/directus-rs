@@ -12,6 +12,7 @@ members = [
     "crates/agents",
     "crates/router",
     "crates/api",
+    "crates/xtest",
     "xtask",
     "testkit",
 ]
@@ -39,6 +40,7 @@ directus-store = { path = "crates/store", version = "0.1.0" }
 directus-agents = { path = "crates/agents", version = "0.1.0" }
 directus-router = { path = "crates/router", version = "0.1.0" }
 directus-testkit = { path = "testkit", version = "0.1.0" }
+directus-xtest = { path = "crates/xtest", version = "0.1.0" }
 
 # ── external, exact pins (convention: see AGENTS.md) ─────────────
 tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net"] }
@@ -48,6 +50,9 @@ serde = { version = "=1.0.230", features = ["derive"] }
 # in docs/CONFORMANCE.md depends on (Node JSON.stringify emits insertion order;
 # Directus error envelopes deliberately place `code` last).
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+# xtask policy gate: Rust port of the program's xtask_validate.py semantics,
+# applied to living.toml (the repo point of record).
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "display", "serde"] }
 thiserror = "=2.0.21"
 tracing = "=0.1.45"
 tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
@@ -57,6 +62,11 @@ rig-core = "=0.48.0-rc.2"
 
 # ── dev-only ─────────────────────────────────────────────────────
 tower = { version = "=0.5.3", features = ["util"] }
+# xtest conformance-harness battery (exact pins, see AGENTS.md):
+# proptest at trust boundaries; loom behind the `loom-tests` cfg feature; toml
+# parsed by the contract test that machine-checks living.toml.
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+loom = { version = "=0.7.3" }
 
 [profile.release]
 strip = "debuginfo"
