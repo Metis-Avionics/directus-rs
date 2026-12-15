@@ -16,6 +16,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 directus-db = { workspace = true }
+toml = { workspace = true }
+proptest = { workspace = true }
 
 [lints]
 workspace = true

@@ -378,3 +378,44 @@ stack, `directus_dev_pg` @ 127.0.0.1:5100) with the fork as the only oracle.
   login per battery); node aggregate int8 bytes are strings (`{"count":"5"}`),
   the `aggregate[avg][views]=…` bracket shape crashes the fork identically on
   pg (same 500 bytes as the sqlite capture).
+
+## 2026-12-15 — hypergraph emitter wave (data_movement.Hypergraph, engine half)
+
+- **Done**: `crates/schema` emits `mitred.interchange.v1` hypergraph
+  interchanges (`src/interchange.rs`):
+  * `emit_hypergraph(&SchemaOverview, &GovernanceMetadata, generated_by,
+    ContractLimits) -> Result<String, InterchangeError>` — pure,
+    deterministic, canonical-order (input Vec order never leaks); edges
+    deduped + sorted; id scheme `col:/fld:/rel:/pol:/perm:/agent:` per the
+    mitred contract fixture; alias-typed fields surface via their relation
+    nodes only.
+  * `validate_hypergraph` mirrors the mitred validator rules locally
+    (ids/references/tactic-cwe formats/fan bounds/bounded-parse caps);
+    `ContractLimits` defaults mirror mitred.toml `[contracts.interchange]`
+    (12 in / 10 out); over-coupled graphs fail the emitter run — typed
+    error, never a document a consumer would reject.
+  * `parse_hypergraph` re-ingests emitted bytes (contract-string pinned).
+  * **No-secrets envelope**: governance inputs are id-only
+    (PolicyNode/PermissionNode/AgentNode); the emitted key set is pinned
+    by a key-envelope walk + sentinel-absence test over a
+    sensitive-shape snapshot (meta/note/default_value/ip_access material
+    never serializes).
+- **Tests**: byte golden of the shadow_selftest fixture registry shape
+  (`tests/goldens/interchange/fixture-schema.v1.json`, 21 nodes / 19
+  edges — `RS_WRITE_GOLDENS=1` re-records); proptest 256 cases (arbitrary
+  shape mutations → always contract-valid or typed refusal); flag-gated
+  round trip `MITRED_VALIDATOR_BIN=<mitred binary> cargo test -p
+  directus-schema --test interchange -- --nocapture` — mitred
+  `report attack-surface` consumes the emitted graph fail-closed
+  (hermetic default: local pre-checks, loud skip).
+- **Contract**: `crates/schema/CONTRACT.toml` (5 invariants: version pin
+  v1, determinism, no-secrets, fan-bounds fail-closed, round-trip gate) +
+  `[mitred_feedback]` row recording the interchange gaps fed back.
+- **Next**: mitred-feed wiring (who calls emit_hypergraph + where the doc
+  lands — api-side policy/permission rows from live directus_* tables),
+  exposure-analysis tactics/cwes provenance (registry cannot self-rate
+  yet — recorded in [mitred_feedback]), agent registry source (M4 seam).
+- **Risks**: interchange v1 has no terminal arrays beyond edge from/to —
+  multi-terminal hyperedges (junctions) decompose pairwise; mitred owners
+  should confirm that representation before the report tiers depend on
+  junction fan-in counts.

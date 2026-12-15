@@ -1,0 +1,46 @@
+# CONTRACT.toml — machine-checked rules for crates/schema (theSix contract-file habit).
+# Parsed by the include_str! test in src/lib.rs; drift (a claim below diverging
+# from the code and tests that prove it) fails `cargo test`, not a consumer.
+# Contract side: mitred crates/mitred-matchgorithm/src/interchange.rs (validator)
+# + fixtures/interchange/v1.json (shape fixture) + mitred.toml [contracts.interchange].
+
+[crate]
+name = "directus-schema"
+hypergraph_emitter = "src/interchange.rs — emit_hypergraph(SchemaOverview, GovernanceMetadata, generated_by, ContractLimits) -> interchange JSON v1 (pure, deterministic, fail-closed)"
+
+# ── The hypergraph round-trip row (program data_movement.Hypergraph) ────────
+# "schema registry emits a hypergraph interchange ... consumed by mitred-graph
+# tiers" — the emitter is the engine half; consumers reject on any violation.
+
+[[invariants]]
+id = "interchange-version-pin-v1"
+rule = "Emitted documents carry contract = mitred.interchange.v1 verbatim; the version string bumps only with a mitred validator revision (reject-on-mismatch is the versioning mechanism)"
+checked_by = "INTERCHANGE_CONTRACT const mirrors mitred's (src/interchange.rs); unit test: local_mirror_rejects_raw_documents_the_way_the_validator_does (wrong discriminator refused)"
+
+[[invariants]]
+id = "emitter-determinism"
+rule = "Same schema snapshot + same generated_by ⇒ byte-identical interchange JSON: canonical node order (collections in map order, fields alphabetical, relations/policies/permissions/agents sorted by key — Vec arrival order never leaks), edges deduped and sorted by (kind, from, to)"
+checked_by = "integration golden: tests/interchange.rs fixture_schema_graph_is_byte_stable_against_the_golden (RS_WRITE_GOLDENS=1 to re-record) + unit test: determinism_same_snapshot_byte_identical_regardless_of_input_order + proptest double-emit equality"
+
+[[invariants]]
+id = "no-secrets"
+rule = "The interchange carries structure + ids ONLY: no policy content beyond ids and their derived labels (`<id> role policy`, `<collection> <action> by <policy>`); SchemaOverview meta/schema maps (note/default_value/ip_access-shaped material), permission filter JSON and any secret-bearing value never serialize — the emitted envelope is pinned to the contract key set"
+checked_by = "input vocabulary is id-only (PolicyNode/PermissionNode/AgentNode) + unit test: sensitive_schema_values_never_leave_the_registry (sentinel absence + key-envelope walk on a sensitive-shape snapshot)"
+
+[[invariants]]
+id = "fan-bounds-fail-closed"
+rule = "Every node's fan-in/fan-out stays inside ContractLimits (defaults mirror mitred.toml [contracts.interchange]: max_fan_in 12 / max_fan_out 10) or emit fails its own run with a typed error — an oversized graph is refused locally, never written for a consumer to reject"
+checked_by = "unit tests: fan_bounds_fail_the_emitter_run_before_any_document_exists + validate_hypergraph (the local mirror of the mitred validator rules) + proptest Err-classification in tests/interchange.rs"
+
+[[invariants]]
+id = "round-trip-gate"
+rule = "The emitted fixture-schema graph (shadow_selftest fixture registry shape: authors/blog_posts/tags/blog_posts_tags junction + policy-admin) validates under mitred's fail-closed consumer. Local pre-checks mirror the validator rules as the hermetic default; the authoritative gate is the flag-gated run of the built mitred binary (MITRED_VALIDATOR_BIN) rendering the attack-surface report from the emitted document"
+checked_by = "tests/interchange.rs: mitred_validator_round_trip_accepts_the_emitted_surface_graph (env-gated; loud skip when unset) + local mirror validate_hypergraph suite in src/interchange.rs"
+
+# ── Known mitred-side contract gaps (feedback to the interchange owners) ─────
+# Recorded, not hidden: what interchange v1 demands that the schema registry
+# cannot populate yet.
+[mitred_feedback]
+tactics_cwes_provenance = "interchange v1 wants per-surface tactics/cwes exposure ratings (the mapping's affinity signal); the schema registry has no exposure analysis — surface_tags ride through caller-supplied and everything else emits [] (unit-documented in src/interchange.rs module docs)"
+agent_source = "interchange v1 carries an `agent` node kind; the engine has no agent registry yet (crates/agents is the M4 seam) — agent nodes are caller-supplied (id + label) until that registry exists"
+terminals_shape = "living.toml data_movement.Hypergraph says 'nodes/edges/terminals': interchange v1 edges ARE their terminal pairs (from/to); multi-terminal hyperedges (junction m2m, o2m fan-out, policy bindings) decompose into the pairwise relation+coverage edges the registry resolves — the v1 document has no terminal arrays beyond from/to"
