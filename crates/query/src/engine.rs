@@ -445,6 +445,24 @@ impl Engine<'_> {
                 .map(|field| group_column(statement.dialect(), collection, field))
                 .collect();
             statement.group_by(group_parts);
+
+            // fork get-allowed-sort.ts: "When group by is used, default to the
+            // first column provided in the group by clause" — the injected sort
+            // rides the AST query, and apply-query's `sort[0] === group[0]`
+            // special case orders by that column ascending. MySQL 8+ has no
+            // implicit GROUP BY sort, so without this the scan order (InnoDB
+            // PK order) leaks to the wire — surfaced as the mysql rung capture
+            // divergence (`{"published":1},{"published":0}` vs the fork's
+            // ascending groups); pg matched only by hash-order coincidence.
+            let group_sort = group_column(statement.dialect(), collection, &group[0]);
+
+            match query.sort.as_ref() {
+                Some(sort) if sort.len() == 1 && sort[0] == group[0] => {
+                    statement.order_by(group_sort.clone(), false)
+                }
+                Some(_) => {}
+                None => statement.order_by(group_sort, false),
+            }
         }
 
         let sql = statement.into_sql();
@@ -618,10 +636,23 @@ impl Engine<'_> {
             .await
             .map_err(db_error)?;
 
-        // Read-back: the created row (fork: readByQuery on the new key);
-        // LAST insertion trick reads the created node for the fixture shape.
+        // Read-back: the created row (fork: readByQuery on the new key). The
+        // SELECT names the registry's fields in order — NOT `SELECT *`: the
+        // fork re-serves the row through readByQuery, whose column order is
+        // the schema's field order (introspection order — DDL order on
+        // pg/sqlite, MySQL's alphabetical dictionary order on mysql), and a
+        // raw `SELECT *` would ride the table's definition order instead.
         let mut select = Sql::empty();
-        select.push_raw("SELECT * FROM ");
+        select.push_raw("SELECT ");
+        select.push_raw(
+            &meta
+                .field_order
+                .iter()
+                .map(|field| self.dialect().quote_identifier(field))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        select.push_raw(" FROM ");
         select.push_raw(&self.dialect().quote_identifier(collection));
         select.push_raw(" ORDER BY ");
         select.push_raw(&self.dialect().quote_identifier(&meta.primary));

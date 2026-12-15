@@ -20,8 +20,16 @@
 
 use crate::jwt::{TokenClaims, is_directus_jwt, verify_access_jwt};
 use directus_core::error::DirectusError;
-use directus_db::{Db, DbError, RowMap};
+use directus_db::{Db, DbError, RowMap, SqlDialect};
 use serde_json::Value;
+
+/// Dialect-aware identifier quoting (knex's per-dialect identifier quoting —
+/// backticks on mysql2, double quotes on pg/sqlite). The fork's raw SQL reads
+/// lower through knex compilers, so the port quotes the same names the same
+/// way; mysql parses pg-style `"token"` as a string literal, never a column.
+fn qid(db: &Db, identifier: &str) -> String {
+    db.dialect().quote_identifier(identifier)
+}
 
 /// The identity a request carries after verification. Mirrors the fork's
 /// `Accountability` subset the read engine consumes; `roles` is the
@@ -125,11 +133,18 @@ pub async fn verify_token(
         });
     }
 
-    // Static token branch: directus_users.token + active status.
-    let mut query =
-        directus_db::Sql::raw("SELECT id, role FROM \"directus_users\" WHERE \"token\" = ");
+    // Static token branch: directus_users.token + active status. Identifiers
+    // quote per dialect (mysql parses `"token"` as a string literal — knex's
+    // mysql2 dialect emits backticks).
+    let mut query = directus_db::Sql::raw(format!(
+        "SELECT id, role FROM {} WHERE {} = ",
+        qid(db, "directus_users"),
+        qid(db, "token")
+    ));
     query.push_bind(Value::String(token.to_owned()));
-    query.text.push_str(" AND \"status\" = ");
+    query.text.push_str(" AND ");
+    query.text.push_str(&qid(db, "status"));
+    query.text.push_str(" = ");
     query.push_bind(Value::String("active".into()));
 
     let rows = db.fetch_rows(&query).await.map_err(db_error_to_service)?;
@@ -172,38 +187,61 @@ async fn verify_session_jwt(
 ) -> Result<(), DirectusError> {
     // Knex `.where({ token, user, share })` compiles null bindings to IS NULL.
     // uuid-family columns cast their text binds on postgres (`cast_suffix`:
-    // knex's driver params are untyped and pg infers; sqlx declares TEXT).
+    // knex's driver params are untyped and pg infers; sqlx declares TEXT). On
+    // mysql the same columns are `char(36)` — the fork's uuid DDL there — so
+    // text binds compare bare. Identifiers quote per dialect (mysql would
+    // parse `"token"` as a string literal).
     let casts = directus_db::cast_suffix(db.dialect(), "uuid");
-    let mut query =
-        directus_db::Sql::raw("SELECT oauth_client FROM \"directus_sessions\" WHERE \"token\" = ");
+    let mut query = directus_db::Sql::raw(format!(
+        "SELECT oauth_client FROM {} WHERE {} = ",
+        qid(db, "directus_sessions"),
+        qid(db, "token")
+    ));
     query.push_bind(Value::String(session_token.to_owned()));
 
     match user {
         Some(user) => {
-            query.text.push_str(" AND \"user\" = ");
+            query.text.push_str(" AND ");
+            query.text.push_str(&qid(db, "user"));
+            query.text.push_str(" = ");
             query.push_bind(Value::String(user.to_owned()));
             query.text.push_str(&casts);
         }
-        None => query.text.push_str(" AND \"user\" IS NULL"),
+        None => {
+            query.text.push_str(" AND ");
+            query.text.push_str(&qid(db, "user"));
+            query.text.push_str(" IS NULL");
+        }
     }
 
     match share {
         Some(share) => {
-            query.text.push_str(" AND \"share\" = ");
+            query.text.push_str(" AND ");
+            query.text.push_str(&qid(db, "share"));
+            query.text.push_str(" = ");
             query.push_bind(Value::String(share.to_owned()));
             query.text.push_str(&casts);
         }
-        None => query.text.push_str(" AND \"share\" IS NULL"),
+        None => {
+            query.text.push_str(" AND ");
+            query.text.push_str(&qid(db, "share"));
+            query.text.push_str(" IS NULL");
+        }
     }
 
-    query.text.push_str(" AND \"expires\" >= ");
+    query.text.push_str(" AND ");
+    query.text.push_str(&qid(db, "expires"));
+    query.text.push_str(" >= ");
 
     match db.dialect() {
         // The fork binds `new Date()`; on postgres the driver serializes it
-        // straight into the timestamptz comparison. `now()` is the same
-        // "not expired at request time" filter — evaluated server-side at
-        // statement start, without a client-side timestamp serialization seam.
-        directus_db::Dialect::Postgres => query.text.push_str("now()"),
+        // straight into the timestamptz comparison, and on mysql the mysql2
+        // driver renders it into the TIMESTAMP/DATETIME comparison. `now()` is
+        // the same "not expired at request time" filter — evaluated server-side
+        // at statement start, without a client-side timestamp seam.
+        directus_db::Dialect::Postgres | directus_db::Dialect::MySql => {
+            query.text.push_str("now()")
+        }
         // The sqlite fixture stores unix milliseconds.
         _ => query.push_bind(Value::Number(now_unix_ms.into())),
     }
@@ -234,8 +272,10 @@ pub async fn fetch_roles_tree(db: &Db, start: Option<&str>) -> Result<Vec<String
     let mut roles: Vec<String> = Vec::new();
 
     while let Some(id) = parent {
-        let mut query =
-            directus_db::Sql::raw("SELECT id, parent FROM \"directus_roles\" WHERE id = ");
+        let mut query = directus_db::Sql::raw(format!(
+            "SELECT id, parent FROM {} WHERE id = ",
+            qid(db, "directus_roles")
+        ));
         query.push_bind(Value::String(id));
         // directus_roles.id is a uuid PK; the text bind casts per dialect.
         query

@@ -5,7 +5,7 @@
 //! slices keep the merge logic honest while the raw rows ride along for wire
 //! fidelity (`RegistryRelation.meta`, envelope payloads).
 
-use directus_db::{Db, DbError, RowMap};
+use directus_db::{Db, DbError, RowMap, SqlDialect};
 use serde_json::Value;
 
 fn string(row: &RowMap, key: &str) -> String {
@@ -55,11 +55,14 @@ pub struct RelationRow {
 }
 
 async fn select_all(db: &Db, table: &str) -> Result<Vec<RowMap>, DbError> {
-    db.fetch_rows(&directus_db::Sql::raw(format!(
-        "SELECT * FROM \"{}\"",
-        table.replace('"', "\"\"")
-    )))
-    .await
+    // Identifiers quote per dialect: mysql reads double quotes as string
+    // literals (knex's mysql2 dialect emits backticks), so the fork's
+    // `SELECT * FROM directus_*` reads must lower per-dialect or mysql parses
+    // `"directus_collections"` as a column expression.
+    let quoted = db.dialect().quote_identifier(table);
+
+    db.fetch_rows(&directus_db::Sql::raw(format!("SELECT * FROM {quoted}")))
+        .await
 }
 
 /// `SELECT * FROM directus_collections`.

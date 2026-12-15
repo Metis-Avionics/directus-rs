@@ -29,9 +29,9 @@ impl ApiConfig {
 
 impl AppState {
     /// Env surface for the M1 read slice (`PARITY_HARNESS.md` runbook spellings):
-    /// `SECRET`, `DB_CLIENT` (`sqlite3|pg`), `DB_FILENAME` (sqlite) /
-    /// `DB_HOST`+`DB_PORT`+`DB_DATABASE`+`DB_USER`+`DB_PASSWORD` (postgres),
-    /// `PARITY_CRASH_REPLICATION` (comma/bool per `toBoolean`).
+    /// `SECRET`, `DB_CLIENT` (`sqlite3|pg|mysql`), `DB_FILENAME` (sqlite) /
+    /// `DB_HOST`+`DB_PORT`+`DB_DATABASE`+`DB_USER`+`DB_PASSWORD` (postgres,
+    /// mysql), `PARITY_CRASH_REPLICATION` (comma/bool per `toBoolean`).
     pub async fn from_env() -> Result<Self, String> {
         let secret = std::env::var("SECRET").unwrap_or_default();
 
@@ -55,6 +55,17 @@ impl AppState {
                 let user = std::env::var("DB_USER").unwrap_or_default();
                 let password = std::env::var("DB_PASSWORD").unwrap_or_default();
                 format!("postgres://{user}:{password}@{host}:{port}/{db}")
+            }
+            directus_db::Dialect::MySql => {
+                let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+                let port = std::env::var("DB_PORT").unwrap_or_else(|_| "3306".into());
+                let db = std::env::var("DB_DATABASE")
+                    .map_err(|_| "DB_DATABASE is required for mysql".to_owned())?;
+                let user = std::env::var("DB_USER").unwrap_or_default();
+                let password = std::env::var("DB_PASSWORD").unwrap_or_default();
+                // The fork's mysql2 connection posture: no TLS knob in local
+                // parity runs (`tls-none`), socket protocol otherwise.
+                format!("mysql://{user}:{password}@{host}:{port}/{db}")
             }
             other => {
                 return Err(format!(

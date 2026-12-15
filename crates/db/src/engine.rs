@@ -1,8 +1,9 @@
 //! The engine seam: pooled SQL execution behind [`Db`].
 //!
-//! Mirrors the fork's `getDatabase()` + knex pool posture for the two dialects
-//! the M1 read engine serves (fork dialect ladder order: postgres → sqlite —
-//! `docs/PARITY_HARNESS.md` §5): Postgres and SQLite. Queries are built as
+//! Mirrors the fork's `getDatabase()` + knex pool posture for the dialects the
+//! read engine serves (fork dialect ladder order: postgres → sqlite → mysql
+//! — `docs/PARITY_HARNESS.md` §5; CONTRACT.toml carries one `[rung.*]` row per
+//! captured rung): Postgres, MySQL and SQLite. Queries are built as
 //! [`crate::Sql`] fragments (bind-only, no interpolation — `CONTRACT.toml`)
 //! and executed with explicit single-request transaction scopes, the fork's
 //! knex transaction shape for services
@@ -18,6 +19,7 @@ use crate::Dialect;
 #[derive(Debug, Clone)]
 pub enum Db {
     Postgres(sqlx::PgPool),
+    MySql(sqlx::MySqlPool),
     Sqlite(sqlx::SqlitePool),
 }
 
@@ -84,6 +86,13 @@ impl Db {
                     .await?;
                 Ok(Self::Postgres(pool))
             }
+            Dialect::MySql => {
+                let pool = sqlx::mysql::MySqlPoolOptions::new()
+                    .max_connections(10)
+                    .connect(location)
+                    .await?;
+                Ok(Self::MySql(pool))
+            }
             Dialect::Sqlite => {
                 let mut options = location
                     .parse::<sqlx::sqlite::SqliteConnectOptions>()
@@ -109,6 +118,7 @@ impl Db {
     pub fn dialect(&self) -> Dialect {
         match self {
             Self::Postgres(_) => Dialect::Postgres,
+            Self::MySql(_) => Dialect::MySql,
             Self::Sqlite(_) => Dialect::Sqlite,
         }
     }
@@ -123,6 +133,18 @@ impl Db {
                 query = bind_all!(query, &sql.binds);
                 let rows = query.fetch_all(pool).await?;
                 rows.iter().map(postgres_row).collect()
+            }
+            Self::MySql(pool) => {
+                // The fork's knex/mysql2 posture is the text protocol over
+                // `conn.query` (no prepared statements); sqlx prepares instead —
+                // observable bytes for decoded scalars are identical (mysql2's
+                // casting table in `mysql2/lib/parsers/text_parser.js` maps the
+                // same wire types the binary protocol reports).
+                let text = sql.resolve(|_| "?".to_string());
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
+                query = bind_all!(query, &sql.binds);
+                let rows = query.fetch_all(pool).await?;
+                rows.iter().map(mysql_row).collect()
             }
             Self::Sqlite(pool) => {
                 let text = sql.resolve(|_| "?".to_string());
@@ -157,6 +179,9 @@ impl Db {
             Self::Postgres(pool) => Ok(Transaction {
                 inner: TxInner::Postgres(Some(pool.begin().await?)),
             }),
+            Self::MySql(pool) => Ok(Transaction {
+                inner: TxInner::MySql(Some(pool.begin().await?)),
+            }),
             Self::Sqlite(pool) => Ok(Transaction {
                 inner: TxInner::Sqlite(Some(pool.begin().await?)),
             }),
@@ -189,6 +214,7 @@ pub struct Transaction<'a> {
 #[derive(Debug)]
 enum TxInner<'a> {
     Postgres(Option<sqlx::Transaction<'a, sqlx::Postgres>>),
+    MySql(Option<sqlx::Transaction<'a, sqlx::MySql>>),
     Sqlite(Option<sqlx::Transaction<'a, sqlx::Sqlite>>),
 }
 
@@ -198,6 +224,19 @@ impl Transaction<'_> {
         match &mut self.inner {
             TxInner::Postgres(tx) => {
                 let text = sql.resolve(|i| format!("${i}"));
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
+                query = bind_all!(query, &sql.binds);
+                query
+                    .execute(&mut **tx.as_mut().expect("transaction still open"))
+                    .await?;
+            }
+            TxInner::MySql(tx) => {
+                // Knex runs DML inside `` START TRANSACTION `` scopes on mysql2
+                // with `?` placeholders — same fragment resolution as sqlite.
+                // Note the fork's DDL rides *outside* these scopes on mysql
+                // ("do not mix transactions and DDL"); the read/write engine has
+                // no DDL in scopes, so the single-request shape holds.
+                let text = sql.resolve(|_| "?".to_string());
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
                 query
@@ -219,6 +258,7 @@ impl Transaction<'_> {
     pub async fn commit(mut self) -> Result<(), DbError> {
         let result = match &mut self.inner {
             TxInner::Postgres(slot) => slot.take().expect("transaction still open").commit().await,
+            TxInner::MySql(slot) => slot.take().expect("transaction still open").commit().await,
             TxInner::Sqlite(slot) => slot.take().expect("transaction still open").commit().await,
         };
         Ok(result?)
@@ -227,6 +267,12 @@ impl Transaction<'_> {
     pub async fn rollback(mut self) {
         let _ = match &mut self.inner {
             TxInner::Postgres(slot) => {
+                slot.take()
+                    .expect("transaction still open")
+                    .rollback()
+                    .await
+            }
+            TxInner::MySql(slot) => {
                 slot.take()
                     .expect("transaction still open")
                     .rollback()
@@ -251,6 +297,124 @@ fn postgres_row(row: &sqlx::postgres::PgRow) -> Result<RowMap, DbError> {
     }
 
     Ok(map)
+}
+
+/// MySQL cell decode: NULL → decimal-string → signed/unsigned int → float →
+/// JSON → string → null. Mirrors the fork's knex/mysql2 surface exactly —
+/// `mysql2/lib/parsers/text_parser.js` default casting (knex sets no
+/// `typeCast`, `decimalNumbers` stays off):
+///
+/// * `TINY`/`SHORT`/`LONG`/`INT24`/`YEAR` → `parseLengthCodedIntNoBigCheck` —
+///   JS numbers. **Boolean columns are TINYINT(1) and ride as `0/1` numbers**
+///   (no boolean special-casing in mysql2's default; the fork's schema layer
+///   types the field `boolean` but reads hand driver values straight through).
+/// * `LONGLONG` (BIGINT) → `parseLengthCodedInt` — JS numbers too, unlike pg's
+///   int8-as-text (aggregate `count` stays `{"count":5}` on mysql).
+/// * `DECIMAL`/`NEWDECIMAL` → `readLengthCodedString("ascii")` — **text
+///   always**, since `decimalNumbers` is off (knex mysql2 default). SUM(int)
+///   and AVG(int) are DECIMAL at the server, so sums/averages surface as
+///   strings (`{"sum":{"views":"150"}}`) — the DECIMAL-as-string family.
+///   sqlx carries no raw-byte escape hatch for mysql, so the string form
+///   decodes through `rust_decimal` (`= sqlx rust_decimal` feature) whose
+///   parse/Display preserves the server's printed scale verbatim.
+/// * `FLOAT`/`DOUBLE` → JS numbers.
+/// * `JSON` → `packet.parseJson` — parsed documents (mysql2 auto-parses JSON
+///   columns; MariaDB's LONGTEXT-encoded JSON rides the same extended-metadata
+///   branch).
+/// * `CHAR`/`VARCHAR`/`TEXT`/… (non-binary collation) → strings.
+/// * DATE/DATETIME/TIMESTAMP/TIME → mysql2 hands `Date` objects (JSON-stringed
+///   to ISO by the server). No matrix or registry surface carries date/time
+///   columns (the parity fixtures and the three `directus_*` meta reads have
+///   none — verified by column introspection), and sqlx without the `chrono`
+///   feature exposes no public decode for them, so they fall through to null
+///   with the gap recorded in `CONTRACT.toml [rung.mysql]`.
+///
+/// Unsigned integers (`id int unsigned` is the fork's mysql auto-increment PK
+/// spelling) decode through sqlx's `u64` arm — int types carry an UNSIGNED
+/// flag, and node's numbers are IEEE doubles; values in matrix range are
+/// exact in both.
+fn mysql_row(row: &sqlx::mysql::MySqlRow) -> Result<RowMap, DbError> {
+    let mut map = RowMap::new();
+
+    for (index, column) in row.columns().iter().enumerate() {
+        let name = column.name().to_owned();
+        map.insert(name, decode_cell_mysql(row, index));
+    }
+
+    Ok(map)
+}
+
+fn decode_cell_mysql(row: &sqlx::mysql::MySqlRow, index: usize) -> Value {
+    if matches!(row.try_get_raw(index), Ok(raw) if raw.is_null()) {
+        return Value::Null;
+    }
+
+    let type_name = row.columns()[index].type_info().name();
+
+    // DECIMAL/NEWDECIMAL → string, keeping the server's printed scale
+    // (`150`, `30.0000` for avg) — mysql2's `decimalNumbers`-off surface.
+    if type_name == "DECIMAL"
+        && let Ok(value) = row.try_get::<sqlx::types::Decimal, _>(index)
+    {
+        return Value::String(value.to_string());
+    }
+
+    // Integer families (incl. TINYINT(1) — sqlx names it "BOOLEAN" but its
+    // compatibility still decodes Tiny) → JS numbers. Signed first, then
+    // unsigned (`id int unsigned` is the mysql PK spelling).
+    if matches!(
+        type_name,
+        "TINYINT"
+            | "SMALLINT"
+            | "MEDIUMINT"
+            | "INT"
+            | "BIGINT"
+            | "YEAR"
+            | "BOOLEAN"
+            | "TINYINT UNSIGNED"
+            | "SMALLINT UNSIGNED"
+            | "MEDIUMINT UNSIGNED"
+            | "INT UNSIGNED"
+            | "BIGINT UNSIGNED"
+    ) {
+        if let Ok(value) = row.try_get::<i64, _>(index) {
+            return Value::Number(value.into());
+        }
+
+        if let Ok(value) = row.try_get::<u64, _>(index) {
+            return Value::Number(value.into());
+        }
+    }
+
+    if let Ok(value) = row.try_get::<f64, _>(index) {
+        return serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+    }
+
+    if let Ok(value) = row.try_get::<f32, _>(index) {
+        return serde_json::Number::from_f64(value as f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+    }
+
+    // JSON columns → parsed documents (mysql2 `packet.parseJson`).
+    if let Ok(value) = row.try_get::<Json<Value>, _>(index) {
+        return value.0;
+    }
+
+    // String columns ride mysql2's string casting (non-binary collation).
+    if let Ok(value) = row.try_get::<String, _>(index) {
+        return Value::String(value);
+    }
+
+    // Blob text (LONGTEXT variants carry non-binary collations too, but the
+    // binary-collation spellings decode as bytes → lossy string).
+    if let Ok(value) = row.try_get::<Vec<u8>, _>(index) {
+        return Value::String(String::from_utf8_lossy(&value).into_owned());
+    }
+
+    Value::Null
 }
 
 fn sqlite_row(row: &sqlx::sqlite::SqliteRow) -> Result<RowMap, DbError> {

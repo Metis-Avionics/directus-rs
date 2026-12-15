@@ -64,12 +64,18 @@ tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
 # `uuid`/`json` decode system-table uuid/json columns the way the fork's drivers
 # surface them (uuid → canonical text, json/jsonb → parsed values — node-pg parses
 # both automatically, see CONTRACT.toml pg rung note).
+# `mysql` arrives with the mysql rung (CONTRACT.toml [rung.mysql]); `rust_decimal`
+# mirrors the fork's mysql2 driver DECIMAL surface — node-mysql2 keeps NEWDECIMAL
+# values as text (`decimalNumbers` is off in knex's mysql2 config), and rust_decimal's
+# FromStr/Display preserve the server's exact scale, so SUM/AVG ride as strings.
 # Version verified against crates.io at stage time (max stable 0.9.1, rust_version 1.94).
 sqlx = { version = "=0.9.1", default-features = false, features = [
     "runtime-tokio",
     "tls-none",
     "postgres",
     "sqlite",
+    "mysql",
+    "rust_decimal",
     "uuid",
     "json",
 ] }

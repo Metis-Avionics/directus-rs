@@ -4,6 +4,12 @@
 //! `api/src/utils/get-schema.ts` (`schemaInspector.overview()`). Only what the
 //! registry merge needs is materialized: table name, ordered columns with raw
 //! `data_type` spellings, nullability, default literal, and the primary key.
+//!
+//! **Column order is part of the fork's observable surface**: `*` expansion,
+//! single-read defaults and create read-backs all emit keys in the inspector's
+//! column order, and each dialect's inspector reads its catalog differently
+//! (pg/sqlite keep definition order; MySQL 8/9's data dictionary returns
+//! alphabetical — see [`introspect_mysql`]).
 
 use directus_db::{Db, DbError};
 use serde_json::Value;
@@ -47,7 +53,151 @@ pub async fn introspect(db: &Db) -> Result<DbIntrospection, DbError> {
     match db {
         Db::Sqlite(_) => introspect_sqlite(db).await,
         Db::Postgres(_) => introspect_postgres(db).await,
+        Db::MySql(_) => introspect_mysql(db).await,
     }
+}
+
+/// MySQL data-dictionary order is observable fork surface: `*` expansion,
+/// single-read defaults and create read-backs emit keys in the inspector's
+/// column order, and `@directus/schema`'s MySQL reader walks
+/// `INFORMATION_SCHEMA.COLUMNS` with **no ORDER BY** — MySQL 8/9's dictionary
+/// serves the rows alphabetical by table/column (verified against the live
+/// 9.7 stack at capture time, fork join plan included). The DD's no-ORDER-BY
+/// plan order is not contractual across churn (verified: a TRUNCATE/rebuild
+/// cycle on the parity table flipped it back to ordinal scan order), so the
+/// engine reads the same rows with an explicit `ORDER BY COLUMN_NAME` —
+/// deterministic, and equal to the fork's observable order (fork output was
+/// alphabetical on every fixture table in the matrix).
+///
+/// Data types mirror `@directus/schema` `rawColumnToColumn`: the parenthesized
+/// size suffix of `COLUMN_TYPE` is stripped (`varchar(255)` → `varchar`,
+/// `int unsigned` keeps its spelling), and **`tinyint(1)` → `boolean`** — the
+/// fork's only MySQL boolean mapping. That makes the fork's `published` field
+/// type `boolean` on mysql while the read path still hands back mysql2's
+/// `0/1` numbers (values are never re-cast on reads).
+///
+/// Primary key: the fork's MySQL `overview()` picks the single `COLUMN_KEY =
+/// 'PRI'` column when the table has exactly one.
+async fn introspect_mysql(db: &Db) -> Result<DbIntrospection, DbError> {
+    // Fork's MySQL overview() — TABLES join keeps BASE TABLE rows only.
+    // `DATABASE()` rides as server-side function text exactly where knex binds
+    // the connection database (same value, resolved by the server).
+    let query = directus_db::Sql::raw(
+        "SELECT C.TABLE_NAME AS table_name, C.COLUMN_NAME AS column_name, \
+         C.IS_NULLABLE AS is_nullable, C.COLUMN_TYPE AS column_type, \
+         C.COLUMN_DEFAULT AS column_default, C.COLUMN_KEY AS column_key, \
+         C.EXTRA AS extra \
+         FROM INFORMATION_SCHEMA.COLUMNS AS C \
+         LEFT JOIN INFORMATION_SCHEMA.TABLES AS T ON C.TABLE_NAME = T.TABLE_NAME \
+         AND C.TABLE_SCHEMA = T.TABLE_SCHEMA \
+         WHERE T.TABLE_TYPE = 'BASE TABLE' AND C.TABLE_SCHEMA = DATABASE() \
+         ORDER BY C.TABLE_NAME, C.COLUMN_NAME",
+    );
+
+    let rows = db.fetch_rows(&query).await?;
+
+    let mut tables = BTreeMap::new();
+
+    for row in rows {
+        let Some(table_name) = row.get("table_name").and_then(Value::as_str) else {
+            continue;
+        };
+
+        // Insertion order == fork order (alphabetical from the dictionary).
+        let table = table(&mut tables, table_name);
+
+        let column_name = row
+            .get("column_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        let column_type = row
+            .get("column_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        // Fork: size suffix stripped; tinyint(1) → boolean.
+        let mut data_type = strip_size_suffix(column_type);
+        if column_type.to_ascii_lowercase().starts_with("tinyint(1)") {
+            data_type = "boolean".to_owned();
+        }
+
+        table.columns.push(DbColumn {
+            name: column_name.to_owned(),
+            data_type,
+            not_null: row.get("is_nullable").and_then(Value::as_str) == Some("NO"),
+            // Fork: auto-increment columns carry the "AUTO_INCREMENT"
+            // sentinel instead of their (null) default literal.
+            default_value: if row.get("extra").and_then(Value::as_str) == Some("auto_increment") {
+                Value::String("AUTO_INCREMENT".to_owned())
+            } else {
+                row.get("column_default").cloned().unwrap_or(Value::Null)
+            },
+        });
+
+        if row.get("column_key").and_then(Value::as_str) == Some("PRI") {
+            table.primary_key_count += 1;
+            if table.primary_key_count == 1 {
+                table.primary = Some(column_name.to_owned());
+            } else {
+                // fork: `primaryKeys.length !== 1` → undefined primary.
+                table.primary = None;
+            }
+        }
+    }
+
+    let mut introspection = DbIntrospection::default();
+
+    for (table_name, table) in tables {
+        if table.primary_key_count == 1 {
+            introspection.tables.insert(
+                table_name.clone(),
+                DbTable {
+                    name: table_name,
+                    columns: table.columns,
+                    primary_key: table.primary,
+                },
+            );
+        }
+    }
+
+    Ok(introspection)
+}
+
+fn strip_size_suffix(column_type: &str) -> String {
+    // fork: `COLUMN_TYPE.replace(/\(.*?\)/, "")` — strip only the first
+    // parenthesized group, non-greedy.
+    match column_type.find('(') {
+        Some(open) => match column_type[open..].find(')') {
+            Some(close) => format!(
+                "{}{}",
+                &column_type[..open],
+                &column_type[open + close + 1..]
+            ),
+            None => column_type.to_owned(),
+        },
+        None => column_type.to_owned(),
+    }
+}
+
+fn table<'t>(
+    tables: &'t mut BTreeMap<String, MySqlTableAccumulator>,
+    name: &str,
+) -> &'t mut MySqlTableAccumulator {
+    tables
+        .entry(name.to_owned())
+        .or_insert(MySqlTableAccumulator {
+            columns: Vec::new(),
+            primary: None,
+            primary_key_count: 0,
+        })
+}
+
+#[derive(Debug, Default)]
+struct MySqlTableAccumulator {
+    columns: Vec<DbColumn>,
+    primary: Option<String>,
+    primary_key_count: usize,
 }
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
