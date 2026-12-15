@@ -1,0 +1,106 @@
+# CONTRACT.toml — machine-checked rules for crates/flows (the crates/db /
+# crates/ext-host convention). Parsed + asserted by the include_str! test
+# tests/contract.rs; the workspace pin rows are asserted against the REAL
+# workspace manifest.
+#
+# Doctrine sources (binding):
+#   /home/mint/metis-program/evidence/extension-host-doctrine.md —
+#     Q7=B "re-host exec (rquickjs)" + the composite: no Node ships (Q1=C),
+#     the fork binary is reference-only (Q5=A absorbed), error-byte/limit
+#     divergence is QUIRK-LEDGERED, never faked.
+# Fork oracle: /home/mint/directus —
+#   api/src/operations/exec/index.ts        (the exec handler: isolate build,
+#     globals, two-phase eval, limits)
+#   api/src/operations/exec/index.test.ts   (fork byte expectations)
+#   api/src/flows.ts                        (op chains: keyed data in/out,
+#     resolve/reject/unknown outcomes, activity/revision hooks)
+#   packages/env/src/constants/defaults.ts  (FLOWS_RUN_SCRIPT_* defaults)
+#   node_modules/.pnpm/isolated-vm@7.0.1    (limit/error byte surfaces)
+# QuickJS bytes come from the rquickjs-sys 0.15.0 bundled quickjs-ng sources
+# (quickjs.c JS_ThrowInterrupted / JS_ThrowOutOfMemory) + our probe tests.
+
+schema = 1
+name = "crates/flows — M4 flows-operation engine (exec embedded on rquickjs, doctrine Q7=B)"
+
+# ── engine decision (the compile-weight record) ──────────────────────────────
+[exec.rquickjs]
+crate_pin = "rquickjs =0.15.0 (crates.io max stable at stage time; fetched 2026-12-15: max_stable 0.15.0, newest 0.15.0, NOT yanked; MIT; rust_version 1.87 < workspace MSRV toolchain 1.99.0)"
+features = "default (std) + futures — the promise-drain helpers (Promise::finish/result/as_promise) give async module.exports the fork's ivm `promise: true` semantics; bindgen deliberately OFF (pre-generated sys bindings ship with the crate — no libclang at build time); parallel OFF (one runtime per exec call, Send+Sync pinned by src/loom_model.rs assertions); loader OFF (no dynamic import surface, see [exec.surface])"
+build = "rquickjs-sys 0.15.0 compiles the bundled quickjs-ng C sources with cc for libregexp.c/libunicode.c/quickjs.c/dtoa.c ONLY (its build.rs source_files list) — NO quickjs-libc: no std/os/timers/fs intrinsics inside scripts, by construction"
+msrv = "1.87 declared; workspace toolchain 1.99.0 — compiles green in the worktree gate"
+runtime_model = "one fresh Runtime+Context per exec call (fork: one fresh ivm.Isolate+context per handler call — api/src/operations/exec/index.ts:30-31); the CPU-bound engine work runs on tokio's blocking pool (spawn_blocking) so the async reactor is never starved"
+
+# ── exec limits (fork env knobs, defaults, and the NEW ours-only knob) ───────
+[exec.limits]
+memory = "FLOWS_RUN_SCRIPT_MAX_MEMORY (fork knob, type `number`, default 32 MB — packages/env/src/constants/defaults.ts:226) → rquickjs Runtime::set_memory_limit(mb * 1024 * 1024); ivm validation mirrored byte-for-byte: non-number → '`memoryLimit` must be a number' (ivm ReadOption<double> → ParamIncorrect 'a number'), < 8 → '`memoryLimit` must be at least 8' (isolate_handle.cc:86); fractional values floor to whole MB (ivm double→size_t cast)"
+timeout = "FLOWS_RUN_SCRIPT_TIMEOUT (fork knob, type `number`, default 10000 ms — defaults.ts:227) → per-phase deadline via Runtime::set_interrupt_handler + a wall-clock backstop for promise hangs; ivm validation mirrored: non-int32 → '`timeout` must be a 32-bit number' (ivm ReadOption<int32_t>, script_handle.cc:57 → handle_cast.h:102); the fork arms the timeout PER EVAL CALL (setup eval AND the module.exports call each get the full budget — index.ts:51,56) — mirrored per-phase"
+script_size = "FLOW-RS-ONLY knob: script_size_bytes cap, default 1 MiB (1048576) — the fork has NO script-size cap (verified: no FLOWS_RUN_SCRIPT_MAX_SIZE / code-length check anywhere in api/src; the only FLOWS_RUN_SCRIPT_* envs are MAX_MEMORY/TIMEOUT per directus-variables.ts); ours is a typed PreExecute reject recorded in [exec.divergences] as an additions row, never presented as fork parity"
+
+# ── divergence ledger (loud, per doctrine: never fake ivm/V8 bytes) ──────────
+# Every row: fork-byte (the oracle) vs our-byte (the real rquickjs/quickjs-ng
+# surface). Rows marked BYTE-PARITY are surfaces WE own (typed Rust rows) that
+# deliberately reproduce fork bytes so chain templating (`{{ $last.message }}`)
+# keeps working — the engine-native surfaces are never rewritten.
+[exec.divergences]
+script_timeout = "fork: 'Script execution timed out.' (isolated-vm@7.0.1 run_with_timeout.h:166 RuntimeGenericError; pinned by fork index.test.ts:48) — ours: the uncatchable quickjs InternalError 'interrupted' (quickjs.c JS_ThrowInterrupted → JS_ThrowInternalError + JS_SetUncatchableError), surfaced as {name:'InternalError', message:'interrupted'}; the wall-clock backstop for parked promises reuses the SAME typed row (same OUTCOME as ivm's promise timeout, different mechanism — probe-verified 2026-12-15)"
+memory_limit = "fork: 'Array buffer allocation failed' (V8 allocator failure under the isolate limit, fork test index.test.ts:26; ivm also has a fatal 'Isolate was disposed during execution due to memory limit' path, environment.cc:105) — ours: quickjs catchable InternalError 'out of memory' (quickjs.c JS_ThrowOutOfMemory; probe-verified with the fork's own 2MB-Uint8Array-flush script)"
+syntax_bytes = "fork: V8/ivm parser frames, e.g. 'Unexpected end of input [<isolated-vm>:3:2]' (fork test index.test.ts:106) — ours: quickjs-ng SyntaxError 'unexpected token in expression: ''' for the same script (probe-verified); passthrough bytes, never rewritten to look like V8"
+import_bytes = "fork: 'Cannot use import statement outside a module [<isolated-vm>:2:3]' (fork test index.test.ts:90) — ours: quickjs SyntaxError 'Unexpected token ''' (probe-verified; classic-script eval has no module flag, which IS the fork's no-import surface by different means)"
+reference_parity = "BYTE-IDENTICAL with the fork (no divergence to ledger, recorded for the record): 'require is not defined' and 'a is not defined' ReferenceErrors, and 'Maximum call stack size exceeded' RangeErrors carry the same bytes as V8 (fork tests index.test.ts:74,124; probe-verified) — the fork's security surface (no require/import) holds with message parity where it matters"
+export_not_callable = "fork: TypeError 'module.exports is not a function' (V8 call-site, fork test index.test.ts:140) — ours: typed BYTE-PARITY row ExecFault::ExportNotCallable emitting the same bytes Rust-side (the engine-native quickjs non-call TypeError wording differs; the fork byte is reproduced at the surface WE own so downstream templating survives — engine-native surfaces above are never rewritten)"
+stringify_native_errors = "fork: JSON.stringify(result) validation throws V8 bytes 'Do not know how to serialize a BigInt' (BigInt) / 'Converting circular structure to JSON' (cycles) — ours: the SAME in-context validation step runs first (fork placement, flows.ts:604), so the thrown bytes are quickjs's own natives 'BigInt are forbidden in JSON.stringify' / 'circular reference' (probe-verified): native passthrough per doctrine, ledgered as the fork-byte reference"
+stack_parity = "fork: V8 stack ('Maximum call stack size exceeded') under the isolate stack — ours: quickjs max_stack_size (rquickjs default 256 KiB, kept) raising 'RangeError: Maximum call stack size exceeded' (probe-verified: byte-identical wording) — deep-recursion timing/limit differs (no fork knob selects a stack size), the message surface does not"
+stringify_guards = "fork quirks (not errors): JSON.stringify validation DROPS function-valued properties and validates NaN/Infinity as 'null', but deepMap afterwards keeps the function/NaN in keyedData (api/src/flows.ts:604-609) — ours: the marshal (deepMap-parity, src/marshal.rs) maps functions and non-finite floats to null AT THE BOUNDARY, so keyed data is uniformly JSON; wire bytes identical, internal chain shape differs (quirk-ledgered improvement)"
+depth_guard = "fork: unbounded recursion in stringify/deepMap until the engine stack overflows — ours: the in-context stringify stack is the real guard (fork-parity surface, above); MARSHAL_MAX_DEPTH 4096 is a Rust-side backstop only, typed as ExecFault::MarshalDepth, never observed where stringify passed (probe: 300-deep chains marshal cleanly)"
+input_delivery = "fork: keyed data delivered as the evalClosure CALL ARGUMENT (`return module.exports($0.data)`, index.ts:56) — ours: Function::call with the same single argument shape (parity); the fork's ivm closure compilation adds one stack frame we do not have (covered under syntax_bytes)"
+code_not_string = "fork: ivm binds `context.eval(Local<String> code)` (context_handle.cc:145) — a non-string code option surfaces '`code` must be a string' via the same ParamIncorrect path as the env knobs — ours: typed BYTE-PARITY row at our options boundary (the templated FULL-TAG substitution can legitimately produce non-strings, same as the fork)"
+
+[exec.surface]
+sandbox = "the fork's exec surface is data-in/data-out ONLY: globals = global (self-ref), process.env = keyed data $env (FLOWS_ENV_ALLOW_LIST-picked, {} when unset — exec.ts:26,34), module.exports = null, console.log/info/warn/error/trace/debug = logger callbacks (exec.ts:33-48); NO require, NO import (fork tests index.test.ts:61-91), no FLOWS_RUN_SCRIPT_ALLOW_* env exists in the fork (directus-variables.ts row set verified) — mirrored: rquickjs Context::full + only those globals; loader/dyn-load features OFF so there is no module resolution surface at all"
+no_fs_no_net = "scripts touch no filesystem and no network: no quickjs-libc (see [exec.rquickjs].build), no Rust callbacks besides console — the console sink never opens sockets"
+env_scope = "process.env comes from keyed data $env ?? {} (exec.ts:26); the FlowEngine layer owns the FLOWS_ENV_ALLOW_LIST picking (fork api/src/flows.ts:93) — it is a FlowEngine context input, NOT an exec-side knob"
+
+# ── the flow-chain seam (fork api/src/flows.ts parity surface) ───────────────
+[flow_chain]
+trait = "FlowEngine::execute_operation(op_type, payload: &KeyedData, context: &OperationContext) -> Result<OperationOutcome, DirectusError> — async_trait object-safe; BuiltinFlowEngine is the seed impl"
+outcomes = "fork executeOperation shapes: resolve (successor = operation.resolve), reject (successor = operation.reject, data = classification of the thrown value: Error → {name,message,...} minus stack, string → JSON-parsed if valid JSON else the string, object → as-is; api/src/flows.ts:613-633), unknown (op type absent from the registry → warn + {successor: null, data: null}; flows.ts:567-571) — Unknown is fork-registry parity, NOT a valve"
+valve = "fork-known-but-unported ops (16 of 17) surface DirectusError::NotImplemented — the rung-ladder valve (crates/core): the CALLER routes loud, never faked as a chain reject; registry op_types are the fork's 17 (api/src/operations/* ids mirrored in src/ops.rs)"
+keyed_data = "$trigger/$last seeded = the trigger payload; $accountability; $env = FLOWS_ENV_ALLOW_LIST pick; each op writes keyedData[op.key] + keyedData[$last] (flows.ts:460-487); options templating rides the applyOptionsData port ({{ path }} mustache, src/options.rs — micromustache subset documented there)"
+audit = "activity (Action RUN on directus_flows) when flow.accountability !== null, revisions when 'all' (flows.ts:490-531) — typed FlowAudit hooks (default no-op); DB wiring lands with the api rung; the fork's redactObject optionData pass for log/ai-text/ai-image is a recorded seam (REDACTED_OPERATION_TYPES), not ported this wave"
+error_on_reject = "manual/webhook async!==true + error_on_reject===true, and event+filter triggers, surface keyedData[$last] as the flow rejection (flows.ts:533-544) — typed FlowRejection, not a panic"
+
+# ── invariants (machine-checked / test-mounted) ─────────────────────────────
+[[invariants]]
+id = "exec-surface-data-only"
+rule = "the exec JS context exposes EXACTLY global/process/module/console — no loader/dyn-load (no import), no require global, no fs/net/callback surface beyond console; script-size cap, memory limit, interrupt-timeout armed before any eval"
+checked_by = "tests/exec_limits.rs negative suites (require/import/size/timeout/memory) + tests/contract.rs surface row assertions"
+
+[[invariants]]
+id = "divergences-ledgered"
+rule = "engine-native error surfaces (syntax/OOM/interrupt/stack) carry real quickjs bytes — never rewritten to V8/ivm shapes; surfaces owned Rust-side emit fork bytes only as explicitly-marked BYTE-PARITY rows above"
+checked_by = "tests/exec_outcomes.rs + tests/exec_limits.rs assert the ledgered our-bytes verbatim; CONTRACT rows above are the loud record"
+
+[[invariants]]
+id = "fork-op-set-parity"
+rule = "the registry covers EXACTLY the fork's 17 operation ids (api/src/operations/*); exec is implemented; every other id is a ValveOperation; ids outside the fork set route as unknown (fork flows.ts:567-571)"
+checked_by = "tests/flow_chain.rs op-set battery + tests/contract.rs manifest cross-check"
+
+[[invariants]]
+id = "exact-pins"
+rule = "every dependency is '=' exact via [workspace.dependencies] (AGENTS section 1); no caret/tilde ranges in the crate manifest"
+checked_by = "tests/contract.rs (workspace table + crate manifest scan)"
+
+[[invariants]]
+id = "valve-loud-reject-data"
+rule = "reject data crossing the chain is JSON: {name,message} shaped (fork Error classification), strings pass JSON-parse-if-valid, objects pass as-is — the NotImplemented valve is NEVER folded into a reject outcome"
+checked_by = "tests/flow_chain.rs outcome-classification battery"
+
+# ── loom posture ─────────────────────────────────────────────────────────────
+[loom]
+gate = "cargo check -p directus-flows --features loom-tests --all-targets (crate-local compile gate; the xtask loom-compile step is xtest-scoped by design, the ext-host pattern)"
+hot_path = "NONE in v1: every exec call owns a fresh Runtime/Context (no shared JS state), the chain walk is per-invocation state (KeyedData/steps), the registry is read-only after construction — src/loom_model.rs pins that posture with Send/Sync assertions (the executor surface must be safely movable to the blocking pool) instead of a scheduling model; the model grows only if a shared hot path (e.g. an engine-shared runtime pool) ever lands"
+
+# ── version planning (unpublished crate) ─────────────────────────────────────
+[version_planning]
+crate = "directus-flows 0.1.0 — the W2 skeleton (unpublished; this table is the in-repo version record, no changelog per the wave order)"
+next = "op-by-op porting beyond exec (request/sleep/log/transform next per the fork op surface), FlowAudit DB wiring with the api rung, redactObject optionData pass, micromustache edge cases beyond the documented subset"

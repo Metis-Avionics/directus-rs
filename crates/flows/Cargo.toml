@@ -1,0 +1,43 @@
+[package]
+name = "directus-flows"
+description = "M4 flows-operation engine: the fork's flows op chain (keyed data, resolve/reject/unknown outcomes, activity/revision hooks) with the `exec` operation embedded on rquickjs (doctrine Q7=B); remaining fork ops surface as typed NotImplemented valves."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The migration valve (`DirectusError::NotImplemented`) the unported ops
+# surface through (rung-ladder semantics, crates/core).
+directus-core = { workspace = true }
+async-trait = { workspace = true }
+# The embedded QuickJS engine (doctrine Q7=B): exec is the fork's ONLY JS
+# operation, done natively. Feature/pin decision: CONTRACT.toml [exec.rquickjs].
+rquickjs = { workspace = true }
+# The exec op runs the CPU-bound QuickJS work on the blocking pool
+# (spawn_blocking) and bounds async hangs with the tokio time source
+# (`time` feature — additive to the workspace row).
+tokio = { workspace = true, features = ["time"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# Loom sits behind `loom-tests` (the ext-host pattern); the v1 engine has no
+# shared-state hot path — see src/loom_model.rs and CONTRACT.toml [loom].
+loom = { workspace = true, optional = true }
+
+[features]
+default = []
+# Loom compile gate for the crate (--loom posture): there is provably no
+# loom-model-hot-path in v1 (fresh Runtime per exec call, single-owner chain
+# state per run); the gate compiles the model module, which pins that
+# posture with cross-thread-Send assertions on the executor surface.
+loom-tests = ["dep:loom"]
+
+[dev-dependencies]
+proptest = { workspace = true }
+toml = { workspace = true }
