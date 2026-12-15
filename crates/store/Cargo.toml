@@ -1,0 +1,13 @@
+[package]
+name = "directus-store"
+description = "DataAccess / CAS repository seams for the Directus migration (daf-repository semantics)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+directus-core = { workspace = true }
+
+[lints]
+workspace = true

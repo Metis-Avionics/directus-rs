@@ -1,0 +1,18 @@
+[package]
+name = "directus-core"
+description = "Kernel of the Rust Directus migration: exception taxonomy, wire envelopes, shared result types."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+directus-testkit = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/schema",
+    "crates/db",
+    "crates/auth",
+    "crates/permissions",
+    "crates/query",
+    "crates/cache",
+    "crates/store",
+    "crates/agents",
+    "crates/router",
+    "crates/api",
+    "xtask",
+    "testkit",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+version = "0.1.0"
+license = "GPL-3.0-only"
+repository = "https://github.com/RAliane-REBORN/directus-rs"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+# ── internal crates ──────────────────────────────────────────────
+directus-core = { path = "crates/core", version = "0.1.0" }
+directus-schema = { path = "crates/schema", version = "0.1.0" }
+directus-db = { path = "crates/db", version = "0.1.0" }
+directus-auth = { path = "crates/auth", version = "0.1.0" }
+directus-permissions = { path = "crates/permissions", version = "0.1.0" }
+directus-query = { path = "crates/query", version = "0.1.0" }
+directus-cache = { path = "crates/cache", version = "0.1.0" }
+directus-store = { path = "crates/store", version = "0.1.0" }
+directus-agents = { path = "crates/agents", version = "0.1.0" }
+directus-router = { path = "crates/router", version = "0.1.0" }
+directus-testkit = { path = "testkit", version = "0.1.0" }
+
+# ── external, exact pins (convention: see AGENTS.md) ─────────────
+tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net"] }
+axum = "=0.8.9"
+serde = { version = "=1.0.230", features = ["derive"] }
+# preserve_order keeps JSON object insertion order, which the wire parity work
+# in docs/CONFORMANCE.md depends on (Node JSON.stringify emits insertion order;
+# Directus error envelopes deliberately place `code` last).
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+thiserror = "=2.0.21"
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+# Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
+# See README.md and docs/PLATFORM_INTEGRATION.md.
+rig-core = "=0.48.0-rc.2"
+
+# ── dev-only ─────────────────────────────────────────────────────
+tower = { version = "=0.5.3", features = ["util"] }
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"

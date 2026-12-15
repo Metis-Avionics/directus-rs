@@ -1,0 +1,25 @@
+[package]
+name = "directus-api"
+description = "Axum binary of the Rust Directus migration: /server/ping + /server/info and the error wire contract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "directus-api"
+path = "src/main.rs"
+
+[dependencies]
+directus-core = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "directus-router"
+description = "Governor rung ladder (native -> proxy -> node) and the NotImplemented fallback valve."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+directus-core = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

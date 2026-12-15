@@ -1,0 +1,17 @@
+# Cargo build artifacts
+/target
+**/*.rs.bk
+
+# Local env / secrets
+.env
+.env.*
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Test / golden capture outputs (committed only when explicitly reviewed)
+/goldens/scratch/
+/shadow-diff/

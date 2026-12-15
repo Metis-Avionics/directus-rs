@@ -1,0 +1,5 @@
+# Pinned toolchain — all crates build against exactly this compiler.
+# Exact rustc/cargo versions are enforced by `cargo xtask ci` too.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]

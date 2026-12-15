@@ -1,0 +1,132 @@
+//! `directus-auth` — session and credential domain types.
+//!
+//! M0 scope: plain data with the invariants tests can pin now:
+//!
+//! * [`Token`] never leaks its secret through [`Debug`]
+//!   (`Token(***)`) — logs and panic messages must not carry credentials.
+//! * [`Session::is_expired`] treats a missing expiry as "no expiry", matching
+//!   static-token semantics.
+//!
+//! Real auth flows (login/refresh/OAuth/2FA) live in the M4+ auth milestone;
+//! the engine behind them will be the `daf-crypto` platform dependency (see
+//! docs/PLATFORM_INTEGRATION.md).
+
+use std::fmt;
+
+/// Bearer token: static system/API tokens, session access tokens, shares, or
+/// OAuth grants. Deliberately opaque.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Token(String);
+
+impl Token {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    /// Unreadable outside the auth engine — callers needing the raw bytes go
+    /// through the auth crate's (future M4) verification API, not this.
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Redacted debug rendering: the secret never leaks through logs or panics.
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(***)")
+    }
+}
+
+/// Which token flavor opened a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    /// Long-lived static token (`directus_users.token`).
+    Static,
+    /// Short-lived access token minted by login/refresh flows.
+    Access,
+    /// Refresh token presented at `/auth/refresh`.
+    Refresh,
+    /// A public share session.
+    Share,
+}
+
+/// An authenticated (or anonymous) request identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub token: Token,
+    pub kind: TokenKind,
+    /// `directus_users.id`, `None` for fully public accountability.
+    pub account: Option<String>,
+    pub role: Option<String>,
+    /// Unix-epoch milliseconds; `None` means "does not expire" (static tokens).
+    pub expires_at_unix_ms: Option<i64>,
+    /// Public-share origin, when the session rides a share link.
+    pub share: Option<String>,
+}
+
+impl Session {
+    /// Public (unauthenticated) accountability.
+    pub fn public() -> Self {
+        Self {
+            token: Token::new(String::new()),
+            kind: TokenKind::Static,
+            account: None,
+            role: None,
+            expires_at_unix_ms: None,
+            share: None,
+        }
+    }
+
+    /// `now_unix_ms` is injected so expiry logic stays pure and testable.
+    /// A missing expiry never expires (static-token semantics).
+    pub fn is_expired(&self, now_unix_ms: i64) -> bool {
+        self.expires_at_unix_ms
+            .is_some_and(|expires| expires <= now_unix_ms)
+    }
+}
+
+/// Login payload for `/auth/login` (M4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub email: String,
+    pub password: Token,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(expires_at_unix_ms: Option<i64>) -> Session {
+        Session {
+            token: Token::new("shhh"),
+            kind: TokenKind::Access,
+            account: Some("0000-1111".into()),
+            role: Some("2f9f...".into()),
+            expires_at_unix_ms,
+            share: None,
+        }
+    }
+
+    #[test]
+    fn token_debug_is_redacted() {
+        let token = Token::new("super-secret-opaque-value");
+        let rendered = format!("{token:?}");
+        assert_eq!(rendered, "Token(***)");
+        assert!(!rendered.contains("super-secret-opaque-value"));
+    }
+
+    #[test]
+    fn expiry_boundary_is_inclusive_and_none_never_expires() {
+        assert!(!session(Some(1_700_000_000_000)).is_expired(1_699_999_999_999));
+        assert!(session(Some(1_700_000_000_000)).is_expired(1_700_000_000_000));
+        assert!(session(Some(1_700_000_000_000)).is_expired(1_900_000_000_000 + 42));
+        assert!(!session(None).is_expired(i64::MAX));
+    }
+
+    #[test]
+    fn public_accountability_has_no_account() {
+        let public = Session::public();
+        assert_eq!(public.account, None);
+        assert!(!public.is_expired(0));
+    }
+}

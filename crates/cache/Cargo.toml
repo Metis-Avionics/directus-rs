@@ -1,0 +1,10 @@
+[package]
+name = "directus-cache"
+description = "Sealed multi-tier cache skeleton for the Directus migration (daf-six-backed tiers + generation rebind)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

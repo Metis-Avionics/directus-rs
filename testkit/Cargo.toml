@@ -1,0 +1,10 @@
+[package]
+name = "directus-testkit"
+description = "Fault-injection test utilities; path-only dev-dependency, never ships in the API binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

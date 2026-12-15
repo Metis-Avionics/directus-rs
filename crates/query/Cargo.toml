@@ -1,0 +1,14 @@
+[package]
+name = "directus-query"
+description = "Query AST (fields / filter / sort / aggregate) for the Directus items-read engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

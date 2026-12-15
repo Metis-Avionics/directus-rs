@@ -1,0 +1,15 @@
+[package]
+name = "directus-agents"
+description = "Rig-based agent skeleton for the Directus migration (tools behind the permission gate)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+directus-core = { workspace = true }
+serde_json = { workspace = true }
+rig-core = { workspace = true }
+
+[lints]
+workspace = true

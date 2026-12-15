@@ -1,0 +1,3 @@
+# Makes `cargo xtask <task>` available as a cargo subcommand.
+[alias]
+xtask = "run --package xtask --"
