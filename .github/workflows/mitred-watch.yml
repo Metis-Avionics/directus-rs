@@ -93,13 +93,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout the pinned mitred consumer (pin recorded in [watching])
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.MITRED_REPO }}
-          ref: ${{ env.MITRED_COMMIT }}
-          path: mitred
-          fetch-depth: 1
+      # The mitred repo is a SHA-256 object-format repo (its commit ids are
+      # 64-hex). actions/checkout@v4 cannot consume it: it inits a sha1 repo by
+      # default and its SHA detection only knows 40-hex, so the 64-hex pin
+      # degrades to a branch-wildcard refspec that matches nothing (the fetch
+      # retried and died in run 49615654551). Raw git keeps the SAME pin
+      # contract: init sha256 → fetch main full-history (the pin is an
+      # ancestor of main and must stay one) → checkout the pinned id →
+      # assert byte-exact resolution; a rewritten pin fails loud below.
+      - name: Checkout the pinned mitred consumer (sha256 object-format repo — pin recorded in [watching])
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$MITRED_COMMIT" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::MITRED_COMMIT must be a 64-hex sha256 commit id (the mitred repo is a sha256 object-format repo); got: '$MITRED_COMMIT' — bump [watching].mitred + this env in ONE commit" >&2
+            exit 1
+          fi
+          mkdir -p mitred
+          git -C mitred init -q --object-format=sha256
+          git -C mitred remote add origin "https://github.com/${MITRED_REPO}.git"
+          git -C mitred fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
+          git -C mitred checkout -q --detach "$MITRED_COMMIT"
+          resolved="$(git -C mitred rev-parse HEAD)"
+          if [ "$resolved" != "$MITRED_COMMIT" ]; then
+            echo "::error::pinned checkout mismatch: resolved $resolved != pin $MITRED_COMMIT — is the pin still reachable from mitred main? bump the pin per [watching].mitred_bump_cadence" >&2
+            exit 1
+          fi
+          echo "mitred pinned checkout: $resolved — $(git -C mitred log -1 --format=%s)"
 
       - name: Install pinned toolchain (1.99.0)
         uses: dtolnay/rust-toolchain@1.99.0
