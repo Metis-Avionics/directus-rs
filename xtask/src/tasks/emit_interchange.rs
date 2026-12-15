@@ -27,8 +27,8 @@
 //!   emitter's typed unresolved-reference error — fail-closed, never a
 //!   silently filtered graph.
 //! * **No secrets**: the interchange carries structure and ids only (the
-//!   emitter's no-secrets envelope — `CONTRACT.toml` [invariants]
-//!   no-secrets); permission filter JSON and every value-bearing column
+//!   emitter's no-secrets envelope — `CONTRACT.toml` \[invariants\]
+//!   `no-secrets`); permission filter JSON and every value-bearing column
 //!   never serialize.
 //! * **`--base-url` is provenance, not payload**: the interchange
 //!   contract's key set is pinned (contract/generated_by/license/nodes/

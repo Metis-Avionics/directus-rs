@@ -207,7 +207,7 @@ pub fn registry_to_overview(schema: &RegistrySchema) -> SchemaOverview {
 /// (ids only) and permissions (id/policy/collection/action) — the inputs
 /// the emitter's [`GovernanceMetadata`] needs. No agents and no surface
 /// tags yet: the registry has no agent table and no exposure analysis
-/// (the CONTRACT.toml [mitred_feedback] rows say exactly this).
+/// (the `CONTRACT.toml` \[mitred_feedback\] rows say exactly this).
 ///
 /// Fail-closed: a governance row that names a system collection or an
 /// unknown policy is NOT dropped here — the emitter refuses the whole
