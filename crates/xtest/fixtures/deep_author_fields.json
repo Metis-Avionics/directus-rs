@@ -1,0 +1,9 @@
+{
+  "id": "deep_author_fields",
+  "surface": "deep",
+  "doc": "`deep[author][_fields]=name` on the m2o relation — sanitizeDeep sub-query parameter grammar (leading-underscore keys), merged with `fields` deep reads (ledger row 'deep m2o reads').",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=2&fields=title%2Cauthor.name&deep%5Bauthor%5D%5B_fields%5D=name",
+  "auth": "admin"
+}

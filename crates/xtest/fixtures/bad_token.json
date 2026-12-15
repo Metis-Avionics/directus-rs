@@ -1,0 +1,13 @@
+{
+  "id": "bad_token",
+  "surface": "auth",
+  "doc": "Invalid bearer token → 401 'Invalid user credentials.' envelope (authenticate.ts getAccountabilityForToken).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=1",
+  "auth": "bad-token",
+  "expect": {
+    "status": 401,
+    "code": "INVALID_CREDENTIALS"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": "filter_contains",
+  "surface": "filter_ops",
+  "doc": "`_contains` string operator.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "filter%5Btitle%5D%5B_contains%5D=beta",
+  "auth": "admin"
+}

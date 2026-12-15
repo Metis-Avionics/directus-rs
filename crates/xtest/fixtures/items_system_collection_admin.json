@@ -1,0 +1,12 @@
+{
+  "id": "items_system_collection_admin",
+  "surface": "permissions",
+  "doc": "QUIRK (ledger row 'directus_users via items route FORBIDDEN for admin token'): REBORN policies deny items-route access on system tables even for admins; forbidden default message byte-pinned.",
+  "method": "GET",
+  "path": "/items/directus_users",
+  "auth": "admin",
+  "expect": {
+    "status": 403,
+    "code": "FORBIDDEN"
+  }
+}

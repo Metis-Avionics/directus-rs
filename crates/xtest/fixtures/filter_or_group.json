@@ -1,0 +1,9 @@
+{
+  "id": "filter_or_group",
+  "surface": "filter_ops",
+  "doc": "`filter[_or][0][...][_gte]` + `filter[_or][1][...][_eq]` — logical group through bracket-array notation (packages/utils parseFilter).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "filter%5B_or%5D%5B0%5D%5Bviews%5D%5B_gte%5D=40&filter%5B_or%5D%5B1%5D%5Bpublished%5D%5B_eq%5D=false",
+  "auth": "admin"
+}

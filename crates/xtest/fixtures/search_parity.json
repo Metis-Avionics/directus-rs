@@ -1,0 +1,9 @@
+{
+  "id": "search_parity",
+  "surface": "search",
+  "doc": "`search=` (items.ts `router.search` verb — GET with search param).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "search=parity",
+  "auth": "admin"
+}

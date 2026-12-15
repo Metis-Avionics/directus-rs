@@ -1,0 +1,9 @@
+{
+  "id": "meta_star",
+  "surface": "meta",
+  "doc": "`meta=*` expansion — fork expands to its restricted meta set only.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=1&meta=*",
+  "auth": "admin"
+}

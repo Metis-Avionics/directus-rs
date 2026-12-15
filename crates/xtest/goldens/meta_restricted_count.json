@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "fixture_id": "meta_restricted_count",
+  "status": 400,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "x-powered-by": "Directus"
+  },
+  "body": "{\"errors\":[{\"message\":\"Invalid query. \\\"meta[0]\\\" must be one of [total_count, filter_count].\",\"extensions\":{\"reason\":\"\\\"meta[0]\\\" must be one of [total_count, filter_count]\",\"code\":\"INVALID_QUERY\"}}]}",
+  "normalizations": [
+    "stack_dev_redaction"
+  ],
+  "captured_at": "2026-12-15T12:53:35Z",
+  "node_env": "development",
+  "reference_url": "http://127.0.0.1:8060"
+}

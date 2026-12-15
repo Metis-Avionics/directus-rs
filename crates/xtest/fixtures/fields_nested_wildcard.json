@@ -1,0 +1,9 @@
+{
+  "id": "fields_nested_wildcard",
+  "surface": "fields",
+  "doc": "Nested wildcard `author.*` (fields grammar: wildcard at relational depth).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "fields=id%2Ctitle%2Cauthor.*&limit=2",
+  "auth": "admin"
+}

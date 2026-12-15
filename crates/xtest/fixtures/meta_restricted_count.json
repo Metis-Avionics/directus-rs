@@ -1,0 +1,13 @@
+{
+  "id": "meta_restricted_count",
+  "surface": "meta",
+  "doc": "QUIRK (ledger row 'meta values restricted'): `?meta=count` → 400 INVALID_QUERY \"meta[0] must be one of [total_count, filter_count]\" (fork query-flag validation set differs from upstream).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=1&meta=count",
+  "auth": "admin",
+  "expect": {
+    "status": 400,
+    "code": "INVALID_QUERY"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "id": "items_anonymous_forbidden",
+  "surface": "permissions",
+  "doc": "Anonymous request on a user-created collection — no public policy → fork 403 'You don't have permission to access collection ...' (permission gate).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=1",
+  "auth": "anonymous",
+  "expect": {
+    "status": 403,
+    "code": "FORBIDDEN"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": "sort_desc",
+  "surface": "sort",
+  "doc": "Descending `-field` spelling (CONFORMANCE capture checklist: sort suffixes).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "sort=-views",
+  "auth": "admin"
+}

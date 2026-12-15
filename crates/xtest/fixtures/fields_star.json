@@ -1,0 +1,9 @@
+{
+  "id": "fields_star",
+  "surface": "fields",
+  "doc": "Root wildcard `fields=*` with the seeded column order preserved byte-exact (JSON key order is parity surface).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "fields=*&limit=2",
+  "auth": "admin"
+}

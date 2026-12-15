@@ -1,0 +1,13 @@
+{
+  "id": "post_query_route_removed",
+  "surface": "rest_form",
+  "doc": "QUIRK (ledger row 'POST /items/:collection/query removed'): upstream route exists; REBORN removed it → 404 `\"Route /items/blog_posts/query doesn't exist.\"` with `extensions.path` — the Rust router must NOT implement the route and must match this exact 404 envelope shape. Authenticated: anonymous gets 401 at the auth middleware first.",
+  "method": "POST",
+  "path": "/items/blog_posts/query",
+  "body": "{\"filter\":{\"title\":{\"_eq\":\"parity alpha\"}}}",
+  "auth": "admin",
+  "expect": {
+    "status": 404,
+    "code": "ROUTE_NOT_FOUND"
+  }
+}

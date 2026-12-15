@@ -1,0 +1,9 @@
+{
+  "id": "meta_both",
+  "surface": "meta",
+  "doc": "Both fork-valid meta values in one request.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=1&meta=total_count%2Cfilter_count",
+  "auth": "admin"
+}

@@ -1,0 +1,8 @@
+{
+  "id": "item_by_pk",
+  "surface": "rest_form",
+  "doc": "`GET /items/:collection/:pk` — singular read route (items.ts:103).",
+  "method": "GET",
+  "path": "/items/blog_posts/1",
+  "auth": "admin"
+}

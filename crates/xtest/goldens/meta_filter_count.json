@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "fixture_id": "meta_filter_count",
+  "status": 200,
+  "headers": {
+    "cache-control": "no-cache",
+    "content-type": "application/json; charset=utf-8",
+    "vary": "Origin, Cache-Control",
+    "x-powered-by": "Directus"
+  },
+  "body": "{\"meta\":{\"filter_count\":5},\"data\":[{\"id\":1,\"title\":\"parity alpha\",\"views\":10,\"published\":1,\"author\":1}]}",
+  "normalizations": [],
+  "captured_at": "2026-12-15T12:53:35Z",
+  "node_env": "development",
+  "reference_url": "http://127.0.0.1:8060"
+}

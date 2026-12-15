@@ -1,0 +1,12 @@
+{
+  "id": "aggregate_json_string_form",
+  "surface": "aggregate",
+  "doc": "`aggregate` as a JSON string (sanitize-query.ts parseJSON path). Same valid shape as the bracket list form; pins the JSON-string decode side.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "aggregate=%7B%22count%22%3A%5B%22id%22%5D%7D",
+  "auth": "admin",
+  "expect": {
+    "status": 200
+  }
+}

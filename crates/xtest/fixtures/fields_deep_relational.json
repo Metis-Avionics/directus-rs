@@ -1,0 +1,9 @@
+{
+  "id": "fields_deep_relational",
+  "surface": "fields",
+  "doc": "Deep m2o field read `title,author.name` (ledger row 'deep m2o reads' — positive path for the query crate).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "fields=title%2Cauthor.name&limit=2",
+  "auth": "admin"
+}

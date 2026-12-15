@@ -1,0 +1,9 @@
+{
+  "id": "group_by_author",
+  "surface": "group",
+  "doc": "`groupBy` on the seeded m2o FK (sanitize-query.ts group param).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "groupBy=author&fields=author",
+  "auth": "admin"
+}

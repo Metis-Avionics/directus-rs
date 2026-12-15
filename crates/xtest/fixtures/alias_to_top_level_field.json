@@ -1,0 +1,9 @@
+{
+  "id": "alias_to_top_level_field",
+  "surface": "alias",
+  "doc": "`fields=fn&alias[fn]=title` — sanitize-alias grammar (alias values may NOT contain a `.`; relational alias 400s, see validate-query.ts validateAlias). Fork response shape for aliased fields pinned by golden (quirk: `{\"data\":[1]}` — capture decides, never guess).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "fields=fn&limit=1&alias%5Bfn%5D=title",
+  "auth": "admin"
+}

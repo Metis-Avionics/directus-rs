@@ -1,0 +1,12 @@
+{
+  "id": "health_forbidden_anonymously",
+  "surface": "server",
+  "doc": "QUIRK (ledger row '/server/health FORBIDDEN anonymously'): upstream serves health publicly; REBORN gates it. Error envelope shape `FORBIDDEN` is the parity contract for crates/core error parity.",
+  "method": "GET",
+  "path": "/server/health",
+  "auth": "anonymous",
+  "expect": {
+    "status": 403,
+    "code": "FORBIDDEN"
+  }
+}

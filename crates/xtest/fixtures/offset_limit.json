@@ -1,0 +1,9 @@
+{
+  "id": "offset_limit",
+  "surface": "page_offset_limit",
+  "doc": "offset+limit window.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "offset=1&limit=2",
+  "auth": "admin"
+}

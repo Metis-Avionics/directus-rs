@@ -1,0 +1,9 @@
+{
+  "id": "meta_filter_count",
+  "surface": "meta",
+  "doc": "Meta placement/shape: `meta` object precedes `data` (items.ts readHandler).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=1&meta=filter_count",
+  "auth": "admin"
+}

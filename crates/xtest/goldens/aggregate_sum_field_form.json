@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "fixture_id": "aggregate_sum_field_form",
+  "status": 500,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "x-powered-by": "Directus"
+  },
+  "body": "{\"errors\":[{\"message\":\"fields is not iterable\",\"extensions\":{\"code\":\"INTERNAL_SERVER_ERROR\"}}]}",
+  "normalizations": [
+    "stack_dev_redaction"
+  ],
+  "captured_at": "2026-12-15T12:53:35Z",
+  "node_env": "development",
+  "reference_url": "http://127.0.0.1:8060"
+}

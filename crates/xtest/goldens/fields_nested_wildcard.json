@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "fixture_id": "fields_nested_wildcard",
+  "status": 200,
+  "headers": {
+    "cache-control": "no-cache",
+    "content-type": "application/json; charset=utf-8",
+    "vary": "Origin, Cache-Control",
+    "x-powered-by": "Directus"
+  },
+  "body": "{\"data\":[{\"id\":1,\"title\":\"parity alpha\",\"author\":{\"id\":1,\"name\":\"Ada\",\"country\":\"UK\"}},{\"id\":2,\"title\":\"parity beta\",\"author\":{\"id\":2,\"name\":\"Grace\",\"country\":\"US\"}}]}",
+  "normalizations": [],
+  "captured_at": "2026-12-15T12:53:35Z",
+  "node_env": "development",
+  "reference_url": "http://127.0.0.1:8060"
+}

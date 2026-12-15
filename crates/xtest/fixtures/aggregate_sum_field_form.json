@@ -1,0 +1,13 @@
+{
+  "id": "aggregate_sum_field_form",
+  "surface": "aggregate",
+  "doc": "QUIRK (ledger row 'GET aggregate queries crash'): `aggregate[sum][views]=views` — the map form survives sanitize as {\"sum\":{\"views\":\"views\"}} and crashes in `api/src/permissions/modules/process-ast/utils/extract-paths-from-query.ts:61` (\"fields is not iterable\") → 500. RESOLVED (program directive): both behaviors are supported, mode-flagged — the engine implements correct aggregate behavior as its primary path AND reproduces these exact crash bytes behind `parity.crash_replication` (DEFAULT ON, so this golden is the parity target); with the flag OFF the correct path serves instead and ONLY this fixture legitimately diverges. Both modes are named proof tests in the engine; living.toml [contract.xtest.aggregate_parity] records the rule.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "aggregate%5Bsum%5D%5Bviews%5D=views",
+  "auth": "admin",
+  "expect": {
+    "status": 500,
+    "code": "INTERNAL_SERVER_ERROR"
+  }
+}

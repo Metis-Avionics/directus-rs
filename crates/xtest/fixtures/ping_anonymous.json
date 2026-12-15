@@ -1,0 +1,11 @@
+{
+  "id": "ping_anonymous",
+  "surface": "server",
+  "doc": "First byte-exact parity target: anonymous `pong` (ledger row '/server/ping anonymous'). Body `pong`, content-type `text/html; charset=utf-8`.",
+  "method": "GET",
+  "path": "/server/ping",
+  "auth": "anonymous",
+  "expect": {
+    "status": 200
+  }
+}

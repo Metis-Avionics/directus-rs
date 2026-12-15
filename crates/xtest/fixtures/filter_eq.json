@@ -1,0 +1,9 @@
+{
+  "id": "filter_eq",
+  "surface": "filter_ops",
+  "doc": "`_eq` with a percent-encoded space (canonical JSON-filter bracket notation).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "filter%5Btitle%5D%5B_eq%5D=parity%20alpha",
+  "auth": "admin"
+}

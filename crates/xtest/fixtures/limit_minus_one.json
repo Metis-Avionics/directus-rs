@@ -1,0 +1,9 @@
+{
+  "id": "limit_minus_one",
+  "surface": "page_offset_limit",
+  "doc": "`limit=-1` = unbounded (sanitize-query.ts).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=-1",
+  "auth": "admin"
+}

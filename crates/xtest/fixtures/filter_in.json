@@ -1,0 +1,9 @@
+{
+  "id": "filter_in",
+  "surface": "filter_ops",
+  "doc": "`_in` with CSV list.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "filter%5Bviews%5D%5B_in%5D=10%2C20",
+  "auth": "admin"
+}

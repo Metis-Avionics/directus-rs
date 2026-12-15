@@ -1,0 +1,12 @@
+{
+  "id": "aggregate_count_string_form",
+  "surface": "aggregate",
+  "doc": "`aggregate[count]=id` — the string/list `aggregate[op]=fields` form is VALID on the fork (sanitize-query.ts splits string values), and answers 200 with the count object. Complements the crashing map-form below.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "aggregate%5Bcount%5D=id",
+  "auth": "admin",
+  "expect": {
+    "status": 200
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": "page_limit",
+  "surface": "page_offset_limit",
+  "doc": "page+limit window (page/offset interplay is query-crate surface).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "page=2&limit=2",
+  "auth": "admin"
+}

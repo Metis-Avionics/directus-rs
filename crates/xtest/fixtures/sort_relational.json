@@ -1,0 +1,9 @@
+{
+  "id": "sort_relational",
+  "surface": "sort",
+  "doc": "Relational sort `author.name` (m2o path) with null placement visible (parity epsilon has author null).",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "sort=author.name&fields=title%2Cauthor.name",
+  "auth": "admin"
+}

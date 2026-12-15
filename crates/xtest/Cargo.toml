@@ -1,0 +1,37 @@
+[package]
+name = "directus-xtest"
+description = "Conformance harness: golden capture, shadow-diff and negative-case suites against the live Node reference (docs/PARITY_HARNESS.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+toml.workspace = true
+# Dev-dependency, not a normal optional dependency: normal-optional would put
+# loom into the published manifest for every consumer. The `loom-tests` feature
+# below is a cfg toggle only (theSix convention — a feature named `loom` would
+# collide with the dependency name in --features resolution).
+loom.workspace = true
+
+[features]
+# Compile gate for the uniform loom discipline. `directus-xtest` has no lock-free
+# hot path (every shared structure is under std::sync::Mutex, which loom cannot
+# model), so the gate is compile-only by default and the tiny model in
+# tests/loom.rs (completion-order independence of the shadow report) runs behind
+# `cargo xtask ci --loom`. See tests/loom.rs and docs/CONFORMANCE.md §6.
+loom-tests = []
+
+[[bin]]
+name = "xtest"
+path = "src/main.rs"
+
+[lints]
+workspace = true

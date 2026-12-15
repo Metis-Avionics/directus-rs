@@ -1,0 +1,13 @@
+{
+  "id": "m2m_through_filter_forbidden",
+  "surface": "permissions",
+  "doc": "QUIRK (ledger row 'm2m through-filter 403 for admin'): relational filter path `tags.tag` → 403 field-permission error from the REBORN process-ast gate (create-fields-forbidden-error), byte-pinned for AuthZ parity.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "filter%5Btags.tag%5D%5B_in%5D=%5Brust%5D",
+  "auth": "admin",
+  "expect": {
+    "status": 403,
+    "code": "FORBIDDEN"
+  }
+}

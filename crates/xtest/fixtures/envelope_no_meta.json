@@ -1,0 +1,9 @@
+{
+  "id": "envelope_no_meta",
+  "surface": "envelope",
+  "doc": "Success envelope: `{\"data\": [...]}` with NO meta key unless requested (ledger row 'envelope').",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "limit=1",
+  "auth": "admin"
+}

@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "fixture_id": "bad_token",
+  "status": 401,
+  "headers": {
+    "content-type": "application/json; charset=utf-8",
+    "x-powered-by": "Directus"
+  },
+  "body": "{\"errors\":[{\"message\":\"Invalid user credentials.\",\"extensions\":{\"code\":\"INVALID_CREDENTIALS\"}}]}",
+  "normalizations": [
+    "stack_dev_redaction"
+  ],
+  "captured_at": "2026-12-15T12:53:35Z",
+  "node_env": "development",
+  "reference_url": "http://127.0.0.1:8060"
+}

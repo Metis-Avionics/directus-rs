@@ -1,0 +1,9 @@
+{
+  "id": "sort_multi",
+  "surface": "sort",
+  "doc": "Multi-key sort with mixed directions.",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "query": "sort=published%2C-views",
+  "auth": "admin"
+}
