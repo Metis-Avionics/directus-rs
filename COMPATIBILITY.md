@@ -53,8 +53,8 @@ as parity rather than presented as our changes (`enforced` — see §3 and
 | CockroachDB | 56/56 byte-match vs live fork (v25.4, fork-native `cockroachdb` client) | two-way Node deltas recorded (54/56 vs pg; 43/56 vs sqlite), incl. the NUMERIC dscale family | `verified` |
 | SQLite | hermetic baseline matrix (56 captures), in-process replay | baseline for all family tables | `verified` |
 | MariaDB | rides the MySQL dialect per the fork's own client mapping (fork side: 48/56 rider capture) | order family flips to DDL-ordinal | `pending` (dedicated rung) |
-| MS SQL Server | — | — | `pending` (feasibility wave) |
-| Oracle | — | — | `pending` |
+| MS SQL Server | — | — | `pending` (feasibility wave; rung/mssql branch carries a 56/56 rung over the sqlx-mssql-rs TDS bridge, not yet merged) |
+| Oracle | 56/56 byte-match vs live fork (23.26.4 Free, fork `oracledb` client, engine over Oracle's own `oracledb 26.0.0-beta.6` pure-Rust TNS driver, `--features oracle`) | 8/56 one oracle family (field order rides the fork's oracledb overview() plan order) + the sibling dev-stack posture (15/56 everywhere) and the client-label row | `verified` |
 
 ---
 

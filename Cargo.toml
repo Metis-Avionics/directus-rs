@@ -114,6 +114,9 @@ sqlx-mssql-rs = { version = "=0.1.3", default-features = false, features = [
     "uuid",
 ] }
 openssl = { version = "=0.10.82", features = ["vendored"] }
+# Oracle Free 23 thin driver (oracledb 26.0.0-beta.6 — Oracle's own pure-Rust TNS driver).
+# crates/db consumes this behind the directus-db/oracle cargo feature.
+oracledb = { version = "=26.0.0-beta.6" }
 # Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
 # See README.md and docs/PLATFORM_INTEGRATION.md.
 rig-core = "=0.48.0-rc.2"

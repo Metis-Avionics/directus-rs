@@ -6,13 +6,8 @@
 //! engine. `POST /items/:collection/query` stays unrouted (fork removed it →
 //! `ROUTE_NOT_FOUND` parity). Valve: handler NotImplemented degrades loudly to
 //! SERVICE_UNAVAILABLE (no fallback rung wired inside this process).
-//!
-//! M4 scope (crates/auth `login`): the `/auth/login` · `/auth/refresh` ·
-//! `/auth/logout` routes (`crate::auth`) — email+password → argon2 verify →
-//! access/refresh tokens, the `directus_sessions` write, session-cookie
-//! resolution in the authenticate layer, and the fork's exact error bytes.
 
-pub mod auth;
+mod auth;
 pub mod http;
 pub mod items;
 pub mod ladder;

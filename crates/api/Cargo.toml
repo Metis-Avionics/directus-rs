@@ -50,6 +50,7 @@ mssql = ["directus-schema/mssql"]
 # the lane); API-only builds compile the merge out with
 # --no-default-features and nothing changes below the seam.
 mcp = ["dep:directus-mcp"]
+oracle = ["directus-db/oracle"]
 default = ["console", "mcp"]
 
 [lints]

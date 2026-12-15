@@ -24,6 +24,8 @@ proptest = { workspace = true }
 # feature (TDS bridge); feature unification must enable it on BOTH crates so
 # the engine match stays exhaustive when the variant exists.
 mssql = ["directus-db/mssql"]
+# oracle rung: the Db::Oracle arm rides the db crate's `oracle` feature.
+oracle = ["directus-db/oracle"]
 
 [lints]
 workspace = true

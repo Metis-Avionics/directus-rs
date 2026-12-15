@@ -1,0 +1,562 @@
+[
+ {
+  "id": "plain_get",
+  "method": "GET",
+  "path": "/items/blog_posts?sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"id\":1,\"views\":10,\"title\":\"parity alpha\",\"published\":1,\"author\":1},{\"id\":2,\"views\":20,\"title\":\"parity beta\",\"published\":1,\"author\":2},{\"id\":3,\"views\":30,\"title\":\"parity gamma\",\"published\":0,\"author\":1},{\"id\":4,\"views\":40,\"title\":\"parity delta\",\"published\":1,\"author\":3},{\"id\":5,\"views\":50,\"title\":\"parity epsilon\",\"published\":0,\"author\":null}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "fields_plain",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=title,views&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\",\"views\":10},{\"title\":\"parity beta\",\"views\":20},{\"title\":\"parity gamma\",\"views\":30},{\"title\":\"parity delta\",\"views\":40},{\"title\":\"parity epsilon\",\"views\":50}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "fields_wildcard",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=*&sort=id&limit=2",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"id\":1,\"views\":10,\"title\":\"parity alpha\",\"published\":1,\"author\":1},{\"id\":2,\"views\":20,\"title\":\"parity beta\",\"published\":1,\"author\":2}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "fields_nested_m2o",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=title,author.name&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\",\"author\":{\"name\":\"Ada\"}},{\"title\":\"parity beta\",\"author\":{\"name\":\"Grace\"}},{\"title\":\"parity gamma\",\"author\":{\"name\":\"Ada\"}},{\"title\":\"parity delta\",\"author\":{\"name\":\"Linus\"}},{\"title\":\"parity epsilon\",\"author\":null}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "fields_deep_wildcard",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=*.*&sort=id&limit=2",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"author\":{\"id\":1,\"name\":\"Ada\",\"country\":\"UK\"},\"id\":1,\"views\":10,\"title\":\"parity alpha\",\"published\":1},{\"author\":{\"id\":2,\"name\":\"Grace\",\"country\":\"US\"},\"id\":2,\"views\":20,\"title\":\"parity beta\",\"published\":1}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "fields_alias",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=total,title&sort=id&alias[total]=views",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\",\"total\":10},{\"title\":\"parity beta\",\"total\":20},{\"title\":\"parity gamma\",\"total\":30},{\"title\":\"parity delta\",\"total\":40},{\"title\":\"parity epsilon\",\"total\":50}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "sort_desc",
+  "method": "GET",
+  "path": "/items/blog_posts?sort=-views&fields=title,views",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity epsilon\",\"views\":50},{\"title\":\"parity delta\",\"views\":40},{\"title\":\"parity gamma\",\"views\":30},{\"title\":\"parity beta\",\"views\":20},{\"title\":\"parity alpha\",\"views\":10}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "sort_nulls",
+  "method": "GET",
+  "path": "/items/authors?sort=country,name&fields=name,country",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"name\":\"Linus\",\"country\":\"FI\"},{\"name\":\"Ada\",\"country\":\"UK\"},{\"name\":\"Grace\",\"country\":\"US\"},{\"name\":\"Margaret\",\"country\":\"US\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_eq",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[title][_eq]=parity+alpha&fields=title",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_nin",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[views][_nin][]=10&filter[views][_nin][]=20&fields=title,views&sort=views",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity gamma\",\"views\":30},{\"title\":\"parity delta\",\"views\":40},{\"title\":\"parity epsilon\",\"views\":50}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_gte_lte",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[views][_gte]=20&filter[views][_lte]=40&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity beta\"},{\"title\":\"parity gamma\"},{\"title\":\"parity delta\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_between",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[views][_between][]=20&filter[views][_between][]=40&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity beta\"},{\"title\":\"parity gamma\"},{\"title\":\"parity delta\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_null",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[author][_null]&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity epsilon\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_nnull",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[author][_nnull]&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"},{\"title\":\"parity beta\"},{\"title\":\"parity gamma\"},{\"title\":\"parity delta\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_empty",
+  "method": "GET",
+  "path": "/items/authors?filter[country][_empty]&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_contains",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[title][_contains]=parity&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"},{\"title\":\"parity beta\"},{\"title\":\"parity gamma\"},{\"title\":\"parity delta\"},{\"title\":\"parity epsilon\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_starts_with",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[title][_starts_with]=parity&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"},{\"title\":\"parity beta\"},{\"title\":\"parity gamma\"},{\"title\":\"parity delta\"},{\"title\":\"parity epsilon\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_icontains",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[title][_icontains]=ALPHA&fields=title",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_in_string",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[views][_in]=10,30&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"},{\"title\":\"parity gamma\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_or",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[_or][0][title][_eq]=parity alpha&filter[_or][1][title][_eq]=parity beta&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"},{\"title\":\"parity beta\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_and",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[_and][0][views][_gt]=10&filter[_and][1][published][_eq]=false&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity gamma\"},{\"title\":\"parity epsilon\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_boolean_value",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[published][_eq]=true&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"},{\"title\":\"parity beta\"},{\"title\":\"parity delta\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "filter_relational_m2o",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[author][country][_eq]=US&fields=title&sort=id",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity beta\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "limit_offset",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=title&sort=id&limit=2&offset=2",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity gamma\"},{\"title\":\"parity delta\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "page_sugar",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=title&sort=id&page=2&limit=2",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity gamma\"},{\"title\":\"parity delta\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "limit_negative1",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=title&sort=id&limit=-1",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"},{\"title\":\"parity beta\"},{\"title\":\"parity gamma\"},{\"title\":\"parity delta\"},{\"title\":\"parity epsilon\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "meta_total_count",
+  "method": "GET",
+  "path": "/items/blog_posts?meta=total_count",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"meta\":{\"total_count\":5},\"data\":[{\"id\":1,\"views\":10,\"title\":\"parity alpha\",\"published\":1,\"author\":1},{\"id\":2,\"views\":20,\"title\":\"parity beta\",\"published\":1,\"author\":2},{\"id\":3,\"views\":30,\"title\":\"parity gamma\",\"published\":0,\"author\":1},{\"id\":4,\"views\":40,\"title\":\"parity delta\",\"published\":1,\"author\":3},{\"id\":5,\"views\":50,\"title\":\"parity epsilon\",\"published\":0,\"author\":null}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "meta_filter_count",
+  "method": "GET",
+  "path": "/items/blog_posts?meta=filter_count&filter[published][_eq]=true",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"meta\":{\"filter_count\":3},\"data\":[{\"id\":1,\"views\":10,\"title\":\"parity alpha\",\"published\":1,\"author\":1},{\"id\":2,\"views\":20,\"title\":\"parity beta\",\"published\":1,\"author\":2},{\"id\":4,\"views\":40,\"title\":\"parity delta\",\"published\":1,\"author\":3}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "meta_count_restricted",
+  "method": "GET",
+  "path": "/items/blog_posts?meta=count",
+  "auth": "admin",
+  "status": 400,
+  "body": "{\"errors\":[{\"message\":\"Invalid query. \\\"meta[0]\\\" must be one of [total_count, filter_count].\",\"extensions\":{\"reason\":\"\\\"meta[0]\\\" must be one of [total_count, filter_count]\",\"stack\":\"DirectusError: Invalid query. \\\"meta[0]\\\" must be one of [total_count, filter_count].\\n    at validateQuery (/home/mint/directus/api/src/utils/validate-query.ts:55:9)\\n    at sanitizeQueryMiddleware (/home/mint/directus/api/src/middleware/sanitize-query.ts:32:3)\",\"code\":\"INVALID_QUERY\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "meta_both",
+  "method": "GET",
+  "path": "/items/blog_posts?meta=total_count,filter_count",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"meta\":{\"total_count\":5,\"filter_count\":5},\"data\":[{\"id\":1,\"views\":10,\"title\":\"parity alpha\",\"published\":1,\"author\":1},{\"id\":2,\"views\":20,\"title\":\"parity beta\",\"published\":1,\"author\":2},{\"id\":3,\"views\":30,\"title\":\"parity gamma\",\"published\":0,\"author\":1},{\"id\":4,\"views\":40,\"title\":\"parity delta\",\"published\":1,\"author\":3},{\"id\":5,\"views\":50,\"title\":\"parity epsilon\",\"published\":0,\"author\":null}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "group_by",
+  "method": "GET",
+  "path": "/items/blog_posts?groupBy=published&fields=published",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"published\":0},{\"published\":1}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "aggregate_count",
+  "method": "GET",
+  "path": "/items/blog_posts?aggregate[count]=*",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"count\":5}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "aggregate_sum",
+  "method": "GET",
+  "path": "/items/blog_posts?aggregate={\"sum\":[\"views\"]}",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"sum\":{\"views\":150}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "aggregate_sum_bracket_string",
+  "method": "GET",
+  "path": "/items/blog_posts?aggregate[sum]=views",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"sum\":{\"views\":150}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "aggregate_avg",
+  "method": "GET",
+  "path": "/items/blog_posts?aggregate[avg][views]=views",
+  "auth": "admin",
+  "status": 500,
+  "body": "{\"errors\":[{\"message\":\"fields is not iterable\",\"extensions\":{\"code\":\"INTERNAL_SERVER_ERROR\",\"stack\":\"TypeError: fields is not iterable\\n    at extractPathsFromQuery (/home/mint/directus/api/src/permissions/modules/process-ast/utils/extract-paths-from-query.ts:61:24)\\n    at extractFieldsFromQuery (/home/mint/directus/api/src/permissions/modules/process-ast/lib/extract-fields-from-query.ts:17:47)\\n    at fieldMapFromAst (/home/mint/directus/api/src/permissions/modules/process-ast/lib/field-map-from-ast.ts:11:2)\\n    at processAst (/home/mint/directus/api/src/permissions/modules/process-ast/process-ast.ts:23:29)\\n    at ItemsService.readByQuery (/home/mint/directus/api/src/services/items.ts:552:15)\\n    at async <anonymous> (/home/mint/directus/api/src/controllers/items.ts:86:12)\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "aggregate_min_max",
+  "method": "GET",
+  "path": "/items/blog_posts?aggregate={\"min\":[\"views\"],\"max\":[\"views\"]}",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"min\":{\"views\":10},\"max\":{\"views\":50}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "search",
+  "method": "GET",
+  "path": "/items/blog_posts?search=alpha&fields=title",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"title\":\"parity alpha\"}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "deep_query",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=id,title,author.name&deep[author][_filter][country][_eq]=US&sort=id&limit=2",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":[{\"id\":1,\"title\":\"parity alpha\",\"author\":null},{\"id\":2,\"title\":\"parity beta\",\"author\":{\"name\":\"Grace\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_ping",
+  "method": "GET",
+  "path": "/server/ping",
+  "auth": "anonymous",
+  "status": 200,
+  "body": "pong",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_health_anon",
+  "method": "GET",
+  "path": "/server/health",
+  "auth": "anonymous",
+  "status": 403,
+  "body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at ServerService.health (/home/mint/directus/api/src/services/server.ts:217:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/server.ts:85:31)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"FORBIDDEN\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_health_admin",
+  "method": "GET",
+  "path": "/server/health",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"status\":\"ok\",\"releaseId\":\"12.7.0\",\"serviceId\":\"/\",\"checks\":{\"oracledb:responseTime\":[{\"status\":\"ok\",\"componentType\":\"datastore\",\"observedUnit\":\"ms\",\"observedValue\":5.371,\"threshold\":150}],\"oracledb:connectionsAvailable\":[{\"status\":\"ok\",\"componentType\":\"datastore\",\"observedValue\":10}],\"oracledb:connectionsUsed\":[{\"status\":\"ok\",\"componentType\":\"datastore\",\"observedValue\":0}],\"storage:local:responseTime\":[{\"status\":\"ok\",\"componentType\":\"objectstore\",\"observedValue\":4.014,\"observedUnit\":\"ms\",\"threshold\":750}],\"email:connection\":[{\"status\":\"ok\",\"componentType\":\"email\"}]}}",
+  "status_only": true,
+  "token": null
+ },
+ {
+  "id": "quirk_post_query_removed",
+  "method": "POST",
+  "path": "/items/blog_posts/query",
+  "auth": "admin",
+  "status": 404,
+  "body": "{\"errors\":[{\"message\":\"Route /items/blog_posts/query doesn't exist.\",\"extensions\":{\"path\":\"/items/blog_posts/query\",\"stack\":\"DirectusError: Route /items/blog_posts/query doesn't exist.\\n    at notFound (/home/mint/directus/api/src/controllers/not-found.ts:34:8)\",\"code\":\"ROUTE_NOT_FOUND\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_aggregate_bracket_crash",
+  "method": "GET",
+  "path": "/items/blog_posts?aggregate[sum][views]=x",
+  "auth": "admin",
+  "status": 500,
+  "body": "{\"errors\":[{\"message\":\"fields is not iterable\",\"extensions\":{\"code\":\"INTERNAL_SERVER_ERROR\",\"stack\":\"TypeError: fields is not iterable\\n    at extractPathsFromQuery (/home/mint/directus/api/src/permissions/modules/process-ast/utils/extract-paths-from-query.ts:61:24)\\n    at extractFieldsFromQuery (/home/mint/directus/api/src/permissions/modules/process-ast/lib/extract-fields-from-query.ts:17:47)\\n    at fieldMapFromAst (/home/mint/directus/api/src/permissions/modules/process-ast/lib/field-map-from-ast.ts:11:2)\\n    at processAst (/home/mint/directus/api/src/permissions/modules/process-ast/process-ast.ts:23:29)\\n    at ItemsService.readByQuery (/home/mint/directus/api/src/services/items.ts:552:15)\\n    at async <anonymous> (/home/mint/directus/api/src/controllers/items.ts:86:12)\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_system_items_denied",
+  "method": "GET",
+  "path": "/items/directus_users?fields=id",
+  "auth": "admin",
+  "status": 403,
+  "body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at <anonymous> (/home/mint/directus/api/src/controllers/items.ts:67:59)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at <anonymous> (/home/mint/directus/api/src/middleware/collection-active.ts:23:10)\",\"code\":\"FORBIDDEN\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_m2m_through_filter",
+  "method": "GET",
+  "path": "/items/blog_posts?filter[tags.tag][_in]=[rust]",
+  "auth": "admin",
+  "status": 403,
+  "body": "{\"errors\":[{\"message\":\"You don't have permission to access field \\\"tags.tag\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access field \\\"tags.tag\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access field \\\"tags.tag\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\\n    at createFieldsForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:16:9)\\n    at validatePathExistence (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/validate-path-existence.ts:16:9)\\n    at processAst (/home/mint/directus/api/src/permissions/modules/process-ast/process-ast.ts:37:4)\\n    at async ItemsService.readByQuery (/home/mint/directus/api/src/services/items.ts:552:9)\\n    at async <anonymous> (/home/mint/directus/api/src/controllers/items.ts:86:12)\",\"code\":\"FORBIDDEN\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_unknown_collection",
+  "method": "GET",
+  "path": "/items/does_not_exist",
+  "auth": "admin",
+  "status": 403,
+  "body": "{\"errors\":[{\"message\":\"You don't have permission to access collection \\\"does_not_exist\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access collection \\\"does_not_exist\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access collection \\\"does_not_exist\\\" or it does not exist. Queried in root.\\n    at createCollectionForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:6:9)\\n    at <anonymous> (/home/mint/directus/api/src/middleware/collection-exists.ts:12:9)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at param (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:365:14)\\n    at param (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:376:14)\",\"code\":\"FORBIDDEN\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_bad_token",
+  "method": "GET",
+  "path": "/items/blog_posts",
+  "auth": "static",
+  "status": 401,
+  "body": "{\"errors\":[{\"message\":\"Invalid user credentials.\",\"extensions\":{\"stack\":\"DirectusError: Invalid user credentials.\\n    at getAccountabilityForToken (/home/mint/directus/api/src/utils/get-accountability-for-token.ts:73:11)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\\n    at async handler (/home/mint/directus/api/src/middleware/authenticate.ts:49:24)\",\"code\":\"INVALID_CREDENTIALS\"}}]}",
+  "status_only": false,
+  "token": "not-a-real-token"
+ },
+ {
+  "id": "quirk_malformed_query",
+  "method": "GET",
+  "path": "/items/blog_posts?filter=%7Bmalformed",
+  "auth": "admin",
+  "status": 400,
+  "body": "{\"errors\":[{\"message\":\"Invalid query. Invalid JSON for filter object.\",\"extensions\":{\"reason\":\"Invalid JSON for filter object\",\"stack\":\"DirectusError: Invalid query. Invalid JSON for filter object.\\n    at sanitizeFilter (/home/mint/directus/api/src/utils/sanitize-query.ts:181:10)\\n    at sanitizeQuery (/home/mint/directus/api/src/utils/sanitize-query.ts:65:24)\\n    at sanitizeQueryMiddleware (/home/mint/directus/api/src/middleware/sanitize-query.ts:21:30)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at trim_prefix (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:328:13)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:286:9\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\\n    at <anonymous> (/home/mint/directus/api/src/middleware/schema.ts:7:9)\",\"code\":\"INVALID_QUERY\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_limit_nan",
+  "method": "GET",
+  "path": "/items/blog_posts?limit=abc",
+  "auth": "admin",
+  "status": 400,
+  "body": "{\"errors\":[{\"message\":\"Invalid query. \\\"limit\\\" must be a number.\",\"extensions\":{\"reason\":\"\\\"limit\\\" must be a number\",\"stack\":\"DirectusError: Invalid query. \\\"limit\\\" must be a number.\\n    at validateQuery (/home/mint/directus/api/src/utils/validate-query.ts:55:9)\\n    at sanitizeQueryMiddleware (/home/mint/directus/api/src/middleware/sanitize-query.ts:32:3)\",\"code\":\"INVALID_QUERY\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_sort_unknown_field",
+  "method": "GET",
+  "path": "/items/blog_posts?sort=oops",
+  "auth": "admin",
+  "status": 403,
+  "body": "{\"errors\":[{\"message\":\"You don't have permission to access field \\\"oops\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access field \\\"oops\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access field \\\"oops\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\\n    at createFieldsForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:16:9)\\n    at validatePathExistence (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/validate-path-existence.ts:16:9)\\n    at processAst (/home/mint/directus/api/src/permissions/modules/process-ast/process-ast.ts:37:4)\\n    at async ItemsService.readByQuery (/home/mint/directus/api/src/services/items.ts:552:9)\\n    at async <anonymous> (/home/mint/directus/api/src/controllers/items.ts:86:12)\",\"code\":\"FORBIDDEN\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "quirk_fields_unknown_field",
+  "method": "GET",
+  "path": "/items/blog_posts?fields=oops",
+  "auth": "admin",
+  "status": 403,
+  "body": "{\"errors\":[{\"message\":\"You don't have permission to access field \\\"oops\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access field \\\"oops\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access field \\\"oops\\\" in collection \\\"blog_posts\\\" or it does not exist. Queried in root.\\n    at createFieldsForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:16:9)\\n    at validatePathExistence (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/validate-path-existence.ts:16:9)\\n    at processAst (/home/mint/directus/api/src/permissions/modules/process-ast/process-ast.ts:37:4)\\n    at async ItemsService.readByQuery (/home/mint/directus/api/src/services/items.ts:552:9)\\n    at async <anonymous> (/home/mint/directus/api/src/controllers/items.ts:86:12)\",\"code\":\"FORBIDDEN\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "single_read",
+  "method": "GET",
+  "path": "/items/blog_posts/1?fields=id,title",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":{\"id\":1,\"title\":\"parity alpha\"}}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "single_read_meta",
+  "method": "GET",
+  "path": "/items/blog_posts/1?meta=total_count",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":{\"id\":1,\"views\":10,\"title\":\"parity alpha\",\"published\":1,\"author\":1}}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "single_read_missing",
+  "method": "GET",
+  "path": "/items/blog_posts/99999",
+  "auth": "admin",
+  "status": 403,
+  "body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at ItemsService.readOne (/home/mint/directus/api/src/services/items.ts:620:10)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\\n    at async <anonymous> (/home/mint/directus/api/src/controllers/items.ts:115:18)\",\"code\":\"FORBIDDEN\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "single_read_bad_pk",
+  "method": "GET",
+  "path": "/items/blog_posts/notanumber",
+  "auth": "admin",
+  "status": 403,
+  "body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at validateKeys (/home/mint/directus/api/src/utils/validate-keys.ts:24:10)\\n    at ItemsService.readOne (/home/mint/directus/api/src/services/items.ts:612:3)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/items.ts:115:32)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at <anonymous> (/home/mint/directus/api/src/middleware/collection-active.ts:23:10)\",\"code\":\"FORBIDDEN\"}}]}",
+  "status_only": false,
+  "token": null
+ },
+ {
+  "id": "post_create",
+  "method": "POST",
+  "path": "/items/blog_posts",
+  "auth": "admin",
+  "status": 200,
+  "body": "{\"data\":{\"id\":6,\"views\":99,\"title\":\"capture create\",\"published\":1,\"author\":null}}",
+  "status_only": false,
+  "token": null
+ }
+]
