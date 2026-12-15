@@ -105,10 +105,8 @@ async fn merged_router() -> axum::Router {
     let state = AppState {
         db,
         schema: registry,
-        config: ApiConfig {
-            secret: SECRET.to_owned(),
-            crash_replication: true,
-        },
+        config: ApiConfig::fork_login_defaults(SECRET),
+        login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
     };
 
     directus_api::router(state)

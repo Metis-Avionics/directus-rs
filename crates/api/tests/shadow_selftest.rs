@@ -111,19 +111,19 @@ async fn fixture_app() -> (axum::Router, AppFixtures) {
     let state = AppState {
         db: db.clone(),
         schema: registry.clone(),
-        config: ApiConfig {
-            secret: SECRET.to_owned(),
-            crash_replication: true,
-        },
+        config: ApiConfig::fork_login_defaults(SECRET),
+        login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
     };
 
     let correct_state = AppState {
         db,
         schema: registry,
+        // CorrectAggregate parity mode (aggregate-crash replication off).
         config: ApiConfig {
-            secret: SECRET.to_owned(),
-            crash_replication: false, // CorrectAggregate parity mode
+            crash_replication: false,
+            ..ApiConfig::fork_login_defaults(SECRET)
         },
+        login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
     };
 
     (

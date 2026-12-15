@@ -771,3 +771,55 @@ Session notes — M4 wave 2 EXEC-EMBED (m4/exec-embed worktree, crates/flows)
   it; recorded). Engine compile weight is moderate (quickjs-ng C build via
   cc; workspace clippy ~2 min warm), no bindgen/libclang needed.
 
+- **M4 auth-login (2026-12-15, AUTH-LOGIN subagent)** — `POST /auth/login` ·
+  `/auth/refresh` · `/auth/logout` natively:
+  - **Done**: crates/auth/src/login.rs (`AuthenticationService.login/refresh/
+    logout` port — argon2 verify via RustCrypto `argon2 = "=0.5.3"` against
+    the hash-embedded PHC params (node-argon2@0.44 defaults `m=65536,t=3,p=4`
+    verified live + the reference dev DB hash cross-checked through
+    node-argon2), `nanoid(64)` refresh tokens over nanoid@5.1.16's alphabet,
+    `SessionRow::create` writing the fork's exact login column set (sqlite
+    integer-ms expires — reference DB `typeof='integer'`), the
+    auth_login_attempts TokenBucket (in-process; fork install default 25,
+    suspension semantics incl. the continue-on-suspending-attempt quirk),
+    LOGIN/UPDATE/LOGOUT activity rows, last_access touches, LOGIN_STALL_TIME
+    stalls on the fork's exact branch set. crates/api/src/auth/mod.rs — the
+    three routes + joi-validation port (joi@18.3.1 messages captured live,
+    @hapi/address email grammar + the vendored IANA TLD list
+    `crates/api/src/auth/email_tlds.txt`), cookie set/clear serialization
+    (live-captured express bytes), `getCurrentMode`/`getCurrentRefreshToken`
+    ports, session-cookie resolution in the authenticate layer
+    (`extract_token_with_cookie`). Env surface: ACCESS_TOKEN_TTL(15m)/
+    REFRESH_TOKEN_TTL(7d)/SESSION_COOKIE_TTL(1d)/SESSION_REFRESH_GRACE_PERIOD
+    (10s)/LOGIN_STALL_TIME(500) + cookie names, parsed `ms`-style.
+  - **Fork-error-bytes evidence**: wrong password/unknown email/inactive →
+    401 INVALID_CREDENTIALS exact bytes (packages/errors invalid-credentials:
+    status **401** — NOT the brief's 400; Track C e2e pins 401 too);
+    validation → 400 `Invalid payload. <joi reason>` with the `reason`
+    extension before `code`; refresh/logout missing token → 400
+    `Invalid payload. The refresh token is required in either the payload or
+    cookie.`; logout → **204 EMPTY** (respond 204 posture — the brief's
+    `id`-field-on-logout claim is not in the fork source, auth.ts:155-193);
+    malformed JSON → 500 fallback bytes.
+  - **Tests**: crates/api/tests/auth_login.rs — 25 hermetic-sqlite battery
+    (fork payload key order, JWT claim order vs jsonwebtoken@9.0.3 verified
+    live, session-row field set + NULL posture, cookie modes, refresh
+    rotation incl. next_token/grace-period walk, 204 logout, limiter
+    suspension matrix, Track C unblock: login → access token → items read).
+    crates/auth login.rs unit tests: argon2 vs the real fork hash; the
+    shadow_selftest fixture got `fork_login_defaults` (its own suite still
+    green).
+  - **Next**: TFA/TOTP verifyOTP port (tfa users currently refuse with the
+    fork-shaped InvalidOtp — seam documented in login.rs), license-lock
+    branch (unreachable; M4+ license milestone), `enforce_tfa` claim + policy
+    globals, revisions row on suspension, GET /auth providers route,
+    Track C un-pending: their fixture needs email/password columns + the
+    admin credentials, and their submitted email `e2e-runner@example.invalid`
+    gets INVALID_PAYLOAD 400 on the FORK too (TLD gate — use a `.com` domain
+    to reach the INVALID_CREDENTIALS row).
+  - **Risks**: daf-resilience TokenBucket is NOT on the crates.io index —
+    the limiter is the documented in-process seam (`LoginAttemptsLimiter`);
+    sqlite timestamp convention (integer ms) matches the reference DB but
+    pg/mysql binds ride text casts (untested — pg rung session writes arrive
+    with their rung); the MCP lane (`crates/mcp`, parallel agent) shares the
+    workspace gate — coordinate before `cargo xtask ci`.

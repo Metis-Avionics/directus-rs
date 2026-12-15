@@ -1,0 +1,1796 @@
+//! The M4 LOGIN side — password authentication, session rows and token
+//! minting. Port of the fork's `AuthenticationService.login/refresh/logout`
+//! (`api/src/services/authentication.ts`) + the local auth driver
+//! (`api/src/auth/drivers/local.ts`), with every branch order and shape the
+//! fork produces on the wire and in the `directus_sessions` write.
+//!
+//! The *verification* side (`verify.rs`) resolves a token already riding a
+//! request; this module creates the rows and tokens a login/refresh/logout
+//! round-trip produces. Fork evidence baked into the behavior:
+//!
+//! * password hashes are PHC `argon2id` strings the fork's node-argon2@0.44
+//!   wrote with its default params — verified live as
+//!   `$argon2id$v=19$m=65536,t=3,p=4$…` (node-argon2 `hash()` sample + the
+//!   reference dev DB `/tmp/opencode/directus-dev.db` rows); the RustCrypto
+//!   `argon2` crate verifies against the hash-embedded m/t/p params;
+//! * `directus_sessions.token` holds the **refresh token** — `nanoid(64)`
+//!   over nanoid@5.1.16's `useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict`
+//!   alphabet (`authentication.ts:252`, `nanoid/url-alphabet`), NOT a JWT;
+//! * the sqlite rung stores fork timestamps (sessions `expires`, users
+//!   `last_access`, activity `timestamp`) as **integer unix milliseconds**
+//!   (`typeof='integer'` in the reference dev DB — the driver's Date
+//!   binding; knex `toSQL` prints them as ISO strings but the driver binds
+//!   epoch ms); postgres/mysql would ride the drivers' Date serialization
+//!   (cast-suffixed text binds);
+//! * the access token is the HS256 JWT with claims in jsonwebtoken@9.0.3's
+//!   insertion order `{id, role, app_access, admin_access, [session], iat,
+//!   exp, iss}` (verified by executing the fork's pinned jsonwebtoken), via
+//!   [`crate::sign_access_jwt`];
+//! * login rate limiting reads `directus_settings.auth_login_attempts`
+//!   (fork install default 25 — `seeds/13-settings.yaml` + the reference dev
+//!   DB row); the bucket is the in-process [`LoginAttemptsLimiter`] (the
+//!   daf-resilience TokenBucket seam is documented there);
+//! * knex postures reproduced: `useNullAsDefault` (sqlite `database/index.ts:76`)
+//!   renders undefined insert columns as NULL binds; object-`where` null
+//!   values compile to `IS NULL` (verified live against the fork's knex).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use directus_core::error::DirectusError;
+use directus_db::{Db, DbError, Sql, SqlDialect};
+use serde_json::Value;
+
+use crate::Token;
+use crate::jwt::sign_access_jwt;
+use crate::verify::{fetch_global_access, fetch_roles_tree};
+
+/// nanoid@5.1.16 default alphabet (`nanoid/url-alphabet`) — the byte order the
+/// fork's refresh tokens are drawn from (reference dev DB tokens confirm).
+const NANOID_ALPHABET: &[u8; 64] =
+    b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
+
+/// `nanoid(64)` port (`authentication.ts:252` / `:412`): 64 uniform indices
+/// drawn from crypto-random bytes — `bytes[i] & 63` exactly like the JS
+/// implementation (`256 / 64 = 4`, no modulo bias).
+///
+/// Randomness comes from `/dev/urandom` (std-only: the repo's pinned
+/// dependency surface carries no RNG crate; the harness targets Linux, whose
+/// entropy posture matches the fork's `crypto.getRandomValues`). A failed
+/// open/read is a loud panic — credentials must never mint from a
+/// deterministic fallback.
+pub fn nanoid64() -> String {
+    use std::io::Read;
+
+    let mut bytes = vec![0u8; 64];
+    let mut urandom = std::fs::File::open("/dev/urandom").expect("entropy /dev/urandom opens");
+    urandom.read_exact(&mut bytes).expect("64 random bytes");
+
+    bytes
+        .iter()
+        .map(|byte| NANOID_ALPHABET[(byte & 63) as usize] as char)
+        .collect()
+}
+
+// ── password verification (fork local.ts verify → argon2.verify) ────────────
+
+/// Verify a submitted password against a stored PHC hash exactly as the fork's
+/// `argon2.verify(user.password, password)` does
+/// (`api/src/auth/drivers/local.ts:38-42`): a missing stored hash never
+/// verifies (the fork short-circuits `!user.password || !verify(...)` →
+/// `InvalidCredentials`).
+///
+/// The variant, version and `m/t/p` parameters ride the PHC string itself
+/// (self-describing format) — the fork's users carry node-argon2@0.44 default
+/// params (`m=65536,t=3,p=4`), and the engine re-uses exactly those embedded
+/// parameters instead of any local default.
+pub fn verify_password(password: &str, stored_hash: &str) -> Result<(), DirectusError> {
+    if stored_hash.is_empty() {
+        return Err(DirectusError::InvalidCredentials);
+    }
+
+    let parsed = argon2::password_hash::PasswordHash::new(stored_hash)
+        .map_err(|_| DirectusError::InvalidCredentials)?;
+
+    let algorithm = match parsed.algorithm.as_str() {
+        "argon2i" => argon2::Algorithm::Argon2i,
+        "argon2d" => argon2::Algorithm::Argon2d,
+        "argon2id" => argon2::Algorithm::Argon2id,
+        _ => return Err(DirectusError::InvalidCredentials),
+    };
+
+    let version =
+        argon2::Version::try_from(parsed.version.ok_or(DirectusError::InvalidCredentials)?)
+            .map_err(|_| DirectusError::InvalidCredentials)?;
+
+    let params =
+        argon2::Params::try_from(&parsed).map_err(|_| DirectusError::InvalidCredentials)?;
+
+    let engine = argon2::Argon2::new(algorithm, version, params);
+
+    use argon2::password_hash::PasswordVerifier;
+    engine
+        .verify_password(password.as_bytes(), &parsed)
+        .map_err(|_| DirectusError::InvalidCredentials)
+}
+
+// ── public surface ───────────────────────────────────────────────────────────
+
+/// The fork's `DEFAULT_AUTH_PROVIDER` (`api/src/constants.ts:62`). The local
+/// login route mounts this provider.
+pub const DEFAULT_AUTH_PROVIDER: &str = "default";
+
+/// Login payload for [`login_local`] — the fork's
+/// `provider.getUserID(payload)` input (`api/src/auth/drivers/local.ts:20`).
+///
+/// The password rides [`Token`] so the raw secret never prints through
+/// [`std::fmt::Debug`] (crate hygiene: `Token(***)`).
+#[derive(Clone)]
+pub struct LoginInput {
+    /// The login email (the fork's payload `email`).
+    pub email: String,
+    /// The submitted password.
+    pub password: Token,
+}
+
+impl std::fmt::Debug for LoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginInput")
+            .field("email", &self.email)
+            .field("password", &self.password)
+            .finish()
+    }
+}
+
+/// Request context the fork builds from the express request and carries on
+/// the service accountability (`accountability.ip/userAgent/origin`; the
+/// route truncates `user-agent` to 1024 chars before it reaches the service —
+/// `local.ts:73`, `auth.ts:109/160`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginContext {
+    /// The request ip (fork `getIPFromReq`; `None` → NULL columns).
+    pub ip: Option<String>,
+    /// The request user-agent (`None` → NULL columns).
+    pub user_agent: Option<String>,
+    /// The request origin header (`None` → NULL columns).
+    pub origin: Option<String>,
+}
+
+/// The fork's `AuthenticationMode` subset the login routes select — the local
+/// login route defaults to `json` (`local.ts:91`), refresh/logout resolve
+/// body/cookie per `getCurrentMode` (`controllers/auth.ts:68-78`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMode {
+    /// Tokens in the JSON body.
+    Json,
+    /// Refresh token rides the refresh cookie, access token in the body.
+    Cookie,
+    /// Access token (carrying a `session` claim) rides the session cookie;
+    /// the body carries only `expires`.
+    Session,
+}
+
+/// Options the fork forwards into `login(payload, {session, otp})`
+/// (`authentication.ts:60-63`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginOptions {
+    /// `mode === 'session'` — mint the JWT with a `session` claim.
+    pub session: bool,
+    /// The `otp` payload field (TFA seam — see the module docs).
+    pub otp: Option<String>,
+}
+
+/// Env-surface configuration for the auth flows — the fork's
+/// `ACCESS_TOKEN_TTL` / `REFRESH_TOKEN_TTL` / `SESSION_COOKIE_TTL` /
+/// `SESSION_REFRESH_GRACE_PERIOD` / `LOGIN_STALL_TIME` parsed to
+/// milliseconds (`packages/env` cast → `toMilliseconds` → the `ms` library)
+/// and `SECRET`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthConfig {
+    /// `SECRET` — HS256 access-token signing secret (the fork refuses to run
+    /// without one; a rung serving tokens without a secret is a posture
+    /// failure, not a client error).
+    pub secret: String,
+    /// `ACCESS_TOKEN_TTL` (fork default 15m → 900_000 ms).
+    pub access_token_ttl_ms: i64,
+    /// `REFRESH_TOKEN_TTL` (fork default 7d → 604_800_000 ms).
+    pub refresh_token_ttl_ms: i64,
+    /// `SESSION_COOKIE_TTL` (fork default 1d → 86_400_000 ms).
+    pub session_cookie_ttl_ms: i64,
+    /// `SESSION_REFRESH_GRACE_PERIOD` (fork default 10s → 10_000 ms).
+    pub session_refresh_grace_period_ms: i64,
+    /// `LOGIN_STALL_TIME` (fork default 500).
+    pub stall_ms: i64,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            secret: String::new(),
+            access_token_ttl_ms: 15 * 60 * 1_000,
+            refresh_token_ttl_ms: 7 * 24 * 3_600 * 1_000,
+            session_cookie_ttl_ms: 24 * 3_600 * 1_000,
+            session_refresh_grace_period_ms: 10_000,
+            stall_ms: 500,
+        }
+    }
+}
+
+impl AuthConfig {
+    /// Parse the fork's duration-string env spelling (`'15m'`, `'7d'`, `'1d'`,
+    /// `'10s'`, bare numbers) with the `ms`-library unit set the auth envs
+    /// carry (`packages/env/src/lib/cast.ts` → `@directus/utils
+    /// toMilliseconds` → `ms(String(value))`). Unknown units → `None` (the
+    /// `ms` library's undefined result → env cast undefined).
+    pub fn parse_duration_ms(raw: &str) -> Option<i64> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+
+        let digits_end = raw
+            .find(|c: char| !c.is_ascii_digit() && c != '-')
+            .unwrap_or(raw.len());
+        let (number_raw, unit) = raw.split_at(digits_end);
+        let number: i64 = number_raw.parse().ok()?;
+
+        const SECOND: i64 = 1_000;
+        const MINUTE: i64 = SECOND * 60;
+        const HOUR: i64 = MINUTE * 60;
+        const DAY: i64 = HOUR * 24;
+        const WEEK: i64 = DAY * 7;
+        const YEAR: i64 = DAY * 365;
+
+        let multiplier: i64 = match unit {
+            "" | "ms" => 1,
+            "s" | "sec" | "secs" | "second" | "seconds" => SECOND,
+            "m" | "min" | "mins" | "minute" | "minutes" => MINUTE,
+            "h" | "hr" | "hrs" | "hour" | "hours" => HOUR,
+            "d" | "day" | "days" => DAY,
+            "w" | "week" | "weeks" => WEEK,
+            "y" | "year" | "years" => YEAR,
+            _ => return None,
+        };
+
+        number.checked_mul(multiplier)
+    }
+}
+
+/// The fork's `LoginResult` (`authentication.ts:315-320`). The route renders
+/// a SUBSET — the fork's login response body carries
+/// `{expires, access_token, refresh_token}` only (`local.ts:98-103`); the
+/// `id` never reaches the wire for login, refresh or logout (the responses
+/// that carry it would break byte parity — see the route module).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginOutcome {
+    /// The minted HS256 access token.
+    pub access_token: String,
+    /// The `nanoid(64)` refresh token (also the `directus_sessions.token` id).
+    pub refresh_token: String,
+    /// The TTL in milliseconds the response's `expires` field reports.
+    pub expires: i64,
+    /// `directus_users.id`.
+    pub id: String,
+}
+
+/// One `directus_sessions` write — the EXACT column set the fork inserts on
+/// login (`authentication.ts:282-289`: token, user, expires, ip, user_agent,
+/// origin) and on a stateful session refresh (`:537-546`: + share,
+/// oauth_client). Unwritten columns (`share`/`next_token`/`oauth_client` on
+/// login) stay NULL, as knex `useNullAsDefault` renders the fork's undefined
+/// keys. sqlite evidence (reference dev DB): `expires` binds integer unix ms,
+/// refresh tokens are 64-char nanoid-alphabet strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRow {
+    /// `token` — the refresh token (nanoid(64)).
+    pub token: String,
+    /// `user` — `directus_users.id`.
+    pub user: String,
+    /// `expires` — unix milliseconds (sqlite convention; module docs).
+    pub expires: i64,
+    /// `ip` — request ip, `None` → NULL (fork `accountability?.ip`).
+    pub ip: Option<String>,
+    /// `user_agent` — request UA, `None` → NULL (fork undefined-key → NULL).
+    pub user_agent: Option<String>,
+    /// `origin` — request origin, `None` → NULL.
+    pub origin: Option<String>,
+    /// `share` — public-share id (stateful refresh only).
+    pub share: Option<String>,
+    /// `oauth_client` — oauth session marker (stateful refresh only).
+    pub oauth_client: Option<String>,
+}
+
+impl SessionRow {
+    /// The login write (`authentication.ts:282-289`): no share, no
+    /// oauth_client column — the fork's undefined keys stay NULL
+    /// (`useNullAsDefault`). Also the mission's `Session::create` seam: this
+    /// is the function that writes "the SAME DB row Node would write", with
+    /// the same field set, NULL posture and timestamp binding.
+    pub async fn create(db: &Db, row: &SessionRow) -> Result<(), DbError> {
+        let mut insert = session_insert_sql(db, SessionKind::Login);
+        row_binds(db, &mut insert, row, SessionKind::Login);
+        insert.push_raw(")");
+        db.execute_in_transaction(&[insert]).await
+    }
+}
+
+/// Which fork write shape the INSERT renders — the fork's two insert sites:
+/// login (`authentication.ts:282-289`) and the stateful refresh copy
+/// (`:537-546`).
+enum SessionKind {
+    /// token, user, expires, ip, user_agent, origin.
+    Login,
+    /// token, user, expires, ip, user_agent, origin, share, oauth_client.
+    Stateful,
+}
+
+/// INSERT column list per write kind, in the fork's declared order.
+fn session_insert_sql(db: &Db, kind: SessionKind) -> Sql {
+    let mut sql = Sql::raw(format!(
+        "INSERT INTO {} (",
+        quote_ident(db, "directus_sessions")
+    ));
+
+    let columns: &[&str] = match kind {
+        SessionKind::Login => &["token", "user", "expires", "ip", "user_agent", "origin"],
+        SessionKind::Stateful => &[
+            "token",
+            "user",
+            "expires",
+            "ip",
+            "user_agent",
+            "origin",
+            "share",
+            "oauth_client",
+        ],
+    };
+
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            sql.push_raw(", ");
+        }
+        sql.push_raw(&quote_ident(db, column));
+    }
+
+    sql.push_raw(") VALUES (");
+    sql
+}
+
+/// Bind the row values onto an insert fragment, in the same column order as
+/// [`session_insert_sql`]. Callers append the closing `)`.
+fn row_binds(db: &Db, sql: &mut Sql, row: &SessionRow, kind: SessionKind) {
+    sql.push_bind(Value::String(row.token.clone()));
+    sql.push_raw(", ");
+    sql.push_bind(Value::String(row.user.clone()));
+    sql.push_raw(", ");
+    push_timestamp(db, sql, row.expires);
+    sql.push_raw(", ");
+    opt_string_bind(sql, &row.ip);
+    sql.push_raw(", ");
+    opt_string_bind(sql, &row.user_agent);
+    sql.push_raw(", ");
+    opt_string_bind(sql, &row.origin);
+
+    if matches!(kind, SessionKind::Stateful) {
+        sql.push_raw(", ");
+        opt_string_bind(sql, &row.share);
+        sql.push_raw(", ");
+        opt_string_bind(sql, &row.oauth_client);
+    }
+}
+
+// ── login attempts limiter (the TokenBucket seam) ────────────────────────────
+
+/// The login-attempts TokenBucket (`authentication.ts:36, 140-193`).
+///
+/// The fork builds `loginAttemptsLimiter = createRateLimiter('RATE_LIMITER',
+/// {duration: 0})` — a **rate-limiter-flexible Memory bucket whose points
+/// never expire** (duration 0), re-pointed per login from
+/// `directus_settings.auth_login_attempts`, keyed by user id:
+///
+/// * `consume(user.id)` — one point per login attempt, consumed BEFORE
+///   password verification (so failed logins accumulate);
+/// * a failed consume (`remainingPoints === 0`) suspends the user
+///   (`directus_users.status = 'suspended'`) and restores the bucket — and
+///   the CURRENT attempt continues (the fork re-checks status only on the
+///   next login);
+/// * a successful login resets the user's bucket to full
+///   (`limiter.set(user.id, 0, 0)`), so only consecutive failures accumulate.
+///
+/// This type is the deterministic in-process equivalent (a `remaining` map
+/// behind a mutex — no expiry window; consume/reset are the rate-limiter-
+/// flexible semantics for the fork's default 1-point consumes). **Seam:** the
+/// `daf-resilience` TokenBucket feature is not published on the index yet
+/// (crates.io has no daf-resilience at M4 cut — see
+/// docs/PLATFORM_INTEGRATION.md); when it publishes, this type delegates to
+/// it and the consume/reset call sites (in [`login_local`]) stay the seam
+/// boundary. The fork's `ServiceUnavailable('Rate limiter unreachable')` arm
+/// cannot fire for an in-process bucket — the memory store is infallible —
+/// that arm exists for the redis/remote store future.
+#[derive(Debug, Clone, Default)]
+pub struct LoginAttemptsLimiter {
+    remaining: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+/// The exhausted-consume signal (`Err` of
+/// [`LoginAttemptsLimiter::consume`]): the bucket drained — the fork's
+/// `error.remainingPoints === 0` arm, the suspension trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exhausted;
+
+impl LoginAttemptsLimiter {
+    /// Consume one point for `id` when the bucket has any left
+    /// (`authentication.ts:148`). `allowed` is the `auth_login_attempts`
+    /// settings value (the fork's `limiter.points = allowedAttempts`); the
+    /// first touch seeds the bucket to the full allowance, matching the
+    /// fork's global re-point. `Ok(remaining)` on success, `Err(Exhausted)`
+    /// when the bucket drained (the fork's `remainingPoints === 0` failure).
+    pub fn consume(&self, id: &str, allowed: u32) -> Result<u32, Exhausted> {
+        let mut map = self.remaining.lock().expect("limiter map mutex");
+
+        let remaining = match map.get(id) {
+            Some(remaining) => *remaining,
+            None => allowed,
+        };
+
+        if remaining == 0 {
+            return Err(Exhausted);
+        }
+
+        let next = remaining - 1;
+        map.insert(id.to_owned(), next);
+        Ok(next)
+    }
+
+    /// Restore the bucket to full for `id` (fork `limiter.set(user.id, 0, 0)`
+    /// — `authentication.ts:185` on suspension and `:310` on success).
+    pub fn reset(&self, id: &str, allowed: u32) {
+        let mut map = self.remaining.lock().expect("limiter map mutex");
+        map.insert(id.to_owned(), allowed);
+    }
+}
+
+// ── the login service ────────────────────────────────────────────────────────
+
+/// Which failures the fork stalls before rethrowing (`stall(ms, start)`
+/// before the throw at `authentication.ts:101, 131, 199, 212-218, 313`).
+/// DB-backed failures (user-row fetch, settings read, session writes, roles /
+/// global access) pass through WITHOUT a stall — the fork's try-branches
+/// around those queries never stall.
+enum Stalling {
+    /// Fork stalls before rethrowing (InvalidCredentials/InvalidOtp arms).
+    Stall(DirectusError),
+    /// Fork rethrows without the stall.
+    Pass(Box<DirectusError>),
+}
+
+/// `AuthenticationService.login` for the **local** driver — the full fork
+/// walk (`api/src/services/authentication.ts:57-321`) in the fork's branch
+/// order:
+///
+/// 1. `getUserID` (local driver: case-insensitive email walk
+///    `LOWER(email) = <lowered bind>`; empty/unknown email →
+///    [`DirectusError::InvalidCredentials`]),
+/// 2. user-row fetch + `status !== 'active' || provider !== 'default'` gate
+///    (`:128-133`),
+/// 3. `auth_login_attempts` limiter ([`LoginAttemptsLimiter`]; the exhausted
+///    branch suspends the user and **continues** — the fork re-checks status
+///    only on the next attempt; `:140-193`),
+/// 4. argon2 password verify (`:195-201` → `local.ts:38-47`),
+/// 5. TFA gate — `tfa_secret && !otp` → InvalidOtp; the otp *verification* is
+///    the TFA/TOTP milestone seam (module docs) and currently refuses with
+///    the same fork-shaped InvalidOtp (`:203-220`),
+/// 6. roles tree + global access (the same [`fetch_roles_tree`] /
+///    [`fetch_global_access`] the verify rung uses; `:222-225`),
+/// 7. license lock gate — `ResourceRestricted('login')` when locked; the
+///    port has no license manager yet (M4+ license milestone), the fork
+///    dev/parity posture is unlocked (`:227-231`; seam),
+/// 8. token mint — claims `{id, role, app_access, admin_access[, session]}`
+///    with `iat`/`exp`/`iss` appended in jsonwebtoken order (`:233-280`); the
+///    `enforce_tfa` claim rides fetchAccountabilityPolicyGlobals — the M4
+///    policy wave seam (fixture users carry none, so the claim stays absent,
+///    exactly like the fork's non-enforced posture),
+/// 9. the session/activity/touch writes in fork order (`:282-305`),
+/// 10. the `LOGIN_STALL_TIME` stall — timing-equal response, success AND the
+///     stalling failure arms (`:313`).
+///
+/// `now_unix_ms` is injected (pure-expiry convention, same as `verify_token`).
+pub async fn login_local(
+    db: &Db,
+    input: &LoginInput,
+    options: &LoginOptions,
+    context: &LoginContext,
+    config: &AuthConfig,
+    limiter: &LoginAttemptsLimiter,
+    now_unix_ms: i64,
+) -> Result<LoginOutcome, DirectusError> {
+    let start = Instant::now();
+
+    let result = login_local_inner(db, input, options, context, config, limiter, now_unix_ms).await;
+
+    match result {
+        Ok(outcome) => {
+            stall(config.stall_ms, start).await;
+            Ok(outcome)
+        }
+        Err(Stalling::Stall(error)) => {
+            stall(config.stall_ms, start).await;
+            Err(error)
+        }
+        Err(Stalling::Pass(error)) => Err(*error),
+    }
+}
+
+async fn login_local_inner(
+    db: &Db,
+    input: &LoginInput,
+    options: &LoginOptions,
+    context: &LoginContext,
+    config: &AuthConfig,
+    limiter: &LoginAttemptsLimiter,
+    now_unix_ms: i64,
+) -> Result<LoginOutcome, Stalling> {
+    // ── provider.getUserID (local.ts:20-36) ──
+    // The driver throws InvalidCredentials for a missing email BEFORE the
+    // query (`!payload['email']`).
+    if input.email.is_empty() {
+        return Err(Stalling::Stall(DirectusError::InvalidCredentials));
+    }
+
+    let user_id = match get_user_id_by_email(db, &input.email).await {
+        Ok(Some(user_id)) => user_id,
+        // Query failure rides the same InvalidCredentials arm as "not found"
+        // in the fork (the knex error would escape — the port maps service
+        // posture to the same 401 through the Pass/Stall split; the fork's
+        // own stall wraps this error, hence Stall).
+        Ok(None) | Err(_) => return Err(Stalling::Stall(DirectusError::InvalidCredentials)),
+    };
+
+    let Some(user) = fetch_login_user(db, &user_id)
+        .await
+        .map_err(db_error_to_service)
+        .map_err(Box::new)
+        .map_err(Stalling::Pass)?
+    else {
+        // The id came from the email walk; a row deleted mid-flight is the
+        // status-gate arm (`user?.status !== 'active'` → stall + throw).
+        return Err(Stalling::Stall(DirectusError::InvalidCredentials));
+    };
+
+    // ── status/provider gate (authentication.ts:128-133) ──
+    if user.status.as_deref() != Some("active")
+        || user.provider.as_deref() != Some(DEFAULT_AUTH_PROVIDER)
+    {
+        return Err(Stalling::Stall(DirectusError::InvalidCredentials));
+    }
+
+    // ── auth_login_attempts limiter (authentication.ts:140-193) ──
+    let allowed_attempts = read_auth_login_attempts(db)
+        .await
+        .map_err(db_error_to_service)
+        .map_err(Box::new)
+        .map_err(Stalling::Pass)?;
+
+    if let Some(allowed) = allowed_attempts {
+        match limiter.consume(&user.id, allowed) {
+            Ok(_) => {}
+            // The exhausted consume suspends the user and restores the
+            // bucket — and, fork semantics, the CURRENT attempt CONTINUES
+            // (fork lines 150-192 suspend + `set(user.id, 0, 0)` with no
+            // early return: `provider.login` still runs at :195, and the
+            // suspension only bites at the NEXT attempt's status gate). So a
+            // correct password on the suspending attempt still returns
+            // tokens.
+            Err(Exhausted) => {
+                suspend_user(db, &user.id, context)
+                    .await
+                    .map_err(db_error_to_service)
+                    .map_err(Box::new)
+                    .map_err(Stalling::Pass)?;
+                limiter.reset(&user.id, allowed);
+            }
+        }
+    }
+
+    // ── provider.login → argon2 verify (authentication.ts:195-201) ──
+    // Runs on EVERY attempt — including the suspending one (fork has no
+    // status re-check between the limiter and the verify).
+    if let Err(error) = verify_password(input.password.expose_secret(), &user.password) {
+        return Err(Stalling::Stall(error));
+    }
+
+    // ── TFA gate (authentication.ts:203-220). tfa_secret && !otp →
+    //    InvalidOtp (fork-exact). A supplied otp is the TFA/TOTP milestone
+    //    seam: until that port lands, the otp cannot verify — the honest
+    //    failure is the fork's `otpValid === false` arm (InvalidOtp), never a
+    //    silent pass. ──
+    if user.tfa_secret.is_some() {
+        return Err(Stalling::Stall(DirectusError::InvalidOtp));
+    }
+
+    // ── roles tree + global access (authentication.ts:222-225) ──
+    let roles = fetch_roles_tree(db, user.role.as_deref())
+        .await
+        .map_err(db_error_to_service)
+        .map_err(Box::new)
+        .map_err(Stalling::Pass)?;
+
+    let ip = context.ip.clone().unwrap_or_default();
+    let (admin, app) = fetch_global_access(db, Some(&user.id), &roles, &ip)
+        .await
+        .map_err(db_error_to_service)
+        .map_err(Box::new)
+        .map_err(Stalling::Pass)?;
+
+    // ── license lock gate (authentication.ts:227-231): fork throws
+    //    ResourceRestricted('login') when locked && non-admin. The port has
+    //    no license manager (M4+ license milestone) — the fork dev/parity
+    //    posture is unlocked; the branch is a documented seam. ──
+    let _ = admin;
+
+    // ── token payload (authentication.ts:233-257) ──
+    let refresh_token = nanoid64();
+    let refresh_expiration_ms = now_unix_ms + config.refresh_token_ttl_ms;
+
+    let mut claims = serde_json::Map::new();
+    claims.insert("id".into(), Value::String(user.id.clone()));
+    claims.insert(
+        "role".into(),
+        user.role.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    claims.insert("app_access".into(), Value::Bool(app));
+    claims.insert("admin_access".into(), Value::Bool(admin));
+
+    if options.session {
+        claims.insert("session".into(), Value::String(refresh_token.clone()));
+    }
+
+    let ttl = if options.session {
+        config.session_cookie_ttl_ms
+    } else {
+        config.access_token_ttl_ms
+    };
+
+    // jwt.sign(claims, secret, {expiresIn: floor(TTL/1000), issuer:
+    // 'directus'}) — jsonwebtoken@9.0.3 appends `iat`, `exp`, `iss` in that
+    // order after the user claims (verified by executing the pinned lib).
+    let issued_at_s = now_unix_ms.div_euclid(1_000);
+    claims.insert("iat".into(), Value::Number(issued_at_s.into()));
+    claims.insert(
+        "exp".into(),
+        Value::Number((issued_at_s + ttl / 1_000).into()),
+    );
+    claims.insert("iss".into(), Value::String("directus".into()));
+
+    let access_token = sign_access_jwt(&claims, &config.secret);
+
+    // ── the DB side-effect set (authentication.ts:282-305), fork order ──
+    write_login_side_effects(
+        db,
+        &user.id,
+        context,
+        refresh_token.as_str(),
+        refresh_expiration_ms,
+        now_unix_ms,
+    )
+    .await
+    .map_err(db_error_to_service)
+    .map_err(Box::new)
+    .map_err(Stalling::Pass)?;
+
+    // ── limiter reset on success (authentication.ts:309-311) ──
+    if let Some(allowed) = allowed_attempts {
+        limiter.reset(&user.id, allowed);
+    }
+
+    Ok(LoginOutcome {
+        access_token,
+        refresh_token,
+        expires: ttl,
+        id: user.id,
+    })
+}
+
+// ── refresh ──────────────────────────────────────────────────────────────────
+
+/// `AuthenticationService.refresh` for the local driver
+/// (`api/src/services/authentication.ts:323-488`). `refresh_token` is the
+/// resolved token (the route resolves body / refresh-cookie /
+/// session-cookie JWT claim per `getCurrentMode`). `options.session` selects
+/// the stateful mode.
+///
+/// Fork branch order: empty token → InvalidCredentials (`:328-330`); unknown
+/// or expired session → InvalidCredentials with NO stall (`:364-366`);
+/// inactive user → delete the session row, then UserSuspended /
+/// InvalidCredentials, WITH a stall (`:368-378`); claim re-mint; stateless
+/// token swap or the stateful grace-period window
+/// (`SESSION_REFRESH_GRACE_PERIOD`, fork default 10s; `:412-434, 490-549`);
+/// `last_access` touch; expired-session cleanup scoped to the user + share
+/// (`:473-480`). A successful refresh does NOT stall (no stall call on that
+/// path in the fork).
+pub async fn refresh_local(
+    db: &Db,
+    refresh_token: &str,
+    options: &LoginOptions,
+    context: &LoginContext,
+    config: &AuthConfig,
+    now_unix_ms: i64,
+) -> Result<LoginOutcome, DirectusError> {
+    if refresh_token.is_empty() {
+        return Err(DirectusError::InvalidCredentials);
+    }
+
+    let record = fetch_refresh_record(db, refresh_token, now_unix_ms)
+        .await
+        .map_err(db_error_to_service)?;
+
+    let Some(record) = record else {
+        return Err(DirectusError::InvalidCredentials);
+    };
+
+    if record.user_id.is_none() && record.share_id.is_none() {
+        return Err(DirectusError::InvalidCredentials);
+    }
+
+    // fork 368-378: the user-status branch — the ONLY stall in refresh.
+    if let Some(user_id) = &record.user_id {
+        if record.user_status.as_deref() != Some("active") {
+            delete_session_by_token(db, refresh_token)
+                .await
+                .map_err(db_error_to_service)?;
+
+            stall(config.stall_ms, Instant::now()).await;
+
+            return match record.user_status.as_deref() {
+                Some("suspended") => Err(DirectusError::UserSuspended),
+                _ => Err(DirectusError::InvalidCredentials),
+            };
+        }
+        let _ = user_id;
+    }
+
+    // fork 380-391: roles + global access; the license-lock branch is the
+    // same M4+ license-milestone seam as login.
+    let roles = fetch_roles_tree(db, record.user_role.as_deref())
+        .await
+        .map_err(db_error_to_service)?;
+
+    let ip = context.ip.clone().unwrap_or_default();
+    let (admin, app) = fetch_global_access(db, record.user_id.as_deref(), &roles, &ip)
+        .await
+        .map_err(db_error_to_service)?;
+
+    // fork 412-434.
+    let session_duration_ms = if options.session {
+        config.session_cookie_ttl_ms
+    } else {
+        config.refresh_token_ttl_ms
+    };
+    let refresh_expiration_ms = now_unix_ms + session_duration_ms;
+
+    let new_refresh_token = record.session_next_token.clone().unwrap_or_else(nanoid64);
+
+    let carried_session_token = if options.session {
+        Some(
+            update_stateful_session(
+                db,
+                StatefulRefresh {
+                    record: &record,
+                    old_session_token: refresh_token,
+                    new_session_token: &new_refresh_token,
+                    session_expiration_ms: refresh_expiration_ms,
+                    context,
+                    grace_period_ms: config.session_refresh_grace_period_ms,
+                    now_unix_ms,
+                },
+            )
+            .await?,
+        )
+    } else {
+        // Stateless swap (fork 428-433): UPDATE token + expires WHERE
+        // token = old. (`Sql::push_bind` writes its own `?` marker — the
+        // raw text never carries literal `?`.)
+        let mut swap = Sql::raw(format!(
+            "UPDATE {} SET {} = ",
+            quote_ident(db, "directus_sessions"),
+            quote_ident(db, "token"),
+        ));
+        swap.push_bind(Value::String(new_refresh_token.clone()));
+        swap.push_raw(", ");
+        swap.push_raw(&quote_ident(db, "expires"));
+        swap.push_raw(" = ");
+        push_timestamp(db, &mut swap, refresh_expiration_ms);
+        swap.push_raw(" WHERE ");
+        swap.push_raw(&quote_ident(db, "token"));
+        swap.push_raw(" = ");
+        swap.push_bind(Value::String(refresh_token.to_owned()));
+        db.execute_in_transaction(&[swap])
+            .await
+            .map_err(db_error_to_service)?;
+        None
+    };
+
+    // fork 416-421: token payload rebuild (shares would strip id/role claims
+    // — the share branch is not yet exercised by the local driver; it is the
+    // shares milestone. The claim set below matches the user branch.)
+    let mut claims = serde_json::Map::new();
+    claims.insert(
+        "id".into(),
+        record
+            .user_id
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    claims.insert(
+        "role".into(),
+        record
+            .user_role
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    claims.insert("app_access".into(), Value::Bool(app));
+    claims.insert("admin_access".into(), Value::Bool(admin));
+
+    if options.session {
+        claims.insert(
+            "session".into(),
+            Value::String(
+                carried_session_token
+                    .clone()
+                    .unwrap_or_else(|| new_refresh_token.clone()),
+            ),
+        );
+    }
+
+    let ttl = if options.session {
+        config.session_cookie_ttl_ms
+    } else {
+        config.access_token_ttl_ms
+    };
+
+    let issued_at_s = now_unix_ms.div_euclid(1_000);
+    claims.insert("iat".into(), Value::Number(issued_at_s.into()));
+    claims.insert(
+        "exp".into(),
+        Value::Number((issued_at_s + ttl / 1_000).into()),
+    );
+    claims.insert("iss".into(), Value::String("directus".into()));
+
+    let access_token = sign_access_jwt(&claims, &config.secret);
+
+    // fork 469-471 + 473-480.
+    if let Some(user_id) = &record.user_id {
+        touch_last_access(db, user_id, now_unix_ms)
+            .await
+            .map_err(db_error_to_service)?;
+    }
+
+    cleanup_user_sessions(db, &record.user_id, &record.share_id, now_unix_ms)
+        .await
+        .map_err(db_error_to_service)?;
+
+    Ok(LoginOutcome {
+        access_token,
+        refresh_token: carried_session_token.unwrap_or(new_refresh_token),
+        expires: ttl,
+        id: record.user_id.unwrap_or_default(),
+    })
+}
+
+/// `updateStatefulSession` port (fork 490-549). Returns the session token the
+/// minted JWT carries. `carried` bundles the rotation context (the fork's
+/// per-refresh closure state) so the walk stays at the clippy argument budget.
+struct StatefulRefresh<'a> {
+    record: &'a RefreshRecord,
+    old_session_token: &'a str,
+    new_session_token: &'a str,
+    session_expiration_ms: i64,
+    context: &'a LoginContext,
+    grace_period_ms: i64,
+    now_unix_ms: i64,
+}
+
+async fn update_stateful_session(
+    db: &Db,
+    carried: StatefulRefresh<'_>,
+) -> Result<String, DirectusError> {
+    let StatefulRefresh {
+        record,
+        old_session_token,
+        new_session_token,
+        session_expiration_ms,
+        context,
+        grace_period_ms,
+        now_unix_ms,
+    } = carried;
+
+    if record.session_next_token.is_some() {
+        // fork 496-506: the old row was already rotated and POINTS at `new`;
+        // refresh the new row's timeout and return it.
+        let mut bump = Sql::raw(format!(
+            "UPDATE {} SET {} = ",
+            quote_ident(db, "directus_sessions"),
+            quote_ident(db, "expires"),
+        ));
+        push_timestamp(db, &mut bump, session_expiration_ms);
+        bump.push_raw(" WHERE ");
+        bump.push_raw(&quote_ident(db, "token"));
+        bump.push_raw(" = ");
+        bump.push_bind(Value::String(new_session_token.to_owned()));
+        db.execute_in_transaction(&[bump])
+            .await
+            .map_err(db_error_to_service)?;
+        return Ok(new_session_token.to_owned());
+    }
+
+    // fork 509-533: shorten the old row to the grace window and point it at
+    // the new token (guarded on `next_token` being null — only when no other
+    // refresh pointed it first).
+    let mut point = Sql::raw(format!(
+        "UPDATE {} SET {} = ",
+        quote_ident(db, "directus_sessions"),
+        quote_ident(db, "next_token"),
+    ));
+    point.push_bind(Value::String(new_session_token.to_owned()));
+    point.push_raw(", ");
+    point.push_raw(&quote_ident(db, "expires"));
+    point.push_raw(" = ");
+    push_timestamp(db, &mut point, now_unix_ms + grace_period_ms);
+    point.push_raw(" WHERE ");
+    point.push_raw(&quote_ident(db, "token"));
+    point.push_raw(" = ");
+    point.push_bind(Value::String(old_session_token.to_owned()));
+    point.push_raw(" AND ");
+    point.push_raw(&quote_ident(db, "next_token"));
+    point.push_raw(" IS NULL");
+    db.execute_in_transaction(&[point])
+        .await
+        .map_err(db_error_to_service)?;
+
+    // knex surfaces updatedCount; the port reads the row back to branch the
+    // same way the fork does on updatedCount === 0 (`:520-533`).
+    let rows = fetch_next_token(db, old_session_token)
+        .await
+        .map_err(db_error_to_service)?;
+    let pointed = rows
+        .first()
+        .and_then(|row| row.get("next_token"))
+        .and_then(Value::as_str);
+
+    match pointed {
+        // The point landed — INSERT the new session row (fork 537-546) and
+        // carry the new token in the JWT.
+        Some(next) if next == new_session_token => {
+            let copy_row = SessionRow {
+                token: new_session_token.to_owned(),
+                user: record.session_user.clone().unwrap_or_default(),
+                expires: session_expiration_ms,
+                ip: context.ip.clone(),
+                user_agent: context.user_agent.clone(),
+                origin: context.origin.clone(),
+                share: record.session_share.clone(),
+                oauth_client: record.oauth_client.clone(),
+            };
+
+            let mut insert = session_insert_sql(db, SessionKind::Stateful);
+            row_binds(db, &mut insert, &copy_row, SessionKind::Stateful);
+            insert.push_raw(")");
+
+            db.execute_in_transaction(&[insert])
+                .await
+                .map_err(db_error_to_service)?;
+
+            Ok(new_session_token.to_owned())
+        }
+        // fork 520-533: the row was already pointed by a prior refresh — the
+        // continuation token is the pointed one.
+        Some(next) => Ok(next.to_owned()),
+        // fork 527-530: "The session was deleted (e.g. by a logout) after it
+        // was read".
+        None => Err(DirectusError::InvalidCredentials),
+    }
+}
+
+// ── logout ───────────────────────────────────────────────────────────────────
+
+/// `AuthenticationService.logout` port (fork 551-582): find the session joined
+/// with its user (`oauth_client` null), write the LOGOUT activity row, delete
+/// the session row. An unknown token is a **silent success** (the fork's
+/// `if (record)` guard throws nothing), and the route answers 204 with an
+/// empty body (the fork's `respond` middleware writes 204 when no payload is
+/// set — login/logout responses never carry the LoginResult `id`).
+pub async fn logout_local(
+    db: &Db,
+    refresh_token: &str,
+    context: &LoginContext,
+    now_unix_ms: i64,
+) -> Result<(), DirectusError> {
+    let user = fetch_logout_user_id(db, refresh_token)
+        .await
+        .map_err(db_error_to_service)?;
+
+    let Some(user_id) = user else {
+        return Ok(());
+    };
+
+    write_activity_row(db, "logout", &user_id, context, now_unix_ms)
+        .await
+        .map_err(db_error_to_service)?;
+
+    delete_session_by_token(db, refresh_token)
+        .await
+        .map_err(db_error_to_service)?;
+
+    Ok(())
+}
+
+// ── shared SQL pieces ────────────────────────────────────────────────────────
+
+/// The `getUserID` email walk (`local.ts:20-36`): `LOWER(email) = <bind>` —
+/// the fork lowercases the PAYLOAD side in JS and relies on the SQL `LOWER`
+/// for the column side; the port reproduces both halves instead of
+/// normalizing one (the dialect implements `LOWER` — ASCII-only on sqlite,
+/// locale-aware on pg — exactly like the fork's engines). Unknown/missing
+/// email → `Ok(None)`; the caller throws the InvalidCredentials the fork
+/// throws.
+pub async fn get_user_id_by_email(db: &Db, email: &str) -> Result<Option<String>, DbError> {
+    let mut query = Sql::raw(format!(
+        "SELECT {} FROM {} WHERE LOWER({}) = ",
+        quote_ident(db, "id"),
+        quote_ident(db, "directus_users"),
+        quote_ident(db, "email"),
+    ));
+    query.push_bind(Value::String(email.to_lowercase()));
+    query.push_raw(" LIMIT 1");
+
+    let rows = db.fetch_rows(&query).await?;
+
+    Ok(rows
+        .first()
+        .and_then(|row| row.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+/// The login user fetch (fork `authentication.ts:105-111`): the EXACT 11
+/// columns the fork selects — `id, first_name, last_name, email, password,
+/// status, role, tfa_secret, provider, external_identifier, auth_data`.
+pub struct LoginUser {
+    /// The user id.
+    pub id: String,
+    /// The stored PHC hash (`''` when NULL).
+    pub password: String,
+    /// `status`.
+    pub status: Option<String>,
+    /// `role`.
+    pub role: Option<String>,
+    /// `tfa_secret`.
+    pub tfa_secret: Option<String>,
+    /// `provider`.
+    pub provider: Option<String>,
+}
+
+async fn fetch_login_user(db: &Db, user_id: &str) -> Result<Option<LoginUser>, DbError> {
+    let mut query = Sql::raw(format!(
+        "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM {} WHERE {} = ",
+        quote_ident(db, "id"),
+        quote_ident(db, "first_name"),
+        quote_ident(db, "last_name"),
+        quote_ident(db, "email"),
+        quote_ident(db, "password"),
+        quote_ident(db, "status"),
+        quote_ident(db, "role"),
+        quote_ident(db, "tfa_secret"),
+        quote_ident(db, "provider"),
+        quote_ident(db, "external_identifier"),
+        quote_ident(db, "auth_data"),
+        quote_ident(db, "directus_users"),
+        quote_ident(db, "id"),
+    ));
+    query.push_bind(Value::String(user_id.to_owned()));
+    query.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+    query.push_raw(" LIMIT 1");
+
+    let rows = db.fetch_rows(&query).await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+
+    Ok(Some(LoginUser {
+        id: row
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        password: row
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        status: row.get("status").and_then(Value::as_str).map(str::to_owned),
+        role: row.get("role").and_then(Value::as_str).map(str::to_owned),
+        tfa_secret: row
+            .get("tfa_secret")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        provider: row
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }))
+}
+
+/// `settingsService.readSingleton({fields: ['auth_login_attempts']})`
+/// (`authentication.ts:140-142`): the first row's value; `None` when the row
+/// or value is absent (the fork's `allowedAttempts !== null` gate → limiter
+/// off).
+pub async fn read_auth_login_attempts(db: &Db) -> Result<Option<u32>, DbError> {
+    let query = Sql::raw(format!(
+        "SELECT {} FROM {} LIMIT 1",
+        quote_ident(db, "auth_login_attempts"),
+        quote_ident(db, "directus_settings"),
+    ));
+
+    let rows = db.fetch_rows(&query).await?;
+
+    Ok(rows
+        .first()
+        .and_then(|row| row.get("auth_login_attempts"))
+        .and_then(Value::as_u64)
+        .map(|value| u32::try_from(value).unwrap_or(u32::MAX)))
+}
+
+/// `directus_users.update({status: 'suspended'})` + the fork's UPDATE
+/// activity row (`authentication.ts:151-180`). The revisions row the fork
+/// also writes arrives with the revisions port (seam — module docs).
+async fn suspend_user(db: &Db, user_id: &str, context: &LoginContext) -> Result<(), DbError> {
+    let mut update = Sql::raw(format!(
+        "UPDATE {} SET {} = ",
+        quote_ident(db, "directus_users"),
+        quote_ident(db, "status"),
+    ));
+    update.push_bind(Value::String("suspended".into()));
+    update.push_raw(" WHERE ");
+    update.push_raw(&quote_ident(db, "id"));
+    update.push_raw(" = ");
+    update.push_bind(Value::String(user_id.to_owned()));
+    update.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+
+    db.execute_in_transaction(&[
+        update,
+        activity_insert_sql(db, "update", user_id, context, unix_millis_now()),
+    ])
+    .await
+}
+
+/// The login DB side-effect set (fork `authentication.ts:282-305`), in the
+/// fork's order: session insert → expired-session cleanup → LOGIN activity →
+/// `last_access` touch. The fork auto-commits each knex write; the port wraps
+/// the set in one transaction (same end state, atomic on failure).
+async fn write_login_side_effects(
+    db: &Db,
+    user_id: &str,
+    context: &LoginContext,
+    refresh_token: &str,
+    refresh_expiration_ms: i64,
+    now_unix_ms: i64,
+) -> Result<(), DbError> {
+    let row = SessionRow {
+        token: refresh_token.to_owned(),
+        user: user_id.to_owned(),
+        expires: refresh_expiration_ms,
+        ip: context.ip.clone(),
+        user_agent: context.user_agent.clone(),
+        origin: context.origin.clone(),
+        share: None,
+        oauth_client: None,
+    };
+
+    let mut insert = session_insert_sql(db, SessionKind::Login);
+    row_binds(db, &mut insert, &row, SessionKind::Login);
+    insert.push_raw(")");
+
+    db.execute_in_transaction(&[
+        insert,
+        expire_old_sessions_sql(db, now_unix_ms),
+        activity_insert_sql(db, "login", user_id, context, now_unix_ms),
+        last_access_sql(db, user_id, now_unix_ms),
+    ])
+    .await
+}
+
+/// `delete().where('expires', '<', new Date())` (fork 291) — global
+/// expired-session cleanup. sqlite compares the integer-ms column; pg/mysql
+/// ride the server clock (`now()`) — the same convention `verify.rs`
+/// `verify_session_jwt` uses.
+fn expire_old_sessions_sql(db: &Db, now_unix_ms: i64) -> Sql {
+    let mut sql = Sql::raw(format!(
+        "DELETE FROM {} WHERE {} < ",
+        quote_ident(db, "directus_sessions"),
+        quote_ident(db, "expires"),
+    ));
+    match db.dialect() {
+        directus_db::Dialect::Postgres | directus_db::Dialect::MySql => sql.push_raw("now()"),
+        _ => sql.push_bind(Value::Number(now_unix_ms.into())),
+    }
+    sql
+}
+
+/// The activity INSERT (fork `activityService.createOne`, 293-303 / `:568-578`
+/// for logout): the payload the ItemsService writes — `action, user, ip,
+/// user_agent, origin, collection, item` — plus the `date-created` special's
+/// `timestamp`. Observed reference-DB row for `action='login'`:
+/// `{action, user, ip, collection: 'directus_users', item: user.id,
+/// timestamp: int ms, user_agent, origin}`.
+fn activity_insert_sql(
+    db: &Db,
+    action: &str,
+    user_id: &str,
+    context: &LoginContext,
+    now_unix_ms: i64,
+) -> Sql {
+    let mut sql = Sql::raw(format!(
+        "INSERT INTO {} ({}, {}, {}, {}, {}, {}, {}, {}) VALUES (",
+        quote_ident(db, "directus_activity"),
+        quote_ident(db, "action"),
+        quote_ident(db, "user"),
+        quote_ident(db, "ip"),
+        quote_ident(db, "user_agent"),
+        quote_ident(db, "origin"),
+        quote_ident(db, "collection"),
+        quote_ident(db, "item"),
+        quote_ident(db, "timestamp"),
+    ));
+    sql.push_bind(Value::String(action.to_owned()));
+    sql.push_raw(", ");
+    sql.push_bind(Value::String(user_id.to_owned()));
+    sql.push_raw(", ");
+    opt_string_bind(&mut sql, &context.ip);
+    sql.push_raw(", ");
+    opt_string_bind(&mut sql, &context.user_agent);
+    sql.push_raw(", ");
+    opt_string_bind(&mut sql, &context.origin);
+    sql.push_raw(", ");
+    sql.push_bind(Value::String("directus_users".into()));
+    sql.push_raw(", ");
+    sql.push_bind(Value::String(user_id.to_owned()));
+    sql.push_raw(", ");
+    push_timestamp(db, &mut sql, now_unix_ms);
+    sql.push_raw(")");
+    sql
+}
+
+/// The logout activity write (fork 568-578).
+async fn write_activity_row(
+    db: &Db,
+    action: &str,
+    user_id: &str,
+    context: &LoginContext,
+    now_unix_ms: i64,
+) -> Result<(), DbError> {
+    db.execute_in_transaction(&[activity_insert_sql(
+        db,
+        action,
+        user_id,
+        context,
+        now_unix_ms,
+    )])
+    .await
+}
+
+/// `directus_users.update({last_access: new Date()})` (fork 305 / 470).
+fn last_access_sql(db: &Db, user_id: &str, now_unix_ms: i64) -> Sql {
+    let mut sql = Sql::raw(format!(
+        "UPDATE {} SET {} = ",
+        quote_ident(db, "directus_users"),
+        quote_ident(db, "last_access"),
+    ));
+    push_timestamp(db, &mut sql, now_unix_ms);
+    sql.push_raw(" WHERE ");
+    sql.push_raw(&quote_ident(db, "id"));
+    sql.push_raw(" = ");
+    sql.push_bind(Value::String(user_id.to_owned()));
+    sql.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+    sql
+}
+
+async fn touch_last_access(db: &Db, user_id: &str, now_unix_ms: i64) -> Result<(), DbError> {
+    db.execute_in_transaction(&[last_access_sql(db, user_id, now_unix_ms)])
+        .await
+}
+
+/// Delete a session row by token (fork refresh `:369` / logout `:580`).
+async fn delete_session_by_token(db: &Db, token: &str) -> Result<(), DbError> {
+    let mut sql = Sql::raw(format!(
+        "DELETE FROM {} WHERE {} = ",
+        quote_ident(db, "directus_sessions"),
+        quote_ident(db, "token"),
+    ));
+    sql.push_bind(Value::String(token.to_owned()));
+    db.execute_in_transaction(&[sql]).await
+}
+
+/// The refresh select (fork 332-362): the joined user/share record with the
+/// fork's alias set, unexpired sessions (`expires >= now`), `oauth_client`
+/// null and the share date-window guards (`date_end >= now`, `date_start <=
+/// now`).
+#[derive(Debug, Clone, Default)]
+pub struct RefreshRecord {
+    /// The refresh continuation pointer (stateful mode).
+    pub session_next_token: Option<String>,
+    /// The session row's user.
+    pub session_user: Option<String>,
+    /// The session row's share.
+    pub session_share: Option<String>,
+    /// The session row's oauth client (null for regular sessions).
+    pub oauth_client: Option<String>,
+    /// `u.id`.
+    pub user_id: Option<String>,
+    /// `u.status`.
+    pub user_status: Option<String>,
+    /// `u.role`.
+    pub user_role: Option<String>,
+    /// `d.id` — the share id.
+    pub share_id: Option<String>,
+}
+
+async fn fetch_refresh_record(
+    db: &Db,
+    token: &str,
+    now_unix_ms: i64,
+) -> Result<Option<RefreshRecord>, DbError> {
+    let mut query = Sql::raw(format!(
+        "SELECT s.{} AS session_next_token, s.{} AS session_user, s.{} AS session_share, s.{} AS oauth_client, \
+         u.{} AS user_id, u.{} AS user_status, u.{} AS user_role, d.{} AS share_id \
+         FROM {} s LEFT JOIN {} u ON s.{} = u.{} LEFT JOIN {} d ON s.{} = d.{} WHERE s.{} = ",
+        quote_ident(db, "next_token"),
+        quote_ident(db, "user"),
+        quote_ident(db, "share"),
+        quote_ident(db, "oauth_client"),
+        quote_ident(db, "id"),
+        quote_ident(db, "status"),
+        quote_ident(db, "role"),
+        quote_ident(db, "id"),
+        quote_ident(db, "directus_sessions"),
+        quote_ident(db, "directus_users"),
+        quote_ident(db, "user"),
+        quote_ident(db, "id"),
+        quote_ident(db, "directus_shares"),
+        quote_ident(db, "share"),
+        quote_ident(db, "id"),
+        quote_ident(db, "token"),
+    ));
+    query.push_bind(Value::String(token.to_owned()));
+
+    query.push_raw(format!(" AND s.{} >= ", quote_ident(db, "expires")).as_str());
+    push_now_or_bind(db, &mut query, now_unix_ms);
+
+    query.push_raw(format!(" AND s.{} IS NULL", quote_ident(db, "oauth_client")).as_str());
+    query.push_raw(" AND (d.date_end IS NULL OR d.date_end >= ");
+    push_now_or_bind(db, &mut query, now_unix_ms);
+    query.push_raw(")");
+    query.push_raw(" AND (d.date_start IS NULL OR d.date_start <= ");
+    push_now_or_bind(db, &mut query, now_unix_ms);
+    query.push_raw(")");
+    query.push_raw(" LIMIT 1");
+
+    let rows = db.fetch_rows(&query).await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+
+    Ok(Some(RefreshRecord {
+        session_next_token: row
+            .get("session_next_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        session_user: row
+            .get("session_user")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        session_share: row
+            .get("session_share")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        oauth_client: row
+            .get("oauth_client")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        user_id: row
+            .get("user_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        user_status: row
+            .get("user_status")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        user_role: row
+            .get("user_role")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        share_id: row
+            .get("share_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }))
+}
+
+/// The logout join (fork 552-560): sessions INNER JOIN users, token match,
+/// `oauth_client` null.
+async fn fetch_logout_user_id(db: &Db, token: &str) -> Result<Option<String>, DbError> {
+    let mut query = Sql::raw(format!(
+        "SELECT u.{} FROM {} s INNER JOIN {} u ON s.{} = u.{} WHERE s.{} = ",
+        quote_ident(db, "id"),
+        quote_ident(db, "directus_sessions"),
+        quote_ident(db, "directus_users"),
+        quote_ident(db, "user"),
+        quote_ident(db, "id"),
+        quote_ident(db, "token"),
+    ));
+    query.push_bind(Value::String(token.to_owned()));
+    query.push_raw(format!(" AND s.{} IS NULL", quote_ident(db, "oauth_client")).as_str());
+    query.push_raw(" LIMIT 1");
+
+    let rows = db.fetch_rows(&query).await?;
+
+    Ok(rows
+        .first()
+        .and_then(|row| row.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+/// Read the `next_token` of a session row (fork 522-533 read-back).
+async fn fetch_next_token(
+    db: &Db,
+    token: &str,
+) -> Result<Vec<serde_json::Map<String, Value>>, DbError> {
+    let mut query = Sql::raw(format!(
+        "SELECT {} FROM {} WHERE {} = ",
+        quote_ident(db, "next_token"),
+        quote_ident(db, "directus_sessions"),
+        quote_ident(db, "token"),
+    ));
+    query.push_bind(Value::String(token.to_owned()));
+    db.fetch_rows(&query).await
+}
+
+/// Expired-session cleanup scoped to the user + share (fork 473-480): the
+/// knex object-where compiles NULL record fields to `IS NULL` (verified live
+/// against the fork's knex with `useNullAsDefault`).
+async fn cleanup_user_sessions(
+    db: &Db,
+    user_id: &Option<String>,
+    share_id: &Option<String>,
+    now_unix_ms: i64,
+) -> Result<(), DbError> {
+    let mut sql = Sql::raw(format!(
+        "DELETE FROM {} WHERE ",
+        quote_ident(db, "directus_sessions")
+    ));
+
+    match (user_id, share_id) {
+        (Some(user), Some(share)) => {
+            sql.push_raw(format!("{} = ", quote_ident(db, "user")).as_str());
+            sql.push_bind(Value::String(user.clone()));
+            sql.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+            sql.push_raw(format!(" AND {} = ", quote_ident(db, "share")).as_str());
+            sql.push_bind(Value::String(share.clone()));
+            sql.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+        }
+        (Some(user), None) => {
+            sql.push_raw(format!("{} = ", quote_ident(db, "user")).as_str());
+            sql.push_bind(Value::String(user.clone()));
+            sql.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+            sql.push_raw(format!(" AND {} IS NULL", quote_ident(db, "share")).as_str());
+        }
+        (None, Some(share)) => {
+            sql.push_raw(format!("{} IS NULL", quote_ident(db, "user")).as_str());
+            sql.push_raw(format!(" AND {} = ", quote_ident(db, "share")).as_str());
+            sql.push_bind(Value::String(share.clone()));
+            sql.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+        }
+        (None, None) => {}
+    }
+
+    if user_id.is_none() && share_id.is_none() {
+        return Ok(());
+    }
+
+    sql.push_raw(format!(" AND {} < ", quote_ident(db, "expires")).as_str());
+    push_now_or_bind(db, &mut sql, now_unix_ms);
+
+    db.execute_in_transaction(&[sql]).await
+}
+
+// ── dialect helpers ──────────────────────────────────────────────────────────
+
+/// Knex's per-dialect identifier quoting (same helper `verify.rs` uses).
+fn quote_ident(db: &Db, identifier: &str) -> String {
+    db.dialect().quote_identifier(identifier)
+}
+
+/// Bind a nullable string column: `None` → NULL (knex `useNullAsDefault`
+/// renders the fork's undefined insert keys as NULL).
+fn opt_string_bind(sql: &mut Sql, value: &Option<String>) {
+    match value {
+        Some(text) => sql.push_bind(Value::String(text.clone())),
+        None => sql.push_bind(Value::Null),
+    }
+}
+
+/// Bind a timestamp: sqlite rides integer unix milliseconds (the fork
+/// driver's Date binding — reference DB `typeof='integer'`); postgres binds
+/// the ISO-8601 text with the column-family cast suffix (the repo's uuid
+/// pattern — text binds need the explicit cast on pg); mysql binds the
+/// driver's `YYYY-MM-DD HH:mm:ss.SSS` Date shape (server casts in INSERT).
+fn push_timestamp(db: &Db, sql: &mut Sql, unix_ms: i64) {
+    match db.dialect() {
+        directus_db::Dialect::Postgres => {
+            sql.push_bind(Value::String(iso8601_from_unix_ms(unix_ms)));
+            sql.push_raw(directus_db::cast_suffix(db.dialect(), "timestamptz").as_str());
+        }
+        directus_db::Dialect::MySql => {
+            sql.push_bind(Value::String(mysql_datetime_from_unix_ms(unix_ms)));
+        }
+        _ => sql.push_bind(Value::Number(unix_ms.into())),
+    }
+}
+
+/// Server-clock comparison on pg/mysql (same posture as `verify.rs`), integer
+/// ms bind on sqlite (the fork comparison binds `new Date()` → driver epoch
+/// ms).
+fn push_now_or_bind(db: &Db, sql: &mut Sql, now_unix_ms: i64) {
+    match db.dialect() {
+        directus_db::Dialect::Postgres | directus_db::Dialect::MySql => sql.push_raw("now()"),
+        _ => sql.push_bind(Value::Number(now_unix_ms.into())),
+    }
+}
+
+/// `Date.toJSON()` — node-pg serializes JS Date params to this UTC shape.
+fn iso8601_from_unix_ms(unix_ms: i64) -> String {
+    let (year, month, day, hour, minute, second, millis) = civil_parts(unix_ms);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// mysql2's Date binding shape (`YYYY-MM-DD HH:mm:ss.SSS`).
+fn mysql_datetime_from_unix_ms(unix_ms: i64) -> String {
+    let (year, month, day, hour, minute, second, millis) = civil_parts(unix_ms);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}")
+}
+
+/// Days-since-epoch → civil split (Howard Hinnant's algorithm, the same one
+/// `core::envelope` uses for its ISO rendering).
+fn civil_parts(unix_ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let secs = unix_ms.div_euclid(1_000);
+    let millis = unix_ms.rem_euclid(1_000) as u32;
+    let days = secs.div_euclid(86_400);
+    let seconds_of_day = secs.rem_euclid(86_400);
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+
+    // March-start calendar: January/February shift the rendered year +1
+    // (Hinnant's `m <= 2` correction, matching core::envelope).
+    let rendered_year = if month <= 2 { year + 1 } else { year };
+
+    (
+        rendered_year,
+        month,
+        day,
+        (seconds_of_day / 3_600) as u32,
+        ((seconds_of_day % 3_600) / 60) as u32,
+        (seconds_of_day % 60) as u32,
+        millis,
+    )
+}
+
+fn unix_millis_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
+
+/// `stall(ms, start)` port (`api/src/utils/stall.ts`): sleep the remaining
+/// budget below the start instant (never negative, no-op when already over).
+async fn stall(stall_ms: i64, start: Instant) {
+    let elapsed_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let remaining = stall_ms - elapsed_ms;
+
+    if remaining > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(remaining as u64)).await;
+    }
+}
+
+fn db_error_to_service(error: DbError) -> DirectusError {
+    DirectusError::ServiceUnavailable {
+        service: "database".into(),
+        reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The reference dev DB's admin password hash — the fork runbook's test
+    /// credential (`PARITY_HARNESS.md` §1: ADMIN_PASSWORD=directusrspass,
+    /// DB `/tmp/opencode/directus-dev.db`), hashed by the fork's
+    /// node-argon2@0.44 defaults. Cross-verified against node-argon2
+    /// (`argon2.verify(hash, 'directusrspass') === true`) before pinning.
+    const FORK_DB_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=4$ojwMRJIkdLXyQGhldRlprQ$AlfhZVlMUzbuHEcFJtN6FhfQBXqcDlXWz7CrrmYspYY";
+
+    /// A second node-argon2-generated hash (live `hash('directusrspass')`
+    /// sample) for the cross-implementation matrix — same PHC shape:
+    /// `argon2id` v19 m=65536 t=3 p=4.
+    const NODE_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=4$MsBsJHTeSJDa7HvnMVoeWg$J1yF6drrqK/ev8ZFvisKEqP9nh48yJyQqg94qamnPjk";
+
+    #[test]
+    fn verifies_the_fork_db_hash_with_the_runbook_password() {
+        assert_eq!(verify_password("directusrspass", FORK_DB_HASH), Ok(()));
+    }
+
+    #[test]
+    fn verifies_a_fresh_node_argon2_hash() {
+        assert_eq!(verify_password("directusrspass", NODE_HASH), Ok(()));
+    }
+
+    #[test]
+    fn wrong_password_is_invalid_credentials() {
+        assert_eq!(
+            verify_password("wrong", FORK_DB_HASH),
+            Err(DirectusError::InvalidCredentials)
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_hash_is_invalid_credentials() {
+        assert_eq!(
+            verify_password("x", ""),
+            Err(DirectusError::InvalidCredentials)
+        );
+        assert_eq!(
+            verify_password("x", "not-a-phc"),
+            Err(DirectusError::InvalidCredentials)
+        );
+        // bcrypt-shaped input is not an argon2 PHC string
+        assert_eq!(
+            verify_password("x", "$2b$10$abcdefghijklmnopqrstuvabcdefghijklmnopqrstuv"),
+            Err(DirectusError::InvalidCredentials)
+        );
+    }
+
+    #[test]
+    fn nanoid_is_64_chars_from_the_fork_alphabet() {
+        let token = nanoid64();
+        assert_eq!(token.len(), 64);
+        for ch in token.chars() {
+            assert!(
+                NANOID_ALPHABET.contains(&(ch as u8)),
+                "character {ch} is outside nanoid's alphabet"
+            );
+        }
+        assert_ne!(nanoid64(), nanoid64(), "must be random");
+    }
+
+    #[test]
+    fn parse_duration_ms_matches_the_ms_library_for_the_auth_env_units() {
+        // env defaults the fork casts to milliseconds (defaults.ts):
+        assert_eq!(AuthConfig::parse_duration_ms("15m"), Some(900_000));
+        assert_eq!(AuthConfig::parse_duration_ms("7d"), Some(604_800_000));
+        assert_eq!(AuthConfig::parse_duration_ms("1d"), Some(86_400_000));
+        assert_eq!(AuthConfig::parse_duration_ms("10s"), Some(10_000));
+        // bare numbers pass through
+        assert_eq!(AuthConfig::parse_duration_ms("500"), Some(500));
+        assert_eq!(AuthConfig::parse_duration_ms("2h"), Some(7_200_000));
+        // unknown unit / empty → ms() undefined
+        assert_eq!(AuthConfig::parse_duration_ms("15q"), None);
+        assert_eq!(AuthConfig::parse_duration_ms(""), None);
+        assert_eq!(AuthConfig::parse_duration_ms("abc"), None);
+    }
+
+    #[test]
+    fn limiter_consume_until_exhaustion_then_reset() {
+        let limiter = LoginAttemptsLimiter::default();
+
+        for remaining in (0..3).rev() {
+            assert_eq!(limiter.consume("u", 3), Ok(remaining));
+        }
+        // fourth consume (remaining 0) fails — the fork's suspension branch
+        assert_eq!(limiter.consume("u", 3), Err(Exhausted));
+        // exhausted consumes do not go negative
+        assert_eq!(limiter.consume("u", 3), Err(Exhausted));
+        // set(user, 0, 0) restores full points
+        limiter.reset("u", 3);
+        assert_eq!(limiter.consume("u", 3), Ok(2));
+    }
+
+    // ── hermetic sqlite write checks (the SessionRow::create shape) ──
+
+    /// The directus_sessions DDL mirror: the fork install seed
+    /// (`api/src/database/seeds/12-sessions.yaml` + later ALTERs), the same
+    /// shape the shadow fixture carries.
+    const SESSIONS_DDL: &str = "CREATE TABLE directus_sessions (token VARCHAR(64) PRIMARY KEY, user VARCHAR(36), expires INTEGER, ip VARCHAR(255), user_agent TEXT, origin VARCHAR(255) NULL, share VARCHAR(36), next_token VARCHAR(64) NULL, oauth_client VARCHAR(255) NULL)";
+
+    async fn sqlite_db() -> Db {
+        let db = Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite pool");
+        db.execute_in_transaction(&[Sql::raw(SESSIONS_DDL)])
+            .await
+            .expect("fixture DDL");
+        db
+    }
+
+    #[tokio::test]
+    async fn session_create_writes_the_exact_login_column_set() {
+        let db = sqlite_db().await;
+
+        let row = SessionRow {
+            token: "a".repeat(64),
+            user: "uid-1".into(),
+            expires: 1_797_942_372_839,
+            ip: Some("127.0.0.1".into()),
+            user_agent: None,
+            origin: None,
+            share: None,
+            oauth_client: None,
+        };
+        SessionRow::create(&db, &row).await.expect("insert");
+
+        let values = db
+            .fetch_rows(&{
+                let mut sql = Sql::raw(
+                    "SELECT typeof(expires) AS typeof_expires, ip, user_agent, origin, share, next_token, oauth_client, user FROM directus_sessions WHERE token = ",
+                );
+                sql.push_bind(json!(row.token));
+                sql
+            })
+            .await
+            .expect("read");
+
+        let row = &values[0];
+        // fork driver semantics: expires stored as integer ms ✓ (typeof)
+        assert_eq!(row["typeof_expires"], json!("integer"));
+        // NULL posture mirrors knex useNullAsDefault for absent accountability
+        // fields (fork dev DB rows: user_agent NULL when no header).
+        assert_eq!(row["user_agent"], Value::Null);
+        assert_eq!(row["origin"], Value::Null);
+        // unwritten columns stay NULL
+        assert_eq!(row["share"], Value::Null);
+        assert_eq!(row["next_token"], Value::Null);
+        assert_eq!(row["oauth_client"], Value::Null);
+        assert_eq!(row["user"], json!("uid-1"));
+        assert_eq!(row["ip"], json!("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn timestamp_bind_shapes_per_dialect() {
+        // The postgres/mysql bind surface mirrors the JS Date serialization
+        // the drivers apply; the sqlite bind stays the epoch-ms integer.
+        let ms = 1_797_942_372_839i64;
+        assert_eq!(iso8601_from_unix_ms(ms), "2026-12-22T12:26:12.839Z");
+        assert_eq!(mysql_datetime_from_unix_ms(ms), "2026-12-22 12:26:12.839");
+        let db = sqlite_db().await;
+        let mut sql = Sql::raw("SELECT ");
+        push_timestamp(&db, &mut sql, ms);
+        assert_eq!(sql.binds, vec![json!(ms)]);
+    }
+}

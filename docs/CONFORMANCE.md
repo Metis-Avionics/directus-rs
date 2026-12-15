@@ -86,6 +86,8 @@ Capture checklist (fork-verify before M1 implementation):
 
 ## 6. M1 items-read self-evidence (shadow_selftest)
 
+## 5. Environment
+
 `crates/api/tests/shadow_selftest.rs` replays the canonical request matrix
 (56 captures from the live fork on :8061, fixture parity-seed.py shape) against
 the Rust api in-process: status+body byte-match with ONE normalization —
@@ -97,6 +99,55 @@ directive: `ReplicateForkBytes` (default) vs `CorrectAggregate` behind
 `parity.crash_replication`; both asserted per fixture with the mode named
 (`expect: crash-bytes | correct-aggregate`). Soak: `RS_SOAK=1` battery asserts
 identical output hashes across 25 passes.
+
+## 5a. M4 auth-login self-evidence (auth_login battery + crates/auth login)
+
+`POST /auth/login` · `/auth/refresh` · `/auth/logout` landed natively
+(crates/api/src/auth + crates/auth/src/login, 2026-12-15). Wire shapes pinned
+by the battery (`crates/api/tests/auth_login.rs`, 25 hermetic-sqlite tests
+bootstrapped from the selftest fixture identity + the REAL reference-DB
+argon2 hash) and fork citations live in the module docs:
+
+* login success: `{data: {expires, refresh_token, access_token}}` — fork
+  key order (`local.ts:98-103`); `expires` = TTL ms (15m dev → 900000);
+  JWT claim order `{id, role, app_access, admin_access, [, session], iat,
+  exp, iss}` (jsonwebtoken@9.0.3 verified live); refresh token = `nanoid(64)`
+  over nanoid@5.1.16's `useandom-…` alphabet; sessions row = integer-ms
+  expires (reference dev DB `typeof='integer'`);
+* wrong credentials / unknown email / inactive user → **401**
+  `{"errors":[{"message":"Invalid user credentials.","extensions":{"code":"INVALID_CREDENTIALS"}}]}`
+  — fork `packages/errors invalid-credentials.ts` pins status **401** (the
+  M4 task brief's "400" guess is not the fork source; the Track C e2e
+  scenario pins 401 too);
+* validation → 400 `Invalid payload. <joi reason>` with the `reason`
+  extension BEFORE `code` (error-handler spread, `error-handler.ts:74-78`);
+  joi messages captured live from the fork's joi@18.3.1 (the TLD-gated
+  email semantics mean `e2e-runner@example.invalid` → INVALID_PAYLOAD on
+  the fork too — Track C's scenario email needs `.com` to reach the
+  INVALID_CREDENTIALS row);
+* refresh: stateless token-swap + expiry bump; session mode rides
+  `SESSION_REFRESH_GRACE_PERIOD` (10s default) with the
+  `next_token` pointer + insert-copy walk (fork `updateStatefulSession`);
+* logout: **204 EMPTY body** (fork respond 204 posture — the task brief's
+  "returns the fork's `id` field if mode=json" does not match the fork
+  source; `auth.ts:155-193` sets no payload), LOGOUT activity row, silent
+  success on unknown tokens;
+* cookies: `name=value; Max-Age=<sec>; Path=/; Expires=<RFC1123
+  now+maxAge>; HttpOnly; SameSite=Lax` — live-captured from the fork's
+  express@4 (v4 clearCookie KEEPS the options' Max-Age/Expires);
+* limiter: `directus_settings.auth_login_attempts` (fork install default
+  25) → in-process TokenBucket (the daf-resilience seam is documented in
+  `LoginAttemptsLimiter`); the exhaustion semantics reproduce the fork's
+  quirk — the suspending attempt CONTINUES (`provider.login` runs before
+  any status re-check), so a correct password on that attempt still returns
+  tokens, and the USER_SUSPENDED taxonomy rides refresh only;
+
+Seams (loud, named): TFA/TOTP verify (InvalidOtp refuse; TFA milestone),
+license-lock branch (unreachable until the license milestone),
+`enforce_tfa` claim (M4 policy-globals wave), revisions row on suspension
+(revisions milestone), non-admin fallback message on malformed JSON
+(500 `INTERNAL_SERVER_ERROR` bytes are fork-exact; the admin-branched
+verbatim parser text is engine-native).
 
 ## 5. Environment
 

@@ -26,6 +26,7 @@
 //!   `--no-default-features` and nothing changes below the seam (see the
 //!   feature docs in Cargo.toml).
 
+use crate::auth;
 use crate::items;
 use crate::ladder::resolve_valve;
 use crate::state::AppState;
@@ -34,7 +35,7 @@ use axum::http::header;
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use directus_core::envelope::ErrorEnvelope;
 use directus_core::error::DirectusError;
@@ -58,12 +59,41 @@ pub fn router(state: AppState) -> Router {
             get(items::read_one).post(not_found_post),
         )
         .route("/server/health", get(health))
+        // the M4 auth routes (fork `app.use('/auth', authRouter)` +
+        // `router.use('/login', createLocalAuthRouter(...))` — local always
+        // registered): POST /auth/login · /auth/refresh · /auth/logout
+        .route("/auth/login", post(auth::login))
+        .route("/auth/refresh", post(auth::refresh))
+        .route("/auth/logout", post(auth::logout))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
-        .with_state(state);
+        .with_state(state.clone());
 
     // ── Track C console seam (router-seam integration point) ──────────
-    merge_console(app)
+    let app = merge_console(app);
+
+    // ── MCP parity lane (rmcp protocol server; `MCP_ENABLED` gate) ─────
+    merge_mcp(app, &state)
+}
+
+/// The MCP parity-lane seam: `directus_mcp::router()` merges exactly once,
+/// feature-gated (`mcp`, default ON) and mount-gated by the fork's
+/// `MCP_ENABLED` env inside the mcp crate (gate off → no /mcp route → the
+/// parent's fork-exact `ROUTE_NOT_FOUND` fallback, matching `app.ts`, which
+/// routes `/mcp` only when the env flag is set).
+#[cfg(feature = "mcp")]
+fn merge_mcp(app: Router, state: &AppState) -> Router {
+    let runtime = state
+        .mcp_runtime()
+        .expect("MCP lane runtime assembles (limiter policy validation)");
+    app.merge(directus_mcp::router(runtime))
+}
+
+/// API-only posture: the router leaves this seam byte-identical to the
+/// pre-lane router (no new routes, no middleware change).
+#[cfg(not(feature = "mcp"))]
+fn merge_mcp(app: Router, _state: &AppState) -> Router {
+    app
 }
 
 /// The scaffold-documented ONE-CALL merge (`crates/web/src/router.rs`):
@@ -164,7 +194,17 @@ async fn auth_layer(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
 
-    let token = match crate::state::extract_token(query_token.as_deref(), header_token) {
+    // fork `middleware/extract-token.ts:39-45`: the SESSION cookie fills the
+    // token slot only when no query/header token is present (excluded from
+    // the RFC6750 multi-method rule).
+    let cookie_token =
+        crate::auth::cookie_value(request.headers(), &state.config.session_cookie_name);
+
+    let token = match crate::state::extract_token_with_cookie(
+        query_token.as_deref(),
+        header_token,
+        cookie_token,
+    ) {
         Ok(token) => token,
         Err(error) => return items::error_response(&error),
     };

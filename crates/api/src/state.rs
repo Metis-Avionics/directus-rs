@@ -14,6 +14,11 @@ pub struct AppState {
     pub schema: std::sync::Arc<SchemaRegistry>,
     /// Configuration parsed from the fork's environment surface.
     pub config: ApiConfig,
+    /// The login-attempts TokenBucket (fork: the
+    /// rate-limiter-flexible memory bucket keyed by user id — see
+    /// `directus_auth::login::LoginAttemptsLimiter` for the
+    /// daf-resilience seam note).
+    pub login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter,
 }
 
 #[derive(Clone)]
@@ -25,9 +30,53 @@ pub struct ApiConfig {
     /// replicate the fork's aggregate-crash 500 bytes;
     /// `false` — serve correct aggregates (`CorrectAggregate` mode).
     pub crash_replication: bool,
+    /// `ACCESS_TOKEN_TTL` in ms (fork default 15m → 900_000).
+    pub access_token_ttl_ms: i64,
+    /// `REFRESH_TOKEN_TTL` in ms (fork default 7d → 604_800_000).
+    pub refresh_token_ttl_ms: i64,
+    /// `SESSION_COOKIE_TTL` in ms (fork default 1d → 86_400_000).
+    pub session_cookie_ttl_ms: i64,
+    /// `SESSION_REFRESH_GRACE_PERIOD` in ms (fork default 10s → 10_000).
+    pub session_refresh_grace_period_ms: i64,
+    /// `LOGIN_STALL_TIME` in ms (fork default 500).
+    pub login_stall_ms: i64,
+    /// `REFRESH_TOKEN_COOKIE_NAME` (fork default `directus_refresh_token`).
+    pub refresh_token_cookie_name: String,
+    /// `SESSION_COOKIE_NAME` (fork default `directus_session_token`).
+    pub session_cookie_name: String,
 }
 
 impl ApiConfig {
+    /// The fork-default configuration for a given secret — the values the
+    /// boot env would parse (`packages/env defaults.ts`), used by fixtures
+    /// and tests that don't drive `from_env`.
+    pub fn fork_login_defaults(secret: &str) -> Self {
+        Self {
+            secret: secret.to_owned(),
+            crash_replication: true,
+            access_token_ttl_ms: 15 * 60 * 1_000,
+            refresh_token_ttl_ms: 7 * 24 * 3_600 * 1_000,
+            session_cookie_ttl_ms: 24 * 3_600 * 1_000,
+            session_refresh_grace_period_ms: 10_000,
+            login_stall_ms: 500,
+            refresh_token_cookie_name: "directus_refresh_token".into(),
+            session_cookie_name: "directus_session_token".into(),
+        }
+    }
+
+    /// The auth-crate configuration surface for the login/refresh/logout
+    /// flows (see `directus_auth::login::AuthConfig`).
+    pub fn auth_config(&self) -> directus_auth::login::AuthConfig {
+        directus_auth::login::AuthConfig {
+            secret: self.secret.clone(),
+            access_token_ttl_ms: self.access_token_ttl_ms,
+            refresh_token_ttl_ms: self.refresh_token_ttl_ms,
+            session_cookie_ttl_ms: self.session_cookie_ttl_ms,
+            session_refresh_grace_period_ms: self.session_refresh_grace_period_ms,
+            stall_ms: self.login_stall_ms,
+        }
+    }
+
     /// The aggregate-crash parity mode the config selects.
     pub fn aggregate_parity(&self) -> AggregateParity {
         AggregateParity::from_config_flag(self.crash_replication)
@@ -35,15 +84,60 @@ impl ApiConfig {
 }
 
 impl AppState {
-    /// Env surface for the M1 read slice (`PARITY_HARNESS.md` runbook spellings):
-    /// `SECRET`, `DB_CLIENT` (knex client semantics — `postgres|pg|postgresql`,
-    /// `mysql|mysql2`, `sqlite3|sqlite`, `cockroachdb`, `oracle|oracledb`,
-    /// `mssql`, `redshift`; see `Dialect::from_knex_client`), `DB_FILENAME`
-    /// (sqlite) / `DB_HOST`+`DB_PORT`+`DB_DATABASE`+`DB_USER`+`DB_PASSWORD`
+    /// The MCP parity-lane runtime the api serves at `/mcp` (feature `mcp`):
+    /// the process' db handle + secret resolve tokens, the store seam is the
+    /// M0 placeholder valve until the M4 write/auth rung lands the real
+    /// DataAccess, and the fork env surface drives every other knob.
+    #[cfg(feature = "mcp")]
+    pub fn mcp_runtime(&self) -> Result<directus_mcp::McpRuntime, String> {
+        directus_mcp::McpRuntime::from_env(self.db.clone(), self.config.secret.clone())
+            .map_err(|error| format!("mcp runtime: {error}"))
+    }
+
+    /// Env surface for the M1 read slice + the M4 auth flows
+    /// (`PARITY_HARNESS.md` runbook spellings): `SECRET`, `DB_CLIENT` (knex
+    /// client semantics — `postgres|pg|postgresql`, `mysql|mysql2`,
+    /// `sqlite3|sqlite`, `cockroachdb`, `oracle|oracledb`, `mssql`,
+    /// `redshift`; see `Dialect::from_knex_client`), `DB_FILENAME` (sqlite) /
+    /// `DB_HOST`+`DB_PORT`+`DB_DATABASE`+`DB_USER`+`DB_PASSWORD`
     /// (pg-family incl. cockroach, mysql), `PARITY_CRASH_REPLICATION`
-    /// (comma/bool per `toBoolean`).
+    /// (comma/bool per `toBoolean`), plus the auth surface: `ACCESS_TOKEN_TTL`
+    /// / `REFRESH_TOKEN_TTL` / `SESSION_COOKIE_TTL` /
+    /// `SESSION_REFRESH_GRACE_PERIOD` (`ms`-library duration strings or bare
+    /// ms numbers), `LOGIN_STALL_TIME` (ms number), `REFRESH_TOKEN_COOKIE_NAME`
+    /// and `SESSION_COOKIE_NAME` — fork defaults 15m/7d/1d/10s/500 and
+    /// `directus_refresh_token`/`directus_session_token`
+    /// (`packages/env defaults.ts:62-78`).
     pub async fn from_env() -> Result<Self, String> {
         let secret = std::env::var("SECRET").unwrap_or_default();
+
+        let duration_ms = |name: &str, default: i64| -> Result<i64, String> {
+            match std::env::var(name) {
+                Ok(raw) => {
+                    let raw = raw.trim().to_owned();
+                    // bare numbers are already milliseconds (the env cast's
+                    // toMilliseconds('500') keeps numbers as-is)
+                    if let Ok(ms) = raw.parse::<i64>() {
+                        Ok(ms)
+                    } else {
+                        directus_auth::login::AuthConfig::parse_duration_ms(&raw)
+                            .ok_or_else(|| format!("invalid {name}: {raw:?}"))
+                    }
+                }
+                Err(_) => Ok(default),
+            }
+        };
+
+        let access_token_ttl_ms = duration_ms("ACCESS_TOKEN_TTL", 15 * 60 * 1_000)?;
+        let refresh_token_ttl_ms = duration_ms("REFRESH_TOKEN_TTL", 7 * 24 * 3_600 * 1_000)?;
+        let session_cookie_ttl_ms = duration_ms("SESSION_COOKIE_TTL", 24 * 3_600 * 1_000)?;
+        let session_refresh_grace_period_ms = duration_ms("SESSION_REFRESH_GRACE_PERIOD", 10_000)?;
+        let login_stall_ms = duration_ms("LOGIN_STALL_TIME", 500)?;
+
+        let refresh_token_cookie_name = std::env::var("REFRESH_TOKEN_COOKIE_NAME")
+            .unwrap_or_else(|_| "directus_refresh_token".into());
+        let session_cookie_name = std::env::var("SESSION_COOKIE_NAME")
+            .unwrap_or_else(|_| "directus_session_token".into());
 
         let dialect = match std::env::var("DB_CLIENT").as_deref() {
             Ok(client) => directus_db::Dialect::from_knex_client(client)
@@ -109,7 +203,15 @@ impl AppState {
             config: ApiConfig {
                 secret,
                 crash_replication,
+                access_token_ttl_ms,
+                refresh_token_ttl_ms,
+                session_cookie_ttl_ms,
+                session_refresh_grace_period_ms,
+                login_stall_ms,
+                refresh_token_cookie_name,
+                session_cookie_name,
             },
+            login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
         })
     }
 }
@@ -120,8 +222,30 @@ fn to_boolean(raw: &str) -> bool {
 }
 
 /// Token extraction — the fork's `extract-token.ts` (query `access_token`,
-/// `Authorization: Bearer`, cookie; RFC 6750 multi-method rule). Cookies ride
-/// with M4 auth (no login route yet) — documented seam.
+/// `Authorization: Bearer`, cookie; RFC 6750 multi-method rule). The cookie
+/// source reads the SESSION cookie (`SESSION_COOKIE_NAME`) and — fork
+/// `middleware/extract-token.ts:39-45` — is EXCLUDED from the multi-method
+/// rule: it only fills in when neither the query nor the header token is
+/// present. (Wired with the M4 auth routes: `extract_token_with_cookie`.)
+pub fn extract_token_with_cookie<'t>(
+    query_token: Option<&'t str>,
+    header_token: Option<&'t str>,
+    cookie_token: Option<&'t str>,
+) -> Result<Option<&'t str>, directus_core::error::DirectusError> {
+    let resolved = extract_token(query_token, header_token)?;
+
+    match resolved {
+        Some(_) => Ok(resolved),
+        // fork: the session cookie only fills a missing token; it never
+        // participates in the RFC6750 multi-method rejection.
+        None => Ok(cookie_token),
+    }
+}
+
+/// Token extraction — the fork's `extract-token.ts` (query `access_token`,
+/// `Authorization: Bearer`, cookie; RFC 6750 multi-method rule). The query +
+/// header pair; the cookie source rides `extract_token_with_cookie` (the M4
+/// auth routes + the authenticate layer consume it).
 pub fn extract_token<'t>(
     query_token: Option<&'t str>,
     header_token: Option<&'t str>,

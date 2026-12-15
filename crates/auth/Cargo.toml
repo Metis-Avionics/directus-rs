@@ -11,6 +11,7 @@ directus-core = { workspace = true }
 directus-db = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+argon2 = { workspace = true }
 
 [features]
 # Cross-boot selftest support (sign fork-shaped tokens for the fixture DB).
