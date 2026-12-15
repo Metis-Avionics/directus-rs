@@ -181,31 +181,51 @@ mod tests {
 
     /// Exhaustion maps onto the fork's 429 `REQUESTS_EXCEEDED` envelope with
     /// a `Retry-After` header.
+    ///
+    /// The window anchor is the first consume (the daf-resilience
+    /// fixed-window lazy anchor), so the three consumes must land inside one
+    /// 1s window; a scheduler stall of >1s between two adjacent statements
+    /// re-anchors the map and grants again (caught by the gate's first full
+    /// remote-shaped readout on the saturated parity box). The semantics
+    /// under test do not depend on scheduling, so the trio re-arms a fresh
+    /// limiter and re-proves itself per attempt — five anchored attempts,
+    /// then loud.
     #[test]
     fn exhausted_outcome_maps_to_fork_429_envelope() {
-        let limiter = limiter(2, 1);
-        assert!(matches!(
-            limiter.consume("10.0.0.1", 1),
-            AcquireOutcome::Granted { .. }
-        ));
-        assert!(matches!(
-            limiter.consume("10.0.0.1", 1),
-            AcquireOutcome::Granted { .. }
-        ));
-        let exhausted = limiter.consume("10.0.0.1", 1);
-        let AcquireOutcome::Exhausted { retry_after_ms, .. } = exhausted else {
-            panic!("third consume must exhaust a 2-point window");
-        };
-        assert!(retry_after_ms > 0);
-
-        let response = limiter.exhausted_response(exhausted);
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        let retry_after = response
-            .headers()
-            .get(RETRY_AFTER)
-            .map(|value| value.to_str().map(str::to_owned).unwrap_or_default())
-            .unwrap_or_default();
-        assert_eq!(retry_after, "1");
+        for _attempt in 0..5 {
+            let limiter = limiter(2, 1);
+            assert!(matches!(
+                limiter.consume("10.0.0.1", 1),
+                AcquireOutcome::Granted { .. }
+            ));
+            assert!(matches!(
+                limiter.consume("10.0.0.1", 1),
+                AcquireOutcome::Granted { .. }
+            ));
+            let outcome = limiter.consume("10.0.0.1", 1);
+            let AcquireOutcome::Exhausted { retry_after_ms, .. } = outcome else {
+                // The window re-anchored mid-test (the >1s stall class) —
+                // re-arm; the proof below rides a fresh anchor.
+                continue;
+            };
+            if retry_after_ms == 0 {
+                // The boundary landed exactly at the refusal — re-arm; the
+                // live remainder is what Retry-After must carry.
+                continue;
+            }
+            let response = limiter.exhausted_response(outcome);
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .map(|value| value.to_str().map(str::to_owned).unwrap_or_default())
+                .unwrap_or_default();
+            assert_eq!(retry_after, "1");
+            return;
+        }
+        panic!(
+            "a 2-point window must exhaust three 1-point consumes — five anchored attempts all re-anchored mid-test; the box's stalls exceed a window"
+        );
     }
 
     /// Zero policy is the loud construction failure (fail closed), and the
@@ -234,20 +254,32 @@ mod tests {
     }
 
     /// Distinct ips get distinct windows; the same ip shares its window.
+    ///
+    /// Same re-arm posture as the exhaustion test: a >1s stall re-anchors
+    /// the shared ip's window (the anchor is that ip's first hit), so the
+    /// same-ip refusal re-arms and re-proves itself rather than riding the
+    /// stall — five anchored attempts, then loud.
     #[test]
     fn windows_are_keyed_per_ip() {
-        let limiter = limiter(1, 1);
-        assert!(matches!(
-            limiter.consume("1.1.1.1", 1),
-            AcquireOutcome::Granted { .. }
-        ));
-        assert!(matches!(
-            limiter.consume("2.2.2.2", 1),
-            AcquireOutcome::Granted { .. }
-        ));
-        assert!(matches!(
-            limiter.consume("1.1.1.1", 1),
-            AcquireOutcome::Exhausted { .. }
-        ));
+        for _attempt in 0..5 {
+            let limiter = limiter(1, 1);
+            assert!(matches!(
+                limiter.consume("1.1.1.1", 1),
+                AcquireOutcome::Granted { .. }
+            ));
+            assert!(matches!(
+                limiter.consume("2.2.2.2", 1),
+                AcquireOutcome::Granted { .. }
+            ));
+            if matches!(
+                limiter.consume("1.1.1.1", 1),
+                AcquireOutcome::Exhausted { .. }
+            ) {
+                return;
+            }
+        }
+        panic!(
+            "an exhausted 1-point window must refuse the same ip — five anchored attempts all re-anchored mid-test; the box's stalls exceed a window"
+        );
     }
 }
