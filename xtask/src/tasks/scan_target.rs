@@ -11,7 +11,7 @@
 //!   via network mutation: the scans get a target that was never "grown" by
 //!   whatever the scanner did in a previous run, and no shared instance is
 //!   touched. The seed statements are mirrored from the selftest and pinned
-//!   to it by a test ([`tests::seed_statements_mirror_the_selftest_fixture`]).
+//!   to it by a test (`tests::seed_statements_mirror_the_selftest_fixture`).
 //! * The admin credential is minted the same way the selftest mints it: a
 //!   fork-shaped HS256 session JWT signed with the fixture SECRET (a
 //!   committed test constant — NOT a credential) against a seeded

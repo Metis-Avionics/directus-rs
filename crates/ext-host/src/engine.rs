@@ -1,8 +1,8 @@
 //! The deno_core-embedded engine glue — the `host` feature (DEFAULT OFF;
-//! see CONTRACT.toml [engine] for the compile-weight decision record).
+//! see CONTRACT.toml `\[engine\]` for the compile-weight decision record).
 //!
 //! What lives here (and only here):
-//! * [`VendorModuleLoader`] — the module loader whose resolve hook rides the
+//! * `VendorModuleLoader` (private) — the module loader whose resolve hook rides the
 //!   vendor-only import policy ([`crate::policy`]): `directus:api` resolves
 //!   to the parity module, relative specifiers join the vendored source map,
 //!   npm/bare-node/others reject `TypeError`-class, with the typed policy
@@ -270,7 +270,12 @@ pub enum HostError {
     Core(#[from] CoreError),
     /// The caller-supplied entrypoint name failed vendor URL grammar.
     #[error("extension entrypoint name {name:?} does not parse as a vendor URL: {reason}")]
-    InvalidName { name: String, reason: String },
+    InvalidName {
+        /// The name the caller supplied.
+        name: String,
+        /// What failed in the vendor URL grammar.
+        reason: String,
+    },
 }
 
 /// One extension-host runtime: a `JsRuntime` whose OpState carries the
@@ -287,7 +292,7 @@ impl HostRuntime {
     /// the ops re-assert scope at every call (fail-closed posture).
     ///
     /// # Errors
-    /// [`deno_core::CoreError`] on V8 isolate initialization failure.
+    /// `deno_core::CoreError` on V8 isolate initialization failure.
     pub fn new(
         scope: SandboxScope,
         caps: ResourceCaps,

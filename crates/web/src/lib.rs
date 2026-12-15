@@ -79,7 +79,7 @@
 //!   parity probe table) — machine-checked by `tests/contract.rs`.
 //! * [`api`] — the API-consumer client seam: typed probes over HTTP,
 //!   envelope decoding, and the `#[server]` function the parity page calls.
-//! * [`router`] — `router()`: the axum merge seam (see above).
+//! * [`router()`] — `router()`: the axum merge seam (see above).
 //! * [`app`] — the console root component + route tree.
 //! * [`pages`] — landing, auth-gate placeholder, parity health, and the
 //!   envelope rendering components.
@@ -90,6 +90,6 @@ pub mod contract;
 pub mod pages;
 pub mod router;
 
-/// The axum router the api crate merges — see the module docs of [`router`]
+/// The axum router the api crate merges — see the module docs of [`router()`]
 /// and the crate docs for the exact merge point.
 pub use router::router;

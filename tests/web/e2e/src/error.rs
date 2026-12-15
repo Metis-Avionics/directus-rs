@@ -2,7 +2,7 @@
 //! `unwrap` anywhere in this crate's non-test code (the hook quick-greps
 //! mirror the discipline).
 //!
-//! The runner mode additionally speaks [`ScenarioStatus`]: the honest verdict
+//! The runner mode additionally speaks a status vocabulary below ([`ScenarioError`]): the honest verdict
 //! vocabulary of a wired run (pass / fail / pending-milestone).
 
 /// Failure classes of the schema gate (`--check`).

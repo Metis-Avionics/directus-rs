@@ -31,7 +31,7 @@ pub struct Engine {
 pub struct RunContext {
     /// The booted stack base (`http://127.0.0.1:<port>`).
     pub base_url: String,
-    /// The contract's axe tag set (crates/web/CONTRACT.toml [a11y].tags).
+    /// The contract's axe tag set (crates/web/CONTRACT.toml `\[a11y\]`.tags).
     pub a11y_tags: Vec<String>,
     /// `tests/web` — the node tooling root (pinned playwright + axe-core).
     pub tools_dir: PathBuf,

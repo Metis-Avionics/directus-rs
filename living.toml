@@ -247,8 +247,11 @@ secs_default = 10
 
 # [contract.xtask] — the xtask gates themselves (cross-checked by tests/contract.rs)
 [contract.xtask]
-required_gates = ["fmt-check", "clippy", "test", "deny", "loom-compile", "contract", "policy"]
+required_gates = ["fmt-check", "clippy", "test", "doc", "deny", "loom-compile", "contract", "policy"]
 loom_default = "compile-only (full model run behind ci --loom)"
+# doc gate (slot 4): RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features,
+# injected by the runner itself (DOC_RUSTDOCFLAGS) so no lane can weaken it.
+doc_default = "strict rustdoc, warnings are errors, all features — the docs.rs posture"
 soak_default = "off in ci; cargo xtask soak --secs N"
 
 # [contract.githooks] — the git hooks are the SAME gate at different scopes.
@@ -261,7 +264,7 @@ soak_default = "off in ci; cargo xtask soak --secs N"
 lane_model = "hooks and CI are the same gate at different scopes: pre-commit = fast scope (compilation prefix), pre-push = full scope, CI = full scope; the scopes are projections of one declaration in xtask/src/main.rs (GATE_FULL), so there is no step list to drift"
 wire = "git config core.hooksPath .githooks (per clone — git config is not tracked)"
 pre_commit = "cargo xtask ci --fast"
-pre_commit_scope = "compilation prefix of the seven-step gate: fmt-check + clippy verbatim, then the test slot in its compilation-only form (cargo check --workspace --all-targets)"
+pre_commit_scope = "compilation prefix of the eight-step gate: fmt-check + clippy verbatim, then the test slot in its compilation-only form (cargo check --workspace --all-targets); the doc slot (strict, runner-owned RUSTDOCFLAGS) is deliberately outside the prefix — rustdoc is not the pre-commit lane's build"
 pre_commit_addon = "tetanus quick-greps on staged ADDED lines, additive AFTER the lane steps (theDAF power_of_ten_rust.py 7/1 quick mirror: no .unwrap() added in crates/ outside tests/ffi paths; no unsafe { added outside crates/*ffi* paths); deny with file:line"
 pre_push = "cargo xtask ci"
 ci = "cargo xtask ci"
@@ -298,6 +301,7 @@ controls = [
 [changelog.entries]
 "2026-12-15" = "W2 xtest wave: conformance harness crate (fixture matrix + goldens + shadow-diff + negative + boot + soak); xtask ci extended (deny, loom-compile, contract, policy, soak subcommand); repo living.toml created against program record 72de746"
 "2026-12-15T15:40Z" = "W3 ci-repair + hooks wave: CI-host failure fixed at the root (policy gate: host-aware path semantics — declared absolute paths that cannot resolve on the running host degrade to the listed non-fatal note class path-unresolvable-nonhost; tests rebuilt on tempdir synthetic records with zero dev-host literals); git hooks .githooks/{pre-commit,commit-msg,pre-push} wired via core.hooksPath: pre-commit runs cargo xtask ci --fast (the compilation prefix of the same seven-step gate: fmt-check + clippy verbatim + cargo check --workspace --all-targets) then additive tetanus quick-greps, commit-msg is the authorship gate (theSix trailer-key parity), pre-push runs the full cargo xtask ci; [contract.githooks] added to this record and machine-checked via include_str! + xtask tests"
+"2026-12-16" = "docs wave: the program gate is EIGHT steps — `doc` (slot 4) runs RUSTDOCFLAGS warnings-as-errors rustdoc over all features, injected by the runner (DOC_RUSTDOCFLAGS, machine-pinned by xtask tests) so no lane can weaken it; required_gates, pre_commit_scope wording and the hook/CI comments updated together (contract tests assert the eight-step list); workspace missing_docs=warn sweep committed separately"
 "2026-12-15T19:00Z" = "W4 security-scanning wave: SQLMap + Nuclei + OWASP ZAP (passive AND active) wired to run continuously in CI against the throwaway scan target; every finding normalized to mitred.findings/v1 (contract-only; mitred-scanners/ingest consume later). [scanning] table added below (append-only)."
 
 [handover_log]

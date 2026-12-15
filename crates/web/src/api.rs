@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 pub const API_BASE_ENV: &str = "DIRECTUS_WEB_API_BASE";
 /// Development default: the program dev instance's canonical API address
 /// (the REBORN fork capture/program instances use this port convention —
-/// see living.toml [handover_log].next_agent_instructions).
+/// see living.toml `\[handover_log\]`.next_agent_instructions).
 pub const DEFAULT_API_BASE: &str = "http://127.0.0.1:8055";
 /// Probe transport budget: a hung API must fail the probe LOUDLY, quickly.
 pub const PROBE_TIMEOUT_SECS: u64 = 10;

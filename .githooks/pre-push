@@ -4,7 +4,7 @@
 #
 # `cargo xtask ci` = fmt-check → clippy → test → deny → loom-compile →
 # contract → policy. A red gate blocks the push loudly. The remote CI runs
-# the same seven steps, so "green locally" and "green remotely" cannot drift
+# the same eight steps, so "green locally" and "green remotely" cannot drift
 # by more than the environment.
 #
 # --force pushes (there should be none) run the same gate and are blocked by

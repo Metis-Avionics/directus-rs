@@ -213,7 +213,7 @@ pub struct InputScenario {
 pub struct RunInput {
     pub base_url: String,
     pub browser: BrowserKind,
-    /// The contract's axe tag set (crates/web/CONTRACT.toml [a11y].tags).
+    /// The contract's axe tag set (crates/web/CONTRACT.toml `\[a11y\]`.tags).
     pub a11y_tags: Vec<String>,
     pub timeouts: Timeouts,
     pub scenarios: Vec<InputScenario>,

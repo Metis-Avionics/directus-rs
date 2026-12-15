@@ -5,7 +5,7 @@
 //! * [`error::DirectusError`] — the Directus exception taxonomy mirrored from the
 //!   Node fork (`packages/errors/src`), carrying the upstream HTTP status, wire
 //!   code, and byte-exact message constructor for each exception class.
-//! * [`error::NotImplemented`] — the migration valve: the marker error that
+//! * [`crate::error::DirectusError::NotImplemented`] — the migration valve: the marker error that
 //!   tells the router (crates/router) to fall through to the next rung of the
 //!   strangler-fig ladder (native → proxy → node).
 //! * [`envelope`] — wire envelopes: `{ errors: [{ message, extensions: { code, … } }] }`

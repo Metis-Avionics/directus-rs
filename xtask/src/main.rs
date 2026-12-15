@@ -6,21 +6,24 @@
 //! `--fast` scope is derived from that same declaration, so the hooks and CI
 //! cannot drift — see gate_steps().
 //!
-//! The full scope — the seven-step program gate (CI on push/PR, `pre-push`
+//! The full scope — the eight-step program gate (CI on push/PR, `pre-push`
 //! hook) — runs, in order (fail-fast):
 //!
 //! 1. `fmt-check` — cargo fmt --all -- --check
 //! 2. `clippy` — cargo clippy --workspace --all-targets -- -D warnings
 //! 3. `test` — cargo test --workspace
-//! 4. `deny` — cargo deny check (dependency health; deny.toml is a live
+//! 4. `doc` — cargo doc --no-deps --all-features with warnings-as-errors
+//!    (RUSTDOCFLAGS), owned by the runner: a broken intra-doc link or a
+//!    rustdoc warning fails the gate instead of rotting the published page.
+//! 5. `deny` — cargo deny check (dependency health; deny.toml is a live
 //!    contract, AGENTS.md §1)
-//! 5. `loom-compile` — cargo check -p directus-xtest --features loom-tests
+//! 6. `loom-compile` — cargo check -p directus-xtest --features loom-tests
 //!    --all-targets. Compile-only by default: the uniform loom discipline is a
 //!    compile gate unless `--loom`.
-//! 6. `contract` — cargo test -p directus-xtest --test contract, the
+//! 7. `contract` — cargo test -p directus-xtest --test contract, the
 //!    machine-checked rules about the harness itself, read from living.toml
 //!    (include_str! / toml, theSix style)
-//! 7. `policy` — in-process Rust port of the program's
+//! 8. `policy` — in-process Rust port of the program's
 //!    xtask_validate.py living.toml gate (src/policy.rs)
 //!
 //! The fast scope — `ci --fast`, the pre-commit lane — is the compilation
@@ -62,13 +65,16 @@ enum Task {
     /// The workspace compile gate — the fast scope's third slot: the build
     /// the full `test` slot runs, verified without executing tests.
     Check,
-    /// The gate: fmt-check → clippy → test → deny → loom-compile → contract → policy.
+    /// The gate: fmt-check → clippy → test → doc → deny → loom-compile → contract → policy.
     Ci,
+    /// Strict rustdoc: warnings are errors, all features — the docs.rs
+    /// posture lives here, not in a caller's environment.
+    Doc,
     /// Duration-bounded capture+diff drift loop (default OFF in ci).
     Soak,
     /// Boot the throwaway seeded scan target for the security scanners
     /// (.github/workflows/security.yml, scripts/security/run-scans.sh):
-    /// directus_api on 127.0.0.1:<port> against a fixture-seeded sqlite,
+    /// directus_api on `127.0.0.1:<port>` against a fixture-seeded sqlite,
     /// bounded hold, cleanup on every exit path.
     ScanTarget,
 }
@@ -84,6 +90,7 @@ impl Task {
                 "clippy" | "lint" if named.is_none() => named = Some(Self::Clippy),
                 "test" if named.is_none() => named = Some(Self::Test),
                 "deny" if named.is_none() => named = Some(Self::Deny),
+                "doc" if named.is_none() => named = Some(Self::Doc),
                 "loom-compile" if named.is_none() => named = Some(Self::LoomCompile),
                 "contract" if named.is_none() => named = Some(Self::Contract),
                 "policy" if named.is_none() => named = Some(Self::Policy),
@@ -155,6 +162,7 @@ impl Task {
                 ],
             ),
             Self::Test => ("test", &["test", "--workspace"]),
+            Self::Doc => ("doc", &["doc", "--no-deps", "--all-features"]),
             Self::Deny => ("deny", &["deny", "check"]),
             Self::LoomCompile => (
                 "loom-compile",
@@ -187,7 +195,7 @@ impl Task {
 #[derive(Debug, Default, Clone)]
 struct Options {
     /// ci: run the compilation prefix (pre-commit lane) instead of the full
-    /// seven-step gate.
+    /// eight-step gate.
     fast: bool,
     /// ci: run the loom model tests in addition to the compile gate.
     loom: bool,
@@ -206,16 +214,26 @@ struct Options {
     binary_pending: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]>";
+const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]>";
 
 fn cargo_command() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo")))
 }
 
+/// The doc gate's strictness is the runner's, not the caller's: rustdoc
+/// must pass with warnings as errors whatever environment invoked the gate,
+/// so no lane (hooks, CI, local) can pass with a weaker flag set.
+const DOC_RUSTDOCFLAGS: (&str, &str) = ("RUSTDOCFLAGS", "-D warnings");
+
 /// Run one cargo step; true on success.
 fn execute(task: Task, cargo_args: &[&str]) -> bool {
     println!("[xtask] cargo {}", cargo_args.join(" "));
-    match cargo_command().args(cargo_args).status() {
+    let mut command = cargo_command();
+    if task == Task::Doc {
+        let (key, value) = DOC_RUSTDOCFLAGS;
+        command.env(key, value);
+    }
+    match command.args(cargo_args).status() {
         Ok(status) if status.success() => true,
         Ok(status) => {
             eprintln!(
@@ -243,19 +261,23 @@ fn workspace_root() -> std::path::PathBuf {
 
 /// The gate is declared ONCE and both scopes are projections of this
 /// declaration — CI, pre-push, and pre-commit cannot drift. Slots run in
-/// order (fail-fast); the seven-step order/duty is pinned by
-/// `gate_order_is_seven_steps` and the living.toml [contract.xtask] gate.
-const GATE_FULL: [(&str, Task); 7] = [
+/// order (fail-fast); the eight-step order/duty is pinned by
+/// `gate_order_is_eight_steps` and the living.toml [contract.xtask] gate.
+/// `doc` is slot 4: outside the fast compilation prefix (rustdoc is not the
+/// pre-commit lane's build) yet ahead of the slow late slots, so documentation
+/// regressions fail fast in the full gate.
+const GATE_FULL: [(&str, Task); 8] = [
     ("fmt-check", Task::FmtCheck),
     ("clippy", Task::Clippy),
     ("test", Task::Test),
+    ("doc", Task::Doc),
     ("deny", Task::Deny),
     ("loom-compile", Task::LoomCompile),
     ("contract", Task::Contract),
     ("policy", Task::Policy),
 ];
 
-/// Gate scope: Full = the seven-step program gate (CI on push/PR + the
+/// Gate scope: Full = the eight-step program gate (CI on push/PR + the
 /// pre-push hook); Fast = its compilation prefix (the pre-commit hook).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateScope {
@@ -280,7 +302,7 @@ fn compilation_substep(task: Task) -> Option<Task> {
 }
 
 /// The gate steps for a scope, derived from the one declaration:
-/// * Full — all seven slots verbatim;
+/// * Full — all eight slots verbatim;
 /// * Fast — slots 1–2 verbatim (fmt-check, clippy), slot 3 (`test`) as its
 ///   compilation substep (`cargo check --workspace --all-targets`), and
 ///   nothing beyond: the remaining slots verify things the compilation prefix
@@ -401,7 +423,7 @@ fn run(task: Task, options: &Options) -> bool {
     };
     let steps = gate_steps(scope);
     let lane = match scope {
-        GateScope::Full => "full seven-step gate",
+        GateScope::Full => "full eight-step gate",
         GateScope::Fast => "fast lane — compilation prefix (pre-commit)",
     };
     let names: Vec<&str> = steps.iter().map(|(name, _)| *name).collect();
@@ -531,11 +553,11 @@ mod tests {
         }
     }
 
-    /// The gate runs the seven steps in conformance order; reordering is a
+    /// The gate runs the eight steps in conformance order; reordering is a
     /// deliberate review event, not an accident. Derived from the single
     /// GATE_FULL declaration — the same list CI and pre-push invoke.
     #[test]
-    fn gate_order_is_seven_steps() {
+    fn gate_order_is_eight_steps() {
         let names: Vec<&str> = GATE_FULL.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
@@ -543,6 +565,7 @@ mod tests {
                 "fmt-check",
                 "clippy",
                 "test",
+                "doc",
                 "deny",
                 "loom-compile",
                 "contract",
@@ -551,8 +574,22 @@ mod tests {
         );
         let tasks: Vec<Task> = GATE_FULL.iter().map(|(_, task)| *task).collect();
         assert_eq!(tasks.first().expect("non-empty"), &Task::FmtCheck);
-        assert_eq!(tasks[3], Task::Deny);
+        assert_eq!(tasks[3], Task::Doc, "doc is slot 4, before deny");
+        assert_eq!(tasks[4], Task::Deny);
         assert_eq!(tasks.last().expect("non-empty"), &Task::Policy);
+    }
+
+    /// The doc gate's strictness is machine-pinned: the runner owns
+    /// RUSTDOCFLAGS="-D warnings", so no lane can weaken it via the environment.
+    #[test]
+    fn doc_gate_owns_its_strictness() {
+        assert_eq!(DOC_RUSTDOCFLAGS.0, "RUSTDOCFLAGS");
+        assert_eq!(DOC_RUSTDOCFLAGS.1, "-D warnings");
+        assert!(
+            GATE_FULL
+                .iter()
+                .any(|(name, task)| *name == "doc" && *task == Task::Doc)
+        );
     }
 
     /// The fast scope is the compilation prefix of the full gate, derived
@@ -564,7 +601,7 @@ mod tests {
     fn fast_scope_is_the_compilation_prefix_of_the_full_gate() {
         let full = gate_steps(GateScope::Full);
         let fast = gate_steps(GateScope::Fast);
-        assert_eq!(full.len(), 7, "the full gate is the seven-step gate");
+        assert_eq!(full.len(), 8, "the full gate is the eight-step gate");
         assert_eq!(fast.len(), FAST_DEPTH, "fast runs only the prefix");
         assert_eq!(
             fast[..FAST_VERBATIM_SLOTS],
@@ -641,7 +678,7 @@ mod tests {
         );
         assert!(
             !pre_push.contains("--fast"),
-            "pre-push runs the FULL seven-step gate; the fast scope is pre-commit's lane"
+            "pre-push runs the FULL eight-step gate; the fast scope is pre-commit's lane"
         );
 
         // CI = the full gate (same as pre-push; the remote cannot drift).
