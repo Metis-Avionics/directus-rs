@@ -6,7 +6,7 @@
 //! `--fast` scope is derived from that same declaration, so the hooks and CI
 //! cannot drift — see gate_steps().
 //!
-//! The full scope — the seven-step program gate (CI on push/PR, `pre-push`
+//! The full scope — the eight-step program gate (CI on push/PR, `pre-push`
 //! hook) — runs, in order (fail-fast):
 //!
 //! 1. `fmt-check` — cargo fmt --all -- --check
@@ -20,8 +20,17 @@
 //! 6. `contract` — cargo test -p directus-xtest --test contract, the
 //!    machine-checked rules about the harness itself, read from living.toml
 //!    (include_str! / toml, theSix style)
-//! 7. `policy` — in-process Rust port of the program's
+//! 7. `lint-rayon` — the rayon-boundary lint (src/lint_rayon.rs):
+//!    `rayon::`/`par_*` inside an `async fn` body outside a spawn_blocking
+//!    closure is a loud file:line failure ([contract.rayon_boundary])
+//! 8. `policy` — in-process Rust port of the program's
 //!    xtask_validate.py living.toml gate (src/policy.rs)
+//!
+//! The doc step (an include_str!/freshness check over the docs the program
+//! record names) is a PLANNED ninth slot: it lands with the doc wave that
+//! owns the gates it would check (living.toml handover note), and the
+//! insertion point is the end of GATE_FULL — recorded here so the order
+//! stays deliberate, not accidental.
 //!
 //! The fast scope — `ci --fast`, the pre-commit lane — is the compilation
 //! prefix of the same list: slots 1–2 verbatim (fmt-check, clippy) and slot 3
@@ -35,6 +44,7 @@
 //! scheduling enumeration). `soak` is a separate duration-bounded subcommand,
 //! default OFF in ci (machine load is shared; see docs/CONFORMANCE.md §6).
 
+mod lint_rayon;
 mod policy;
 
 mod tasks;
@@ -57,6 +67,9 @@ enum Task {
     LoomCompile,
     /// xtest contract tests: living.toml machine-checked rules.
     Contract,
+    /// The rayon-boundary lint (src/lint_rayon.rs): rayon never inside an
+    /// async fn body except within a spawn_blocking closure block.
+    LintRayon,
     /// living.toml policy gate (port of xtask_validate.py semantics).
     Policy,
     /// The workspace compile gate — the fast scope's third slot: the build
@@ -86,6 +99,7 @@ impl Task {
                 "deny" if named.is_none() => named = Some(Self::Deny),
                 "loom-compile" if named.is_none() => named = Some(Self::LoomCompile),
                 "contract" if named.is_none() => named = Some(Self::Contract),
+                "lint-rayon" if named.is_none() => named = Some(Self::LintRayon),
                 "policy" if named.is_none() => named = Some(Self::Policy),
                 "check" if named.is_none() => named = Some(Self::Check),
                 "ci" if named.is_none() => named = Some(Self::Ci),
@@ -175,7 +189,7 @@ impl Task {
             // runs in-process; `soak` delegates to the xtest binary;
             // `scan-target` boots + owns the api child (tasks/scan_target.rs).
             Self::Ci => ("ci", &[]),
-            Self::Policy | Self::Soak | Self::ScanTarget => ("", &[]),
+            Self::LintRayon | Self::Policy | Self::Soak | Self::ScanTarget => ("", &[]),
             Self::Check => ("check", &["check", "--workspace", "--all-targets"]),
         }
     }
@@ -206,7 +220,7 @@ struct Options {
     binary_pending: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|deny|loom-compile|contract|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]>";
+const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|deny|loom-compile|contract|lint-rayon|policy|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]>";
 
 fn cargo_command() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo")))
@@ -243,19 +257,24 @@ fn workspace_root() -> std::path::PathBuf {
 
 /// The gate is declared ONCE and both scopes are projections of this
 /// declaration — CI, pre-push, and pre-commit cannot drift. Slots run in
-/// order (fail-fast); the seven-step order/duty is pinned by
-/// `gate_order_is_seven_steps` and the living.toml [contract.xtask] gate.
-const GATE_FULL: [(&str, Task); 7] = [
+/// order (fail-fast); the eight-step order/duty is pinned by
+/// `gate_order_is_eight_steps` and the living.toml [contract.xtask] gate.
+/// The `lint-rayon` slot sits between `contract` and `policy`: a source-rule
+/// gate closes the record before the record gate itself runs (policy last,
+/// asserting coherence of everything above it). The planned doc slot
+/// appends after policy when the doc wave lands its gate (module docs).
+const GATE_FULL: [(&str, Task); 8] = [
     ("fmt-check", Task::FmtCheck),
     ("clippy", Task::Clippy),
     ("test", Task::Test),
     ("deny", Task::Deny),
     ("loom-compile", Task::LoomCompile),
     ("contract", Task::Contract),
+    ("lint-rayon", Task::LintRayon),
     ("policy", Task::Policy),
 ];
 
-/// Gate scope: Full = the seven-step program gate (CI on push/PR + the
+/// Gate scope: Full = the eight-step program gate (CI on push/PR + the
 /// pre-push hook); Fast = its compilation prefix (the pre-commit hook).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateScope {
@@ -280,11 +299,12 @@ fn compilation_substep(task: Task) -> Option<Task> {
 }
 
 /// The gate steps for a scope, derived from the one declaration:
-/// * Full — all seven slots verbatim;
+/// * Full — all eight slots verbatim;
 /// * Fast — slots 1–2 verbatim (fmt-check, clippy), slot 3 (`test`) as its
 ///   compilation substep (`cargo check --workspace --all-targets`), and
 ///   nothing beyond: the remaining slots verify things the compilation prefix
-///   cannot (tests actually run, dependency health, loom, contract, policy).
+///   cannot (tests actually run, dependency health, loom, contract, the
+///   rayon-boundary scan, policy).
 fn gate_steps(scope: GateScope) -> Vec<(&'static str, Task)> {
     match scope {
         GateScope::Full => GATE_FULL.into_iter().collect(),
@@ -330,6 +350,32 @@ fn run_policy() -> bool {
         }
         false
     }
+}
+
+/// The rayon-boundary lint, in-process (loud file:line findings; exit-fail
+/// on any). PASS messages carry the scan-scope summary so a green run is
+/// auditable, not silent.
+fn run_lint_rayon() -> bool {
+    let root = workspace_root();
+    let findings = lint_rayon::scan_workspace(&root);
+
+    if findings.is_empty() {
+        println!(
+            "[xtask] LINT-RAYON: PASS — no rayon inside async contexts outside \
+             spawn_blocking boundaries (crates/*/src + crates/*/benches + xtask/src)."
+        );
+        return true;
+    }
+
+    eprintln!("[xtask] LINT-RAYON FAILED — rayon use inside an async context:");
+    for finding in &findings {
+        eprintln!("[xtask]   - {}", finding.format());
+    }
+    eprintln!(
+        "[xtask] rule: rayon must ride a spawn_blocking closure (the boundary pattern, \
+         crates/xtest/src/loadgen.rs) — see living.toml [contract.rayon_boundary]"
+    );
+    false
 }
 
 /// The loom full-scheduling run (behind --loom only).
@@ -385,6 +431,7 @@ fn run(task: Task, options: &Options) -> bool {
     if name != "ci" {
         return match task {
             Task::Policy => run_policy(),
+            Task::LintRayon => run_lint_rayon(),
             Task::Soak => run_soak(options),
             Task::ScanTarget => tasks::scan_target::run(options, &workspace_root()),
             _ => execute(task, args),
@@ -401,7 +448,7 @@ fn run(task: Task, options: &Options) -> bool {
     };
     let steps = gate_steps(scope);
     let lane = match scope {
-        GateScope::Full => "full seven-step gate",
+        GateScope::Full => "full eight-step gate",
         GateScope::Fast => "fast lane — compilation prefix (pre-commit)",
     };
     let names: Vec<&str> = steps.iter().map(|(name, _)| *name).collect();
@@ -459,6 +506,7 @@ mod tests {
             (&["deny"][..], Task::Deny),
             (&["loom-compile"][..], Task::LoomCompile),
             (&["contract"][..], Task::Contract),
+            (&["lint-rayon"][..], Task::LintRayon),
             (&["policy"][..], Task::Policy),
             (&["ci"][..], Task::Ci),
             (&["soak"][..], Task::Soak),
@@ -526,16 +574,20 @@ mod tests {
             ("ci", &[] as &[&str]),
             "ci keeps its sentinel name"
         );
-        for task in [Task::Policy, Task::Soak, Task::ScanTarget] {
+        for task in [Task::LintRayon, Task::Policy, Task::Soak, Task::ScanTarget] {
             assert_eq!(task.cargo_args().1, &[] as &[&str], "{task:?}");
         }
     }
 
-    /// The gate runs the seven steps in conformance order; reordering is a
+    /// The gate runs the eight steps in conformance order; reordering is a
     /// deliberate review event, not an accident. Derived from the single
-    /// GATE_FULL declaration — the same list CI and pre-push invoke.
+    /// GATE_FULL declaration — the same list CI and pre-push invoke. The
+    /// rayon-boundary lint sits between contract and policy: a source-rule
+    /// gate closes the record before the record gate itself runs, and the
+    /// planned doc slot (see the module docs) appends after policy when the
+    /// doc wave lands its gate.
     #[test]
-    fn gate_order_is_seven_steps() {
+    fn gate_order_is_eight_steps() {
         let names: Vec<&str> = GATE_FULL.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
@@ -546,12 +598,18 @@ mod tests {
                 "deny",
                 "loom-compile",
                 "contract",
+                "lint-rayon",
                 "policy"
             ]
         );
         let tasks: Vec<Task> = GATE_FULL.iter().map(|(_, task)| *task).collect();
         assert_eq!(tasks.first().expect("non-empty"), &Task::FmtCheck);
         assert_eq!(tasks[3], Task::Deny);
+        assert_eq!(
+            tasks[6],
+            Task::LintRayon,
+            "the rayon boundary is a gate, not a lint option"
+        );
         assert_eq!(tasks.last().expect("non-empty"), &Task::Policy);
     }
 
@@ -564,7 +622,7 @@ mod tests {
     fn fast_scope_is_the_compilation_prefix_of_the_full_gate() {
         let full = gate_steps(GateScope::Full);
         let fast = gate_steps(GateScope::Fast);
-        assert_eq!(full.len(), 7, "the full gate is the seven-step gate");
+        assert_eq!(full.len(), 8, "the full gate is the eight-step gate");
         assert_eq!(fast.len(), FAST_DEPTH, "fast runs only the prefix");
         assert_eq!(
             fast[..FAST_VERBATIM_SLOTS],

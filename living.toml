@@ -144,6 +144,46 @@ enforcement = "theSix 0.6.0 contract gates + this record's platform domain; crat
 status = "in-progress"
 evidence = "docs/SESSION_NOTES.md"
 
+# ── Performance domains (appended by the perf/wave-1 wave) ────────────────
+# The three perf mandates, each with its machine vehicle. The honest numbers
+# ARE the deliverable: the sealed-ceiling delta is reported without spin.
+
+[[domains.performance]]
+name = "bench battery (stage isolation)"
+guarantee = "The read pipeline stages are measurable in isolation with deterministic inputs: qs parse, params sanitize, selection expand, SQL lowering (pg + sqlite variants), row-shape decode, and the permission-gate eval — criterion benches under crates/query/benches, input sets loaded from the crates/xtest fixture registry (the same canonical matrix the contract gate byte-freezes)."
+owner = "directus_rs/perf wave"
+spec = "each stage = its own criterion group; fixtures filtered to the served read pipeline (sanitizer-rejected quirk shapes are the router bench's, not the engine stages'); gate eval runs against the in-memory fixture DB seeded like the shadow selftest"
+enforcement = "cargo bench -p directus-query --bench stages (run command); benches COMPILE under the gate (cargo check/clippy --workspace --all-targets) — the gate proves the battery exists and compiles, the run records the numbers"
+status = "enforced"
+evidence = "crates/query/benches"
+
+[[domains.performance]]
+name = "e2e router bench + sealed ceiling (the all-tiers cost, measured)"
+guarantee = "The served router is measurable end-to-end at fixed request shapes (the committed 56-shape rung matrix) through a raw hyper client at bounded — and the SEALED-ceiling delta is measured under IDENTICAL shapes/concurrency/duration: plain path vs per-response-payload theSealedEntry round-trips (thesix 0.6.1 Keyring seal_self→open tier posture; daf-messaging 0.3.4 SecureMessaging send→receive fabric posture incl. ML-DSA-87 verify-before-open). The report is the honest number — no spin, no best-case framing."
+owner = "directus_rs/perf wave"
+spec = "plain = crates/api/benches/e2e.rs (workspace; hermetic); sealed = crates/api/benches-sealed (STANDALONE excluded crate — the theDAF path deps must never enter the workspace lock, the W3 host-awareness lesson); both share one load driver + one boot module, artifact pairs committed under crates/api/benches/data"
+enforcement = "cargo bench -p directus_api --bench e2e (plain) + cargo run --release in crates/api/benches-sealed (sealed, --mode sealed|sealed-fabric); artifact committed (benches/data/sealed-ceiling-v1.json); crates/db or crates/api CONTRACT row updates are NOT owned by the perf wave — recorded in docs/SESSION_NOTES instead"
+status = "in-progress"
+evidence = "crates/api/benches-sealed"
+
+[[domains.performance]]
+name = "RSS baseline comparison (Node vs Rust under identical load)"
+guarantee = "A dual-target sampler records /proc/<pid>/status VmRSS/VmHWM/Threads at fixed intervals while THE SAME 56-shape load driver runs at bounded concurrency against the Node fork (reference clone, sqlite profile, port 8066 — :8055 and :8060 are owned elsewhere) and the Rust api (release build) — committed JSON artifacts are the demonstrative-comparison evidence the perf domain demands."
+owner = "directus_rs/perf wave"
+spec = "crates/api/benches/rss_capture.rs — target-agnostic sampler (pid from the listening socket via ss, or --pid); boot runbook per docs/PARITY_HARNESS.md in the reference clone; artifacts: crates/api/benches/data/node-rss-baseline.json + rust-rss-baseline.json"
+enforcement = "cargo bench -p directus_api --bench rss_capture -- --port <target-port> --secs N --token <fork-issued admin token> --out <artifact>; artifacts committed"
+status = "in-progress"
+evidence = "crates/api/benches/data"
+
+[[domains.performance]]
+name = "rayon boundary (the lint + the first legal consumer)"
+guarantee = "rayon never executes inside an async context: the boundary pattern (spawn_blocking closure) is the ONLY legal rayon posture inside async fn bodies, machine-checked by the ci gate's `lint-rayon` slot, with the loadgen dispatchers as the proven first consumer and the engine crates holding rayon back until a spawn_blocking-boundary-honoring design lands."
+owner = "directus_rs/perf wave (xtask/src/lint_rayon.rs)"
+spec = "[contract.rayon_boundary] in this record — rule, scan targets, first legal consumer, and the deterministic masked-scan method are the recorded contract; the lint is self-tested (blesses the boundary pattern, flags direct use, respects string/comment masks)"
+enforcement = "cargo xtask ci (slot 'lint-rayon', between contract and policy); cargo xtask lint-rayon stands alone"
+status = "enforced"
+evidence = "xtask/src/lint_rayon.rs"
+
 # ── Track C: web console (appended by the track-c/web-scaffold wave) ─────
 
 [[domains.interface]]
@@ -247,9 +287,23 @@ secs_default = 10
 
 # [contract.xtask] — the xtask gates themselves (cross-checked by tests/contract.rs)
 [contract.xtask]
-required_gates = ["fmt-check", "clippy", "test", "deny", "loom-compile", "contract", "policy"]
+required_gates = ["fmt-check", "clippy", "test", "deny", "loom-compile", "contract", "lint-rayon", "policy"]
 loom_default = "compile-only (full model run behind ci --loom)"
 soak_default = "off in ci; cargo xtask soak --secs N"
+lint_rayon_scope = "crates/*/src, crates/*/benches (incl. the standalone benches-sealed crate), xtask/src — tests/ dirs excluded (the boundary binds serving paths, not test parallelism)"
+doc_step = "planned ninth slot: lands with the doc wave's gate; insertion point = end of GATE_FULL (xtask/src/main.rs module docs record it)"
+
+# [contract.rayon_boundary] — the perf-wave mandate, machine-checked by the
+# `lint-rayon` gate slot (xtask/src/lint_rayon.rs, in-process scan). theDAF-style:
+# the rule and its proven consumer are recorded here so the lint and the record
+# cannot drift.
+[contract.rayon_boundary]
+rule = "rayon must never execute inside an async context: inside an async fn body a rayon:: path use, a `use rayon` import, or a par_* iterator call is a gate FAILURE unless it appears textually inside a spawn_blocking closure block (the blocking boundary pattern)."
+authority = "the perf-wave mandate (living.toml [[domains.performance]] rows) + the metis program record's testing-discipline lineage"
+machine_check = "cargo xtask ci slot 'lint-rayon' — loud file:line findings, exit-fail; deterministic masked scan (comments/strings masked 1:1 so literals never trigger)"
+first_legal_consumer = "crates/xtest/src/loadgen.rs — percentiles_blocking + synth_variants dispatch rayon scopes inside tokio::task::spawn_blocking closures, proven by its unit tests"
+scan_targets = ["crates/*/src", "crates/*/benches", "xtask/src"]
+skipped = "crates/*/tests — the boundary rule binds production/bench code; test parallelism is unconstrained by this lint"
 
 # [contract.githooks] — the git hooks are the SAME gate at different scopes.
 # Machine-checked two ways: crates/xtest/tests/contract.rs pins the hook files
@@ -261,7 +315,7 @@ soak_default = "off in ci; cargo xtask soak --secs N"
 lane_model = "hooks and CI are the same gate at different scopes: pre-commit = fast scope (compilation prefix), pre-push = full scope, CI = full scope; the scopes are projections of one declaration in xtask/src/main.rs (GATE_FULL), so there is no step list to drift"
 wire = "git config core.hooksPath .githooks (per clone — git config is not tracked)"
 pre_commit = "cargo xtask ci --fast"
-pre_commit_scope = "compilation prefix of the seven-step gate: fmt-check + clippy verbatim, then the test slot in its compilation-only form (cargo check --workspace --all-targets)"
+pre_commit_scope = "compilation prefix of the ci gate: fmt-check + clippy verbatim, then the test slot in its compilation-only form (cargo check --workspace --all-targets)"
 pre_commit_addon = "tetanus quick-greps on staged ADDED lines, additive AFTER the lane steps (theDAF power_of_ten_rust.py 7/1 quick mirror: no .unwrap() added in crates/ outside tests/ffi paths; no unsafe { added outside crates/*ffi* paths); deny with file:line"
 pre_push = "cargo xtask ci"
 ci = "cargo xtask ci"
@@ -299,6 +353,7 @@ controls = [
 "2026-12-15" = "W2 xtest wave: conformance harness crate (fixture matrix + goldens + shadow-diff + negative + boot + soak); xtask ci extended (deny, loom-compile, contract, policy, soak subcommand); repo living.toml created against program record 72de746"
 "2026-12-15T15:40Z" = "W3 ci-repair + hooks wave: CI-host failure fixed at the root (policy gate: host-aware path semantics — declared absolute paths that cannot resolve on the running host degrade to the listed non-fatal note class path-unresolvable-nonhost; tests rebuilt on tempdir synthetic records with zero dev-host literals); git hooks .githooks/{pre-commit,commit-msg,pre-push} wired via core.hooksPath: pre-commit runs cargo xtask ci --fast (the compilation prefix of the same seven-step gate: fmt-check + clippy verbatim + cargo check --workspace --all-targets) then additive tetanus quick-greps, commit-msg is the authorship gate (theSix trailer-key parity), pre-push runs the full cargo xtask ci; [contract.githooks] added to this record and machine-checked via include_str! + xtask tests"
 "2026-12-15T19:00Z" = "W4 security-scanning wave: SQLMap + Nuclei + OWASP ZAP (passive AND active) wired to run continuously in CI against the throwaway scan target; every finding normalized to mitred.findings/v1 (contract-only; mitred-scanners/ingest consume later). [scanning] table added below (append-only)."
+"perf/wave-1" = "W5 perf wave: bench battery (criterion stage benches under crates/query/benches from the fixture registry), e2e router bench + sealed-ceiling vehicle (plain bench in-workspace; sealed posture in the standalone excluded crates/api/benches-sealed crate — theDAF path deps 0.3.4 version-guarded + thesix =0.6.1 from crates.io stay OUT of the workspace lock), RSS dual-target sampler (Node :8066 / Rust release build, identical 56-shape load driver), and the rayon-boundary lint as ci gate slot 7 ([contract.rayon_boundary]; gate order seven→eight steps, required_gates + contract tests + AGENTS.md updated together)"
 
 [handover_log]
 next_agent_instructions = """
@@ -344,6 +399,7 @@ next_agent_instructions = """
 "2026-12-15T14:50Z" = "HYPERGRAPH-EMITTER wave delivered (data_movement.Hypergraph engine half): crates/schema emits mitred.interchange.v1 hypergraph interchanges — pure deterministic emitter emit_hypergraph(SchemaOverview+GovernanceMetadata) with the contract id scheme (col:/fld:/rel:/pol:/perm:/agent:), fan-out/fan-in/policy-coverage edge terminals, canonical ordering (input Vec order never leaks: relations/policies/permissions/agents sort internally), fail-closed fan bounds mirroring mitred.toml 12/10, local validator mirror (validate_hypergraph) implementing the mitred contract rules, NO-SECRETS envelope (structure+ids only: id-only governance input types + key-envelope/sentinel-absence test over a sensitive-shape snapshot); determinism golden tests/goldens/interchange/fixture-schema.v1.json (RS_WRITE_GOLDENS=1 re-record, byte-stable on the shadow_selftest fixture registry shape: 21 nodes / 19 edges); proptest (256 cases): arbitrary schema-shape mutations always emit contract-valid documents or refuse typed (fan-bound/duplicate classes) — never an invalid document; round-trip gate flag-gated (MITRED_VALIDATOR_BIN -> mitred report attack-surface consumes the emitted graph fail-closed; hermetic default local pre-checks, loud skip); crates/schema/CONTRACT.toml (5 invariants incl. version pin v1 + round-trip gate + no-secrets) machine-checked via include_str! test; mitred-side contract gaps recorded in crates/schema/CONTRACT.toml [mitred_feedback]: no exposure-analysis tactics/cwes provenance in the registry (surface_tags passthrough), no agent registry yet (caller-supplied), v1 edge=terminal-pairs (multi-terminal hyperedges decompose pairwise) — fed back to the interchange owners"
 "2026-12-15T15:20Z" = "MYSQL-RUNG conformance wave delivered: second dialect-ladder rung green — engine vs live-fork bytes on real MySQL 9.7.4 (runbook directus_dev_mysql @ 5101) = 56/56 byte-match (stack-strip-only normalization; fork on :8062 via DB_CLIENT=mysql, engine capture on :8063); Node-mysql goldens committed (crates/api/tests/goldens/mysql/matrix.json) + flag-gated in-process replay test (DIRECTUS_MYSQL_TEST=1, rerun-stable via TRUNCATE+explicit-ids counter rebuild — MySQL 8+ cannot lower InnoDB counters, information_schema.AUTO_INCREMENT is a stale estimate, SHOW CREATE TABLE is the exact display) + auth cross-boot mysql variant (char(36) identity resolution, now() session expiry, backtick identifiers); engine fixes per-crate: db (Db::MySql + decode_cell_mysql mirroring mysql2's text-parser casting table — TINYINT(1) 0/1 numbers, LONGLONG numbers NOT int8-as-string, NEWDECIMAL as decimal text via sqlx rust_decimal, JSON auto-parse, unsigned u64 arm), schema (mysql data-dictionary reader with fork-exact COLUMN_TYPE size-strip + tinyint(1)→boolean override, ORDER BY COLUMN_NAME — fork's alphabetical DD order verified equal, plan order not contractual across churn; dialect-aware meta quoting), auth (dialect quoting + mysql now() expiry), query (get-allowed-sort group[0] injection — MySQL 8.0.13+ removed implicit GROUP BY sort, pg rung matched by hash-order coincidence; create read-back explicit registry field order — SELECT * rides DDL order); dialect delta 10/56 two families (alphabetical field order 8, decimal-as-string 2) + MariaDB 12.3 rider note rows (48/56, order family flips to DDL-ordinal, engine tracks the fork identically on maria) documented in goldens/mysql/DIALECT_DELTA.md + [rung.mysql] CONTRACT row"
 "2026-12-16T00:30Z" = "TRACK-C M2-STAGE wiring delivered: the console is IN the live stack and the dual-driver e2e is real — (1) router seam: crates/api merges directus_web::router() via the scaffold's documented one-call hook, feature-gated (`console` default-ON = dev posture; --no-default-features = byte-identical API-only build; the console rides NO api auth middleware, mirroring the fork's Studio-outside-authed-router shape — anonymous health stays fork-gated, proven by the new crates/api/tests/console_seam.rs battery on the REAL router incl. parity-health SSR with loud transport degradation); main.rs defaults the console's consumer base to the process's own listen address when DIRECTUS_WEB_API_BASE is unset (TRACK_C.md §9; typed set_api_base_override — no env mutation, workspace bans unsafe). (2) asset seam: serve_dioxus_application mounts dioxus's static walk ONLY when DIOXUS_PUBLIC_PATH names a readable dir (declared-but-unreadable = loud warn, no walk, no panic); committed shell crates/web/public/index.html (lang/viewport/title — axe html-has-lang holds the document shell). (3) e2e for real: web-e2e --run boots a real api on dedicated :8058 (fixture identity = scan_target's, mirror-pinned), drives chromium 160.0.8195.19 + webkit 27.2 (playwright 1.66.0 pin) through the 3 committed scenarios sequentially; axe-core 4.14.1 injected per page runs the contract tag set under the BASELINE THRESHOLD policy (report all, fail only on violations tests/web/.a11y/baseline.json lacks — committed baseline EMPTY because the console was FIXED, not waived: target-size violations on console links got gate-compliant hit areas); a11y-finding engine-only rows recorded (chromium-only target-size on the auth submit button = engine business); login steps marked pending=M4 run for real (native form submits) and their unmet expectations are milestone-pending rows; LADYBIRD PRIMARY = driver-pending-acquisition (PATH/WEB_E2E_LADYBIRD_WEBDRIVER checked, not obtainable — next-acquisition documented, never faked); sudo-less webkit provisioning scripted (tests/web/provision-webkit-libs.sh: apt-download libavif closure + wrapper LD_LIBRARY_PATH forward). (4) CI: new .github/workflows/web-e2e.yml (dispatch + pull_request; boots and drives, uploads divergence matrix + a11y artifacts; security.yml untouched). Evidence: target/web-e2e/{divergence-matrix.md,a11y-report.md,run-summary.md} of the first real run; crates/web/tests/contract.rs machine-checks the tooling pins."
+"perf/wave-1" = "perf wave delivered (worktree perf/wave-1): (1) stage battery — criterion benches over the read pipeline (qs/params/selection/lower pg+sqlite/rowshape/gate) loading inputs from the crates/xtest fixture registry, deterministic seeds, runtime-bounded (3s/1s per bench); (2) E2E + sealed-ceiling vehicle — raw-hyper 56-shape load driver shared by benches/e2e (plain, workspace) and benches-sealed (standalone EXCLUDED crate: thesix =0.6.1 crates.io + daf-messaging/daf-crypto path pins into /home/mint/theDAF with version 0.3.4 guard — platform deps NEVER enter the workspace lock, the W3 host lesson), per-response-payload SealedEntry round-trips (tier = Keyring.seal_self→open; fabric adds SecureMessaging send→receive ML-DSA-87 verify-before-open) behind an in-bench-crate axum middleware (the shipped api carries no sealing code); (3) RSS sampler — target-agnostic /proc/<pid>/status harness in benches/rss_capture (pid by listening socket or --pid, fixed-interval samples + the same load driver in-process), Node fork :8066 boot per reference docs/PARITY_HARNESS.md runbook + Rust release build under identical shapes; artifacts committed under crates/api/benches/data; (4) rayon boundary — xtask lint-rayon (deterministic masked scan: async fn bodies, spawn_blocking closure interiors blessed, file:line findings, self-tested) wired as ci gate slot 7 (GATE_FULL seven→eight steps; policy stays last; planned doc slot recorded as the append point), loadgen dispatchers (percentiles_blocking/synth_variants) = first legal consumer with boundary-proving unit tests; [contract.rayon_boundary] + updated [contract.xtask].required_gates machine-checked by the xtest contract battery"
 
 [scanning]
 # ─ Security-scanning contract (W4 wave; docs/SECURITY_SCANNING.md is the prose
