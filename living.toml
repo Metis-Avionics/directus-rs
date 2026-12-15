@@ -256,6 +256,7 @@ next_agent_instructions = """
 """
 [handover_log.entries]
 "2026-12-15" = "W2 xtest wave dispatched (harness owner); M1 items engine wave in parallel worktree engine/m1-items (disjoint ownership)"
+"2026-12-15T14:00Z" = "ESCALATION: .github/workflows/ci.yml (outside xtest ownership) enumerates M0 steps explicitly — must adopt `cargo xtask ci` (or add contract/policy/loom-compile jobs) so CI mirrors the local 7-step gate; local gate is the source of truth until then"
 
 [session_log.entries]
 "2026-12-15T13:05Z" = "harness built: 36-fixture matrix (15 surfaces) derived from fork grammar + quirk ledger; 36 goldens captured against live fork :8060 after fresh bootstrap+seed; stack_dev_redaction verified (code stays last); negative suite 8/8 byte-parity vs goldens"

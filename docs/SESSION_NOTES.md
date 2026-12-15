@@ -92,9 +92,11 @@ ends without an entry here is unfinished.
   reproducibility claim in living.toml [domains.conformance.boot]).
 - Cache-touching wave: fold SEAL EVERY TIER wording into crates/cache seam docs
   (sealing is NOT optional; bench battery carries the cost once daf-six lands).
-- CI workflow mirror (.github/workflows/ci.yml) still invokes `cargo xtask ci`
-  from M0 — verify it inherits the new 7-step gate unchanged (it should: the
-  workflow calls the alias).
+- CI workflow mirror (.github/workflows/ci.yml) still enumerates M0-era steps
+  explicitly (fmt/clippy/test/deny) instead of invoking `cargo xtask ci` —
+  ESCALATION: it needs to swap to the alias (or add contract/policy/loom-compile
+  jobs) so CI mirrors the local 7-step gate exactly; ci.yml is outside the xtest
+  wave's file ownership, left untouched deliberately.
 
 **risks**
 - The goldens were captured with `NODE_ENV=development`; any reference upgrade
