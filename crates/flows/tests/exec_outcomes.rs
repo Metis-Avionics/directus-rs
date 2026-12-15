@@ -257,6 +257,7 @@ async fn keyed_object_rides_whole_as_the_argument() {
     let ctx = OperationContext {
         env: json!({ "MY_KEY": "my value" }),
         accountability: None,
+        flow_id: None,
     };
     let run = match run_builtin_flow(&engine, &flow, json!({ "greeting": "hi" }), &ctx)
         .await

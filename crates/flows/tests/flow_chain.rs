@@ -7,7 +7,7 @@ use directus_flows::engine::{
     BuiltinFlowEngine, FlowAudit, FlowDefinition, FlowRunResult, NullFlowAudit, OpStatus,
     OperationContext, OperationNode, flow_return, rejection_payload, run_builtin_flow, run_flow,
 };
-use directus_flows::ops::FORK_OPERATION_TYPES;
+use directus_flows::ops::VALVED_OPERATION_TYPES;
 use directus_flows::options::{apply_options_data, get};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -152,7 +152,7 @@ async fn unknown_op_types_route_unknown() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unported_ops_route_the_valve() {
     let engine = BuiltinFlowEngine::fork_default();
-    for op_type in FORK_OPERATION_TYPES.iter().filter(|t| **t != "exec") {
+    for op_type in VALVED_OPERATION_TYPES.iter() {
         let flow = simple_flow(
             "webhook",
             json!({}),
@@ -221,15 +221,17 @@ async fn audit_rode_the_fork_gates() {
             &self,
             _e: &directus_flows::engine::FlowRun,
             _c: &directus_flows::engine::OperationContext,
-        ) {
+        ) -> Result<(), directus_core::error::DirectusError> {
             *self.activity.lock().expect("m") += 1;
+            Ok(())
         }
         async fn record_revision(
             &self,
             _e: &directus_flows::engine::FlowRun,
             _c: &directus_flows::engine::OperationContext,
-        ) {
+        ) -> Result<(), directus_core::error::DirectusError> {
             *self.revision.lock().expect("m") += 1;
+            Ok(())
         }
     }
     let counter = Arc::new(Counter::default());
