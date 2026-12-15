@@ -1,0 +1,66 @@
+# CONTRACT.toml — machine-checked rules for crates/db (theSix contract-file habit).
+# Parsed by the include_str! test in src/lib.rs; drift fails `cargo test`, not a client.
+# Harness runbook oracle: /home/mint/directus/docs/PARITY_HARNESS.md.
+
+[crate]
+name = "directus-db"
+engine_dependency = "sqlx =0.9.1 (verified on crates.io: max stable, rust_version 1.94 <= toolchain 1.99; features runtime-tokio,tls-none,postgres,sqlite ONLY)"
+dialect_ladder_order = "postgres -> sqlite (PARITY_HARNESS.md section 5)"
+
+[[invariants]]
+id = "parameterized-only"
+rule = "Sql fragments carry user input exclusively through binds; identifiers/keywords are the only inline text and every inline path expression passes parse_json_path's allowlist (fork: fn/json/parse-function.ts injection guard)"
+checked_by = "unit tests: fragments_resolve_placeholders_per_dialect + json_path_rejection_reasons_are_fork_exact + array_index_detection_round_trips_decimal_form"
+
+[[invariants]]
+id = "transaction-scope-single-request"
+rule = "Write statements execute inside a single-request transaction scope mirroring knex.transaction: commit on success, rollback on error or uncommitted drop"
+checked_by = "unit test: dropped_transaction_scope_rolls_back"
+
+[[invariants]]
+id = "exact-pin-policy"
+rule = "sqlx is pinned '=' exact (0.9.1); no caret/tilde ranges (AGENTS.md section 1)"
+checked_by = "workspace Cargo.toml + crates.io verification recorded in docs/SESSION_NOTES.md"
+
+[[invariants]]
+id = "typed-fallback-not-unwrap"
+rule = "Engine errors surface as DbError variants; no panics unwrapped across the API boundary"
+checked_by = "negative-case unit tests over DbError::UnsupportedDialect / Configuration mapping"
+
+# ── Quirk ledger mirror (PARITY_HARNESS.md section 3 — 11 behaviors) ─────────
+[quirk_ledger]
+source = "/home/mint/directus/docs/PARITY_HARNESS.md#3-reborn-fork-behavioral-quirks-discovered-parity-relevant"
+count = 11
+
+[quirk_ledger.quirks.server_health_gated]
+shape = "FORBIDDEN anonymously; gates health behind permissions (upstream does not)"
+
+[quirk_ledger.quirks.server_ping_anonymous]
+shape = "pong 200, byte-exact first parity target"
+
+[quirk_ledger.quirks.meta_restricted]
+shape = "400 INVALID_QUERY unless meta in [total_count, filter_count] (fork: validate-query.ts meta Joi set)"
+
+[quirk_ledger.quirks.post_items_query_removed]
+shape = "404 ROUTE_NOT_FOUND — do NOT implement POST /items/:collection/query"
+
+[quirk_ledger.quirks.get_aggregate_crash]
+shape = "GET aggregate bracket shapes crash the fork's path extractor (extract-paths-from-query.ts fields is not iterable); port must reproduce byte-identical 500 INTERNAL_SERVER_ERROR for the captured shapes — DEFAULT harness decision: replicate byte-exact"
+
+[quirk_ledger.quirks.system_items_denied]
+shape = "directus_users via items route -> 403 FORBIDDEN for admin token (controller isSystemCollection gate, api/src/controllers/items.ts readHandler)"
+
+[quirk_ledger.quirks.bootstrap_env_only]
+shape = "admin creation only during fresh-install bootstrap via env (runbook-only)"
+
+[quirk_ledger.quirks.duplicate_id_field]
+shape = "explicit id field duplicates the auto PK (500 duplicate column) — fixtures never define id (fixture policy)"
+
+[quirk_ledger.quirks.m2m_through_filter_denied]
+shape = "?filter[tags.tag][_in]=... -> 403 for admin; relational filter path fails field-existence validation (validate-path-existence.ts)"
+
+[quirk_ledger.quirks.m2o_nested_reads]
+shape = "?fields=title,author.name resolves nested object — positive path for the query crate"
+
+[quirk_ledger.quirks.valve_exhaustion]
+shape = "NotImplemented is ladder control flow, never a client error; ladder exhaustion degrades loudly to 503 SERVICE_UNAVAILABLE (crates/router dispatch contract)"

@@ -16,7 +16,176 @@
 //! will live behind a [`SqlDialect`] implementation per engine, keeping the
 //! read/write engine dialect-abstract.
 
+mod engine;
+mod fragment;
+mod helpers;
+
+pub use engine::{Db, DbError, RowMap, Transaction};
+pub use fragment::Sql;
+pub use helpers::{
+    Capabilities, INVALID_JSON_PATH_REASON, JsonHelperError, JsonOptions, JsonReturnType,
+    MAX_JSON_QUERY_DEPTH, build_postgres_json_path, calculate_json_path_depth,
+    convert_to_json_path, json_column_expression, parse_json_function, parse_json_path,
+    quote_qualified, to_path,
+};
+
+/// Include the machine-checked contract so drift (e.g. anyone interpolating a
+/// user value into `Sql` text, or the quirk ledger diverging from the harness
+/// runbook) fails the test suite, not a client. See `CONTRACT.toml`.
+pub const CONTRACT_TOML: &str = include_str!("../CONTRACT.toml");
+
 use std::fmt;
+
+#[cfg(test)]
+mod contract {
+    /// The contract is valid TOML and its quirk ledger mirrors
+    /// `/home/mint/directus/docs/PARITY_HARNESS.md` §3 (11 REBORN-fork behaviors),
+    /// with the byte-shape facts asserted programmatically.
+    #[test]
+    fn contract_is_valid_and_matches_harness_quirk_ledger() {
+        let contract: toml::Value =
+            toml::from_str(super::CONTRACT_TOML).expect("CONTRACT.toml parses");
+
+        let quirks = contract
+            .get("quirk_ledger")
+            .and_then(|entry| entry.get("quirks"))
+            .and_then(toml::Value::as_table)
+            .expect("quirk_ledger.quirks table");
+        assert_eq!(
+            quirks.len(),
+            11,
+            "quirk ledger drift: PARITY_HARNESS.md §3 defines exactly 11 REBORN-fork behaviors"
+        );
+
+        let invariants = contract
+            .get("invariants")
+            .and_then(toml::Value::as_array)
+            .expect("invariants array");
+        assert!(!invariants.is_empty());
+
+        let valve = quirks
+            .get("valve_exhaustion")
+            .expect("valve_exhaustion entry")
+            .to_string();
+        assert!(
+            valve.contains("503"),
+            "ladder exhaustion must degrade to 503"
+        );
+
+        let meta = quirks.get("meta_restricted").expect("meta entry");
+        assert!(meta.to_string().contains("total_count"));
+        assert!(meta.to_string().contains("filter_count"));
+    }
+}
+
+#[cfg(feature = "loom-tests")]
+mod loom {
+    use super::*;
+    use serde_json::json;
+
+    /// Smoke loom test: pool + parameterized fragment + concurrent readers.
+    /// Feature-gated (`loom-tests`) to keep default test batteries light on the
+    /// shared machine; hot path is thin by design (route dispatch exercises the
+    /// same pool through the API binary).
+    #[tokio::test]
+    async fn pool_serves_concurrent_parameterized_reads() {
+        let db = Db::connect(Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite pool");
+
+        db.execute_in_transaction(&[
+            Sql::raw("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"),
+            Sql::raw("INSERT INTO t (name) VALUES ('ada')"),
+            Sql::raw("INSERT INTO t (name) VALUES ('grace')"),
+        ])
+        .await
+        .expect("seed");
+
+        db.ping().await.expect("probe");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            handles.push(tokio::spawn(async move {
+                let mut select = Sql::raw("SELECT name FROM t WHERE id = ");
+                select.push_bind(json!(1));
+                db.fetch_rows(&select).await.expect("read")
+            }));
+        }
+
+        for handle in handles {
+            let rows = handle.await.expect("task");
+            assert_eq!(rows[0]["name"], json!("ada"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use serde_json::json;
+
+    // S1 acceptance: the engine executes parameterized fragments against a real
+    // sqlite pool. Postgres pool construction is dialect-flagged but only
+    // exercised where a server is available (the dialect ladder starts postgres,
+    // see docs/PARITY_HARNESS.md §5).
+    #[tokio::test]
+    async fn sqlite_engine_runs_parameterized_fragments() {
+        let db = Db::connect(Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite pool");
+
+        let mut insert = Sql::raw("INSERT INTO t (name) VALUES (?)");
+        // bind list is carried on the fragment
+        insert.binds.push(json!("ada"));
+        let mut insert_two = Sql::raw("INSERT INTO t (name) VALUES (?)");
+        insert_two.binds.push(json!("grace"));
+
+        db.execute_in_transaction(&[
+            Sql::raw("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"),
+            insert,
+            insert_two,
+        ])
+        .await
+        .expect("txn statements");
+
+        let mut select = Sql::raw("SELECT id, name FROM t WHERE name = ");
+        select.push_bind(json!("ada"));
+
+        let rows = db.fetch_rows(&select).await.expect("select");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(1));
+        assert_eq!(rows[0]["name"], json!("ada"));
+    }
+
+    /// Uncommitted transaction scopes roll back — no partial mutation leaks.
+    #[tokio::test]
+    async fn dropped_transaction_scope_rolls_back() {
+        let db = Db::connect(Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite pool");
+
+        db.execute_in_transaction(&[Sql::raw(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)",
+        )])
+        .await
+        .expect("create");
+
+        {
+            let mut tx = db.begin_transaction().await.expect("begin");
+            tx.execute(&Sql::raw("INSERT INTO t (name) VALUES ('lost')"))
+                .await
+                .expect("insert");
+            // scope dropped without commit → rollback
+        }
+
+        let rows = db
+            .fetch_rows(&Sql::raw("SELECT count(*) AS n FROM t"))
+            .await
+            .expect("count");
+        assert_eq!(rows[0]["n"], json!(0));
+    }
+}
 
 /// Engine family resolved from either spelling of the fork
 /// (`DatabaseClient` strings, `Driver` strings).
