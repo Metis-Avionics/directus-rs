@@ -19,7 +19,7 @@ All paths are fork paths unless prefixed `crates/` (ours).
 | `api/src/deployment/drivers/vercel.ts` | 450 | `VercelDriver` (raw REST to `https://api.vercel.com`, Bearer auth, pLimit(5), 429-retry max 3, HMAC-SHA1 webhooks) | `crates/deploy/src/vercel.rs` |
 | `api/src/deployment/drivers/netlify.test.ts` | 789 | Vitest parity battery (mocked SDK/WS) | `crates/deploy/tests/netlify_parity.rs` + `/tests/golden/` |
 | `api/src/deployment/drivers/vercel.test.ts` | 575 | Vitest parity battery (mocked axios) | `crates/deploy/tests/vercel_parity.rs` + `/tests/golden/` |
-| `api/src/deployment.test.ts` | 50 | Registry parity battery | `crates/deploy/tests/registry_parity.rs` |
+| `api/src/deployment.test.ts` | 50 | Registry parity battery | `crates/deploy/tests/vercel_parity.rs` (`registry_*` fns + `tests/golden/registry.json`) |
 
 Driver-stack source under port: **1,448 LOC** (1,489 with the `@netlify/api`-derived wire
 shapes documented in §3). Full subsystem incl. API-layer glue: 4,137 LOC (tests included).

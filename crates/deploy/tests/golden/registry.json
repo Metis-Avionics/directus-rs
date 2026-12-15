@@ -1,0 +1,45 @@
+{
+  "//": "Golden transcribed from the fork's registry battery: api/src/deployment.test.ts + the status-mapping tables (it.each cases).",
+  "registry": {
+    "//": "deployment.test.ts:33-49 — unsupported provider message verbatim; supported list contains exactly vercel and netlify",
+    "unsupported_provider": "unsupported",
+    "unsupported_message": "Deployment driver \"unsupported\" is not supported",
+    "supported": ["vercel", "netlify"],
+    "//": "registry map insertion order (deployment.ts:21-22): vercel first",
+    "supported_order": ["vercel", "netlify"]
+  },
+  "registry_instances": {
+    "//": "deployment.test.ts:11-31 — vercel+team_id / netlify+account_slug constructions",
+    "vercel": { "credentials": { "access_token": "my-token" }, "options": { "team_id": "team-123" } },
+    "netlify": { "credentials": { "access_token": "my-token" }, "options": { "account_slug": "account-123" } }
+  },
+  "netlify_status_map": {
+    "//": "netlify.test.ts:104-126 — it.each cases; everything outside ready/error/canceled maps building",
+    "cases": [
+      ["ready", "ready"],
+      ["error", "error"],
+      ["canceled", "canceled"],
+      ["building", "building"],
+      ["enqueued", "building"],
+      ["processing", "building"],
+      ["preparing", "building"],
+      ["new", "building"],
+      ["uploaded", "building"],
+      [null, "building"]
+    ]
+  },
+  "vercel_status_map": {
+    "//": "vercel.test.ts:438-458 — it.each cases; everything outside ready/error/canceled/building maps building",
+    "cases": [
+      ["BUILDING", "building"],
+      ["ERROR", "error"],
+      ["CANCELED", "canceled"],
+      ["READY", "ready"],
+      ["QUEUED", "building"],
+      ["INITIALIZING", "building"],
+      ["ANALYZING", "building"],
+      ["DEPLOYING", "building"],
+      [null, "building"]
+    ]
+  }
+}

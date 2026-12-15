@@ -1,0 +1,58 @@
+[package]
+name = "directus-deploy"
+description = "Deployment driver parity lane: the fork's Netlify/Vercel deployment driver stack mirrored — plan/execute/rollback seams, dry-run by default, loud idempotency receipts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Async trait surface for the DeployDriver seam (workspace exact pin =0.1.92;
+# the same convention crates/ext-host already rides).
+async-trait = { workspace = true }
+
+# Fork error taxonomy mirror: InvalidCredentialsError / ServiceUnavailableError /
+# HitRateLimitError live in the core taxonomy (crates/core/src/error.rs); the
+# deploy lane maps its explicit enum onto them via `to_core()` (no blanket From:
+# non-taxonomy variants have no honest core representation).
+directus-core = { workspace = true }
+
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+# Crypto surface, all verified against crates.io at stage time; exact pins per
+# AGENTS.md §1. Every row was already resolved in Cargo.lock by another member
+# before the deploy lane declared it (the lock file is the verification
+# artifact), except hmac/sha1 which come from the RustCrypto suite already in
+# the lock via argon2's password-hash lineage digest stack.
+# Vercel webhook verification is `createHmac('sha1', secret).update(body)` hex
+# (fork api/src/deployment/drivers/vercel.ts:419) — SHA-1 is the provider's
+# contract, not a choice.
+hmac = { workspace = true }
+sha1 = { workspace = true }
+# Netlify webhook secret is `randomBytes(32).toString('hex')` (fork
+# api/src/deployment/drivers/netlify.ts:391) — hex encode + 32 secure bytes:
+hex = { workspace = true }
+getrandom = { workspace = true }
+# Timing-safe webhook verification (fork timingSafeEqual in both drivers):
+subtle = { workspace = true }
+# RFC 3339 parsing for Netlify's ISO timestamps (fork `new Date('2024-…Z')`).
+# Vercel carries epoch millis; serde of `Ms` is the integral form (§ dev D8).
+time = { workspace = true }
+# Concurrency seam for the fork's pLimit(5) (vercel.ts:102) — Semaphore rides
+# the tokio workspace pin with the `sync` feature added for this lane.
+tokio = { workspace = true }
+
+[dev-dependencies]
+# #[tokio::test] batteries ride the workspace pin (macros + rt).
+tokio = { workspace = true }
+# CONTRACT.toml is parsed at test time (compile-time-embedded bytes) to pin
+# the machine-checked rows; the workspace `toml` pin (parse + serde) is the
+# one authority.
+toml = { workspace = true }
+
+[lints]
+workspace = true

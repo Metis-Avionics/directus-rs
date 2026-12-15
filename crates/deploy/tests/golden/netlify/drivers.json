@@ -1,0 +1,210 @@
+{
+  "//": "Golden pairs (mock → expected) transcribed from the fork's vitest battery: api/src/deployment/drivers/netlify.test.ts. Timestamps are epoch millis (the fork's Date-object expectations, compared by time value); Netlify's own ISO strings stay ISO inside `mock` bodies.",
+  "auth": {
+    "//": "netlify.test.ts:36-71 — Bearer token rides every SDK call; account_slug routes to /{slug}/sites with per_page=100",
+    "access_token": "test-token",
+    "with_account_slug": {
+      "account_slug": "account-123",
+      "expected_url_contains": ["account-123/sites", "account_slug=account-123", "per_page=100"]
+    }
+  },
+  "error_handling": {
+    "//": "netlify.test.ts:73-101 — 401/403 → InvalidCredentials, other ≥400 → ServiceUnavailable, non-HTTP rethrown (as Transport → documented 503 mapping)",
+    "status_401": "invalid_credentials",
+    "status_403": "invalid_credentials",
+    "status_500": "service_unavailable",
+    "non_http": "transport"
+  },
+  "test_connection": {
+    "//": "netlify.test.ts:37-43,129-135 — GET /sites?per_page=1 (fork calls listSites({per_page: 1}); no page key)",
+    "expected_url": "https://api.netlify.com/api/v1/sites?per_page=1"
+  },
+  "list_projects": [
+    {
+      "//": "netlify.test.ts:137-163 — custom_domain wins over url; deployable from build_settings pair",
+      "mock": [
+        {
+          "id": "site-1",
+          "name": "My Site",
+          "url": "https://mysite.netlify.app",
+          "custom_domain": "mysite.com",
+          "build_settings": { "provider": "github", "repo_url": "https://github.com/user/repo" },
+          "created_at": "2024-01-01T00:00:00Z",
+          "updated_at": "2024-01-02T00:00:00Z"
+        }
+      ],
+      "expected": [
+        {
+          "id": "site-1",
+          "name": "My Site",
+          "url": "https://mysite.com",
+          "deployable": true,
+          "created_at": "2024-01-01T00:00:00Z",
+          "updated_at": "2024-01-02T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "//": "netlify.test.ts:206-222 — sites without git source are not deployable (url preserved from ssl fallback chain: url field here)",
+      "mock": [
+        {
+          "id": "site-1",
+          "name": "Manual Site",
+          "url": "https://site.netlify.app",
+          "created_at": "2024-01-01T00:00:00Z",
+          "updated_at": "2024-01-02T00:00:00Z"
+        }
+      ],
+      "expected": [
+        {
+          "id": "site-1",
+          "name": "Manual Site",
+          "url": "https://site.netlify.app",
+          "deployable": false,
+          "created_at": "2024-01-01T00:00:00Z",
+          "updated_at": "2024-01-02T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "//": "netlify.test.ts:165-204 — paginate when a page is exactly perPage; stop on the empty page (exact multiple)",
+      "full_page_count": 100,
+      "second_page": [
+        {
+          "id": "site-100",
+          "name": "Site 100",
+          "build_settings": { "provider": "github", "repo_url": "https://github.com/user/repo" }
+        }
+      ],
+      "expected_total": 101,
+      "expected_request_count": 2,
+      "expected_queries": ["per_page=100&page=1", "per_page=100&page=2"]
+    }
+  ],
+  "get_project": {
+    "//": "netlify.test.ts:225-261 — published_deploy → latest_deployment; ssl_url fallback; created/updated",
+    "mock": {
+      "id": "site-1",
+      "name": "My Site",
+      "ssl_url": "https://mysite.netlify.app",
+      "build_settings": { "provider": "github", "repo_url": "https://github.com/user/repo" },
+      "published_deploy": {
+        "id": "deploy-1",
+        "state": "ready",
+        "created_at": "2024-01-01T00:00:00Z",
+        "published_at": "2024-01-01T00:05:00Z"
+      },
+      "created_at": "2024-01-01T00:00:00Z",
+      "updated_at": "2024-01-02T00:00:00Z"
+    },
+    "expected": {
+      "id": "site-1",
+      "name": "My Site",
+      "url": "https://mysite.netlify.app",
+      "deployable": true,
+      "created_at": "2024-01-01T00:00:00Z",
+      "updated_at": "2024-01-02T00:00:00Z",
+      "latest_deployment": {
+        "status": "ready",
+        "created_at": "2024-01-01T00:00:00Z",
+        "finished_at": "2024-01-01T00:05:00Z"
+      }
+    }
+  },
+  "list_deployments": {
+    "//": "netlify.test.ts:263-316 — mapped deployments (ssl_url and deploy_ssl_url precedence) + error_message carried",
+    "mock": [
+      {
+        "id": "deploy-1",
+        "site_id": "site-1",
+        "state": "ready",
+        "ssl_url": "https://deploy-1.netlify.app",
+        "created_at": "2024-01-01T00:00:00Z",
+        "published_at": "2024-01-01T00:05:00Z"
+      },
+      {
+        "id": "deploy-2",
+        "site_id": "site-1",
+        "state": "building",
+        "deploy_ssl_url": "https://deploy-2.netlify.app",
+        "created_at": "2024-01-02T00:00:00Z"
+      }
+    ],
+    "expected": [
+      {
+        "id": "deploy-1",
+        "project_id": "site-1",
+        "status": "ready",
+        "url": "https://deploy-1.netlify.app",
+        "created_at": "2024-01-01T00:00:00Z",
+        "finished_at": "2024-01-01T00:05:00Z"
+      },
+      {
+        "id": "deploy-2",
+        "project_id": "site-1",
+        "status": "building",
+        "url": "https://deploy-2.netlify.app",
+        "created_at": "2024-01-02T00:00:00Z"
+      }
+    ],
+    "error_case": {
+      "mock": [
+        {
+          "id": "deploy-1",
+          "site_id": "site-1",
+          "state": "error",
+          "created_at": "2024-01-01T00:00:00Z",
+          "error_message": "Build failed: Command exited with code 1"
+        }
+      ],
+      "expected_error_message": "Build failed: Command exited with code 1"
+    }
+  },
+  "trigger": {
+    "//": "netlify.test.ts:344-401 — createSiteBuild (Build shape) then getDeploy for the state; clear_cache always present",
+    "build_mock": {
+      "id": "build-1",
+      "deploy_id": "deploy-new",
+      "sha": null,
+      "done": false,
+      "error": null,
+      "created_at": "2024-01-03T00:00:00Z",
+      "deploy_state": "building"
+    },
+    "deploy_mock": {
+      "id": "deploy-new",
+      "site_id": "site-1",
+      "state": "building",
+      "created_at": "2024-01-03T00:00:00Z"
+    },
+    "expected": {
+      "deployment_id": "deploy-new",
+      "status": "building",
+      "created_at": "2024-01-03T00:00:00Z"
+    },
+    "clear_cache_expected_query": "clear_cache=true",
+    "implicit_clear_cache_expected_query": "clear_cache=false"
+  },
+  "cancel": {
+    "//": "netlify.test.ts:404-441 — cancel endpoint; finished fallback; building failure",
+    "expected_url_contains": ["/deploys/deploy-1/cancel"]
+  },
+  "register_webhook": {
+    "//": "netlify.test.ts:638-691 — 4 events × N sites; secret is 64 hex chars; URL carries ?token=; stale hooks deleted before creation",
+    "webhook_url": "https://example.com/webhooks/netlify",
+    "sites": ["site_1", "site_2"],
+    "events": ["deploy_created", "deploy_building", "deploy_failed", "deploy_succeeded"],
+    "expected_hook_count": 8,
+    "expected_secret_len": 64,
+    "expected_body_shape": { "type": "url", "event": "<event>", "data": { "url": "<webhookUrl>?token=<secret>" } },
+    "cleanup_stale": {
+      "stale_hook": { "id": "old_hook_1", "data": { "url": "https://example.com/webhooks/netlify?token=old" } },
+      "expected_deleted_before_create": true,
+      "expected_creates": 4
+    }
+  },
+  "unregister_webhook": {
+    "//": "netlify.test.ts:693-713 — each id deleted; individual failures swallowed",
+    "ids": ["hook_1", "hook_2", "hook_3"]
+  }
+}

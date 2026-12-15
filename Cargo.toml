@@ -16,6 +16,7 @@ members = [
     "crates/flows",
     "crates/xtest",
     "crates/web",
+    "crates/deploy",
     "crates/mcp",
     "tests/web/e2e",
     "xtask",
@@ -51,12 +52,21 @@ directus-agents = { path = "crates/agents", version = "0.1.0" }
 directus-router = { path = "crates/router", version = "0.1.0" }
 directus-flows = { path = "crates/flows", version = "0.1.0" }
 directus-web = { path = "crates/web", version = "0.1.0" }
+# Deployment driver parity lane: the fork's Netlify/Vercel deployment driver
+# stack (api/src/deployment* + packages/types/deployment.ts) mirrored with
+# plan/execute/rollback seams, dry-run-by-default, loud idempotency receipts.
+# Surface record: docs/deploy-port-surface.md.
+directus-deploy = { path = "crates/deploy", version = "0.1.0" }
 directus-testkit = { path = "testkit", version = "0.1.0" }
 directus-xtest = { path = "crates/xtest", version = "0.1.0" }
 directus-mcp = { path = "crates/mcp", version = "0.1.0" }
 
 # ── external, exact pins (convention: see AGENTS.md) ─────────────
-tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time"] }
+# ── concurrency for the deploy lane (crates/deploy) ─────────────────
+# `sync` carries the Semaphore that mirrors the fork's pLimit(5) in the
+# Vercel driver (api/src/deployment/drivers/vercel.ts:102). Feature unions are
+# additive for every consumer; the other features stay untouched.
+tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 axum = { version = "=0.8.9", features = ["macros"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 # preserve_order keeps JSON object insertion order, which the wire parity work
@@ -183,6 +193,28 @@ pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["h
 # axum 0.8.9 (=1.6.0); pinned explicitly so the mcp crate declares the types
 # it uses by name.
 http = "=1.6.0"
+
+# ── deploy lane crypto + encoding (crates/deploy) ──────────────────────────
+# HMAC-SHA1 for the Vercel webhook signature: the provider's contract is
+# SHA-1, not a choice (`createHmac('sha1', webhookSecret)` — fork
+# api/src/deployment/drivers/vercel.ts:419). RustCrypto suite, verified
+# against crates.io at stage time; hmac 0.12.1 was already resolved in
+# Cargo.lock via the argon2/password-hash digest lineage, so the lock does
+# not move for the digest stack.
+hmac = { version = "=0.12.1", default-features = false }
+sha1 = { version = "=0.10.7", default-features = false }
+# Netlify webhook secret: `randomBytes(32).toString('hex')` (fork
+# netlify.ts:391) — hex 0.4.3 + getrandom 0.2.17 (both already in the lock).
+hex = { version = "=0.4.3" }
+getrandom = { version = "=0.2.17" }
+# Timing-safe verification for both webhook schemes (fork timingSafeEqual).
+subtle = { version = "=2.6.1", default-features = false }
+# RFC 3339 READ of Netlify's ISO timestamp bodies (fork `new Date('…Z')`).
+# Verified against crates.io at stage time (max stable 0.3.55, already
+# resolved in the lock); `parsing` only — the ISO wire form of public types
+# stays an api-layer concern (deviation D8: serde rides the integral form,
+# the fork's vitest Date-equality units).
+time = { version = "=0.3.55", default-features = false, features = ["std", "parsing"] }
 
 # ── theDAF-internal thesix member → the pinned theSix source ──────
 # The six-tier cache authority on the theDAF 0.3.4 line is still resolved

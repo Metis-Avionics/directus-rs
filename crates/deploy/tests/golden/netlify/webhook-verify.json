@@ -1,0 +1,44 @@
+{
+  "//": "Golden transcribed from the fork's vitest webhook battery: api/src/deployment/drivers/netlify.test.ts:715-789. Verification is the URL-token scheme: header x-webhook-token must equal the stored secret (timing-safe); body state maps through mapStatus then STATE_TO_EVENT — building→deployment.created/building, ready→deployment.succeeded/ready, error→deployment.error/error; NOTE the pinned quirk (netlify.test.ts:765-773): state 'canceled' maps to the 'canceled' STATUS which has no STATE_TO_EVENT row → null.",
+  "secret": "test-webhook-secret",
+  "payload": {
+    "id": "deploy_abc",
+    "site_id": "site_xyz",
+    "state": "ready",
+    "ssl_url": "https://my-site.netlify.app",
+    "context": "production",
+    "created_at": "2024-06-01T12:00:00Z",
+    "branch": "main"
+  },
+  "cases": [
+    {
+      "//": "verify valid token and parse ready deploy (netlify.test.ts:730-745)",
+      "state": "ready",
+      "expected": {
+        "type": "deployment.succeeded",
+        "provider": "netlify",
+        "project_external_id": "site_xyz",
+        "deployment_external_id": "deploy_abc",
+        "status": "ready",
+        "url": "https://my-site.netlify.app",
+        "target": "production",
+        "timestamp": "2024-06-01T12:00:00Z"
+      }
+    },
+    {
+      "//": "state → type/status triples (netlify.test.ts:775-787)",
+      "state": "building",
+      "expected_type": "deployment.created",
+      "expected_status": "building"
+    },
+    { "state": "error", "expected_type": "deployment.error", "expected_status": "error" },
+    {
+      "//": "canceled → null (pinned quirk, netlify.test.ts:765-773)",
+      "state": "canceled"
+    },
+    {
+      "//": "missing token header → null (netlify.test.ts:747-754); wrong token → null (756-763)",
+      "state": "ready"
+    }
+  ]
+}

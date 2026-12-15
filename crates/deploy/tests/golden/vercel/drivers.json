@@ -1,0 +1,189 @@
+{
+  "//": "Golden pairs (mock → expected) transcribed from the fork's vitest battery: api/src/deployment/drivers/vercel.test.ts. Timestamps are epoch millis — the fork's Date-object expectations compared by time value; `Ms` serializes to the same integer.",
+  "auth": {
+    "//": "vercel.test.ts:36-58 — Bearer header + teamId scope param",
+    "access_token": "test-token",
+    "expected_authorization": "Bearer test-token",
+    "with_team": {
+      "team_id": "team-123",
+      "expected_url_contains": ["teamId=team-123"]
+    }
+  },
+  "test_connection": {
+    "//": "vercel.test.ts:104-114 — GET /v9/projects limit=1",
+    "expected_url_contains": ["/v9/projects", "limit=1"]
+  },
+  "list_projects": [
+    {
+      "//": "vercel.test.ts:116-136 — mapped projects",
+      "mock": {
+        "projects": [
+          { "id": "proj-1", "name": "My App", "framework": "nextjs", "link": { "type": "github" } },
+          { "id": "proj-2", "name": "Static Site" }
+        ]
+      },
+      "expected": [
+        { "id": "proj-1", "name": "My App", "framework": "nextjs", "deployable": true },
+        { "id": "proj-2", "name": "Static Site", "deployable": false }
+      ]
+    },
+    {
+      "//": "vercel.test.ts:145-165 — pagination.next → until cursor",
+      "mock_pages": [
+        {
+          "projects": [{ "id": "proj-1", "name": "App 1", "link": { "type": "github" } }],
+          "pagination": { "next": 1700000000000 }
+        },
+        {
+          "projects": [{ "id": "proj-2", "name": "App 2" }]
+        }
+      ],
+      "expected": [
+        { "id": "proj-1", "name": "App 1", "deployable": true },
+        { "id": "proj-2", "name": "App 2", "deployable": false }
+      ],
+      "expected_request_count": 2
+    }
+  ],
+  "get_project": {
+    "//": "vercel.test.ts:168-219 — project with production details + minimal project",
+    "mock": {
+      "id": "proj-1",
+      "name": "My App",
+      "framework": "nextjs",
+      "link": { "type": "github" },
+      "targets": {
+        "production": {
+          "alias": ["my-app.vercel.app"],
+          "readyState": "READY",
+          "createdAt": 1700000000000,
+          "readyAt": 1700000060000
+        }
+      },
+      "createdAt": 1690000000000,
+      "updatedAt": 1700000000000
+    },
+    "expected": {
+      "id": "proj-1",
+      "name": "My App",
+      "framework": "nextjs",
+      "deployable": true,
+      "url": "https://my-app.vercel.app",
+      "latest_deployment": {
+        "status": "ready",
+        "created_at": 1700000000000,
+        "finished_at": 1700000060000
+      },
+      "created_at": 1690000000000,
+      "updated_at": 1700000000000
+    },
+    "minimal_mock": { "id": "proj-2", "name": "Basic" },
+    "minimal_expected": { "id": "proj-2", "name": "Basic", "deployable": false }
+  },
+  "list_deployments": {
+    "//": "vercel.test.ts:221-267 — mapped deployments",
+    "mock": {
+      "deployments": [
+        {
+          "uid": "dpl-1",
+          "id": "dpl-1",
+          "projectId": "proj-1",
+          "state": "READY",
+          "url": "my-app-abc123.vercel.app",
+          "createdAt": 1700000000000,
+          "ready": 1700000060000
+        },
+        {
+          "uid": "dpl-2",
+          "id": "dpl-2",
+          "projectId": "proj-1",
+          "state": "BUILDING",
+          "createdAt": 1700001000000
+        }
+      ]
+    },
+    "expected": [
+      {
+        "id": "dpl-1",
+        "project_id": "proj-1",
+        "status": "ready",
+        "url": "https://my-app-abc123.vercel.app",
+        "created_at": 1700000000000,
+        "finished_at": 1700000060000
+      },
+      {
+        "id": "dpl-2",
+        "project_id": "proj-1",
+        "status": "building",
+        "created_at": 1700001000000
+      }
+    ]
+  },
+  "get_deployment": {
+    "//": "vercel.test.ts:269-304 — details + state fallback",
+    "mock": {
+      "id": "dpl-1",
+      "projectId": "proj-1",
+      "status": "READY",
+      "url": "my-app-abc123.vercel.app",
+      "createdAt": 1700000000000,
+      "ready": 1700000060000
+    },
+    "expected": {
+      "id": "dpl-1",
+      "project_id": "proj-1",
+      "status": "ready",
+      "url": "https://my-app-abc123.vercel.app",
+      "created_at": 1700000000000,
+      "finished_at": 1700000060000
+    },
+    "state_fallback_mock": { "id": "dpl-1", "state": "BUILDING", "createdAt": 1700000000000 },
+    "state_fallback_status": "building"
+  },
+  "trigger": {
+    "//": "vercel.test.ts:306-368 — fetch project then POST; body shape",
+    "project_mock": {
+      "id": "proj-1",
+      "name": "My App",
+      "link": { "type": "github", "productionBranch": "main", "repoId": "repo-123" }
+    },
+    "deploy_mock": {
+      "id": "dpl-new",
+      "status": "BUILDING",
+      "url": "my-app-new.vercel.app",
+      "createdAt": 1700000000000
+    },
+    "expected": {
+      "deployment_id": "dpl-new",
+      "status": "building",
+      "url": "https://my-app-new.vercel.app",
+      "created_at": 1700000000000
+    },
+    "expected_body": {
+      "name": "My App",
+      "project": "proj-1",
+      "target": "production",
+      "gitSource": { "type": "github", "ref": "main", "repoId": "repo-123" }
+    },
+    "preview_case": { "//": "vercel.test.ts:347-356 — target must be absent", "preview": true },
+    "clear_cache_case": { "//": "vercel.test.ts:358-367 — forceNew=1 in URL", "url_contains": "forceNew=1" }
+  },
+  "cancel": {
+    "//": "vercel.test.ts:370-403 — PATCH endpoint; finished fallback; building failure",
+    "expected_url_contains": ["/v12/deployments/dpl-1/cancel"]
+  },
+  "logs": {
+    "//": "vercel.test.ts:405-436 — filtered and mapped logs; since as ms",
+    "mock": [
+      { "type": "stdout", "created": 1700000000000, "text": "Building..." },
+      { "type": "stderr", "created": 1700000001000, "text": "Warning: dep deprecated" },
+      { "type": "command", "created": 1700000002000, "payload": { "text": "npm run build" } },
+      { "type": "delimiter", "created": 1700000003000 }
+    ],
+    "expected": [
+      { "timestamp": 1700000000000, "type": "stdout", "message": "Building..." },
+      { "timestamp": 1700000001000, "type": "stderr", "message": "Warning: dep deprecated" },
+      { "timestamp": 1700000002000, "type": "info", "message": "npm run build" }
+    ]
+  }
+}

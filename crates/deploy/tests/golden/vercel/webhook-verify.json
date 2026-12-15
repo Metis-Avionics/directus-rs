@@ -1,0 +1,46 @@
+{
+  "//": "Golden transcribed from the fork's vitest webhook battery: api/src/deployment/drivers/vercel.test.ts:494-573. `raw` is the byte-exact JSON.stringify(payload) the fork signs; `signature` = HMAC-SHA1(secret, raw) hex, precomputed under Node and verified recomputed under Rust (both directions pinned). secret = 'test-webhook-secret'.",
+  "secret": "test-webhook-secret",
+  "cases": [
+    {
+      "type": "deployment.succeeded",
+      "raw": "{\"type\":\"deployment.succeeded\",\"id\":\"evt_123\",\"createdAt\":1700000000000,\"payload\":{\"deployment\":{\"id\":\"dpl_abc\",\"url\":\"my-app-abc.vercel.app\",\"name\":\"my-app\"},\"project\":{\"id\":\"prj_xyz\"},\"target\":\"production\"}}",
+      "signature": "5e3d34e829c0858afa95002dc8e9ea6402429338",
+      "expected": {
+        "type": "deployment.succeeded",
+        "provider": "vercel",
+        "project_external_id": "prj_xyz",
+        "deployment_external_id": "dpl_abc",
+        "status": "ready",
+        "url": "https://my-app-abc.vercel.app",
+        "target": "production",
+        "timestamp": 1700000000000
+      }
+    },
+    {
+      "//": "event type → status triples (vercel.test.ts:560-573)",
+      "type": "deployment.created",
+      "raw": "{\"type\":\"deployment.created\",\"id\":\"evt_123\",\"createdAt\":1700000000000,\"payload\":{\"deployment\":{\"id\":\"dpl_abc\",\"url\":\"my-app-abc.vercel.app\",\"name\":\"my-app\"},\"project\":{\"id\":\"prj_xyz\"},\"target\":\"production\"}}",
+      "signature": "c2b6c9eeba387382ccc917d33293090b85672eb8",
+      "expected_status": "building"
+    },
+    {
+      "type": "deployment.error",
+      "raw": "{\"type\":\"deployment.error\",\"id\":\"evt_123\",\"createdAt\":1700000000000,\"payload\":{\"deployment\":{\"id\":\"dpl_abc\",\"url\":\"my-app-abc.vercel.app\",\"name\":\"my-app\"},\"project\":{\"id\":\"prj_xyz\"},\"target\":\"production\"}}",
+      "signature": "c3d476ec161f2d9eb267b6e000d7cb9e07b33141",
+      "expected_status": "error"
+    },
+    {
+      "type": "deployment.canceled",
+      "raw": "{\"type\":\"deployment.canceled\",\"id\":\"evt_123\",\"createdAt\":1700000000000,\"payload\":{\"deployment\":{\"id\":\"dpl_abc\",\"url\":\"my-app-abc.vercel.app\",\"name\":\"my-app\"},\"project\":{\"id\":\"prj_xyz\"},\"target\":\"production\"}}",
+      "signature": "d2f823e8e1bd4d7bb4cfbe016216e390da7d3781",
+      "expected_status": "canceled"
+    },
+    {
+      "//": "unsupported event type → null (vercel.test.ts:550-558)",
+      "type": "project.created",
+      "raw": "{\"type\":\"project.created\",\"id\":\"evt_123\",\"createdAt\":1700000000000,\"payload\":{\"deployment\":{\"id\":\"dpl_abc\",\"url\":\"my-app-abc.vercel.app\",\"name\":\"my-app\"},\"project\":{\"id\":\"prj_xyz\"},\"target\":\"production\"}}",
+      "signature": "ef74621c11a1fbfac0b3ff9f25bcb498bc8d4510"
+    }
+  ]
+}

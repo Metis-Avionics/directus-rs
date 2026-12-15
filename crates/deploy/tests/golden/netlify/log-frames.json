@@ -1,0 +1,54 @@
+{
+  "//": "Golden transcribed from the fork's vitest WS battery: api/src/deployment/drivers/netlify.test.ts:443-636. The socketeer protocol state machine: frames {ts, type, message}; \\r removed first, then ANSI /[\u001b][0-9;]*m/g; report frames classify stderr iff the CLEAN message contains 'Failing build' (netlify.ts:356-360), else info; other frames stdout; report completes the build (netlify.ts:368-373); the since filter is INCLUSIVE (netlify.test.ts:585-635).",
+  "open_payload": {
+    "//": "netlify.test.ts:481-483 — sent on open, key order fixed",
+    "deploy_id": "deploy-1",
+    "access_token": "test-token",
+    "expected": "{\"deploy_id\":\"deploy-1\",\"access_token\":\"test-token\"}"
+  },
+  "completed_build": {
+    "//": "netlify.test.ts:471-535 — all logs for a completed build (report closes; logs still fetchable)",
+    "frames": [
+      { "ts": "2024-01-01T00:00:00Z", "type": "stdout", "message": "\u001b[32mBuilding project...\u001b[0m\r\n" },
+      { "ts": "2024-01-01T00:00:05Z", "type": "stdout", "message": "Compiling files..." },
+      { "ts": "2024-01-01T00:00:10Z", "type": "report", "message": "Deploy complete" }
+    ],
+    "expected_logs": [
+      { "timestamp": "2024-01-01T00:00:00Z", "type": "stdout", "message": "Building project...\n" },
+      { "timestamp": "2024-01-01T00:00:05Z", "type": "stdout", "message": "Compiling files..." },
+      { "timestamp": "2024-01-01T00:00:10Z", "type": "info", "message": "Deploy complete" }
+    ]
+  },
+  "in_progress_build": {
+    "//": "netlify.test.ts:537-555 — no report → not complete; logs-so-far returned",
+    "frames": [{ "ts": "2024-01-01T00:00:00Z", "type": "stdout", "message": "Building..." }],
+    "expected_logs": [
+      { "timestamp": "2024-01-01T00:00:00Z", "type": "stdout", "message": "Building..." }
+    ]
+  },
+  "failing_build": {
+    "//": "Fork-cited from code (netlify.ts:356-360), unexercised by the vitest battery: a report message containing 'Failing build' classifies stderr",
+    "frames": [{ "ts": "2024-01-01T00:00:01Z", "type": "report", "message": "Failing build: exit code 2\r" }],
+    "expected_logs": [
+      { "timestamp": "2024-01-01T00:00:01Z", "type": "stderr", "message": "Failing build: exit code 2" }
+    ]
+  },
+  "since_filter": {
+    "//": "netlify.test.ts:585-635 — INCLUSIVE boundary (log at the exact since ts included; older excluded)",
+    "since": "2024-01-01T00:00:05Z",
+    "frames": [
+      { "ts": "2024-01-01T00:00:00Z", "type": "stdout", "message": "Old log before since date" },
+      { "ts": "2024-01-01T00:00:05Z", "type": "stdout", "message": "Log at exact since date" },
+      { "ts": "2024-01-01T00:00:10Z", "type": "stdout", "message": "New log after since date" },
+      { "ts": "2024-01-01T00:00:15Z", "type": "report", "message": "Done" }
+    ],
+    "expected_messages": ["Log at exact since date", "New log after since date", "Done"],
+    "excluded_message": "Old log before since date"
+  },
+  "policy": {
+    "//": "netlify.ts:48-49 — idle 60s / connection 10s (the fork's WS constants)",
+    "ws_idle_timeout_ms": 60000,
+    "ws_connection_timeout_ms": 10000,
+    "wss_url": "wss://socketeer.services.netlify.com/build/logs"
+  }
+}

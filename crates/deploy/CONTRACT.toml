@@ -1,0 +1,113 @@
+# directus-deploy — CONTRACT.toml (machine-checked rows; tests/contract.rs reads this file)
+
+# ── doctrine ─────────────────────────────────────────────────────────────────
+[doctrine]
+# The deployment doctrine (DEPLOYMENT-PORT mission, fork-parity lane): mirror
+# the fork's Netlify/Vercel driver stack, plan/execute/rollback seams layered
+# on the parity surface, dry-run by default, loud idempotency receipts.
+role = "parity-only-lane"
+fork_oracle = "/home/mint/directus (AGENTS.md §4)"
+surface_record = "docs/deploy-port-surface.md"
+
+[scope]
+# What the subsystem deploys (surface §2): provider Git-integration remote
+# control ONLY — trigger builds on existing Git sources, read status/logs,
+# cancel, (un)register status webhooks. NO site/file/function upload, NO
+# provider env vars, NO redirects, NO CDN config — verified against both
+# drivers and the pinned @netlify/api@14.0.14 subset.
+deploys = "provider-build-triggers + status-webhooks"
+never_uploads = "site-files, functions"
+never_manages = "provider-env, redirects, cdn-config"
+
+# ── fork inventory (api/src/deployment* + packages/types/deployment.ts) ──────
+[inventory]
+driver_abstract = "api/src/deployment/deployment.ts (180 LOC, 13 abstract methods)"
+netlify_driver = "api/src/deployment/drivers/netlify.ts (503 LOC)"
+vercel_driver = "api/src/deployment/drivers/vercel.ts (450 LOC)"
+registry = "api/src/deployment.ts (95 LOC)"
+types = "packages/types/src/deployment.ts (161 LOC)"
+batteries = "netlify.test.ts (789) + vercel.test.ts (575) + deployment.test.ts (50)"
+api_glue_out_of_crate = "services/deployment* + controllers/deployment* (1,590 LOC) — integration seams"
+
+# ── wire shapes (machine-checked in tests; every row cites the fork) ─────────
+[wires.vercel]
+base = "https://api.vercel.com"
+auth = "Authorization: Bearer {access_token} (lowercase on the wire — Node normalizes)"
+concurrency = "pLimit(5) → tokio Semaphore(5) (vercel.ts:102)"
+retry = "429 ≤3 retries; wait max(x-ratelimit-reset*1000 − now, 1000) else 1000*(n+1); then HitRateLimit (vercel.ts:127-141)"
+webhook_sig = "x-vercel-signature = HMAC-SHA1(secret, rawBody) hex, length+timing-safe compare (vercel.ts:408-422)"
+
+[wires.netlify]
+base = "https://api.netlify.com/api/v1 (openApiSpec.basePath, @netlify/api@14.0.14)"
+auth = "Authorization: Bearer {access_token} (SDK index.js:51)"
+sdk_retry = "429 ≤5 retries; wait max(X-RateLimit-Reset*1000 − now, 1000), default 5e3 (SDK retry.js — carried explicitly)"
+path_params = "RAW interpolation (SDK url.js addPathParam = url.replace)"
+builds = "POST /sites/{site_id}/builds?clear_cache={bool} — key ALWAYS present (fork passes || false, netlify.ts:238)"
+webhook_secret = "randomBytes(32).toString('hex') injected as ?token= (netlify.ts:391-396)"
+log_socket = "wss://socketeer.services.netlify.com/build/logs; payload {deploy_id, access_token}; \\r then ANSI strip; report completes (netlify.ts:53, 341-374)"
+
+[mapping.status]
+# both drivers' mapStatus tables pinned by the fork it.each batteries
+netlify = "ready/error/canceled verbatim; else building (netlify.ts:88-101)"
+vercel = "ready/error/canceled/building verbatim; else building (vercel.ts:163-179)"
+state_to_event = "netlify: building→created, ready→succeeded, error→error; canceled → NULL (netlify.ts:57-62, pinned netlify.test.ts:765-773)"
+
+# ── mission seams (not fork surface) ─────────────────────────────────────────
+[seams.plan_execute_rollback]
+plan = "pure, zero transport calls (DeployPlan::for_spec)"
+dry_run = "ExecuteMode::default() == DryRun; zero provider calls; receipts say would_apply"
+rollback = "webhook registrations only; trigger/cancel receipts refuse (fork offers cancel, not undo)"
+receipts = "JSON-serializable, secret-redacted (len note only), skip reasons cite fork branches"
+
+[seams.env_auth]
+# No secrets in code — names only; DB-decrypted credentials remain the
+# production loader (api layer), env is the bootstrap/dev contract.
+netlify_token = "DEPLOY_NETLIFY_ACCESS_TOKEN"
+netlify_scope = "DEPLOY_NETLIFY_ACCOUNT_SLUG"
+vercel_token = "DEPLOY_VERCEL_ACCESS_TOKEN"
+vercel_scope = "DEPLOY_VERCEL_TEAM_ID"
+
+[bounds]
+# deviation D2 — the fork imposes none; violations are named errors, never truncation
+max_pages = 200
+max_list_limit = 100
+max_webhook_targets = 64
+max_hook_ids = 64
+max_log_frame_bytes = 1048576
+
+# ── deviations ledger (docs/deploy-port-surface.md §5) ───────────────────────
+[deviations]
+d1 = "credentials validated at driver construction (fork: at call time)"
+d2 = "bounded inputs (fork: unbounded pagination loops and arrays)"
+d3 = "netlify live log socket = loud seam (LogsRequireLiveSocket); protocol fully pinned in netlify::logs"
+d4 = "duplicate webhook auth headers reject (fork's header-record typing rejects arrays)"
+d5 = "DeployRuntime::live() without a transport wires MissingTransport (loud)"
+d6 = "unrepresentable timestamps refuse (fork: new Date(undefined) → Invalid Date propagates)"
+d7 = "log-frame parse failure is a named error (fork: throws inside the WS listener)"
+d8 = "public timestamps serde as epoch-millis ints (fork vitest Date-equality units); ISO wire form is an api-layer concern"
+
+# ── pins (machine-checked against workspace Cargo.toml) ──────────────────────
+[pins.hmac]
+crate = "hmac"
+version = "=0.12.1"
+
+[pins.sha1]
+crate = "sha1"
+version = "=0.10.7"
+
+[pins.hex]
+crate = "hex"
+version = "=0.4.3"
+
+[pins.subtle]
+crate = "subtle"
+version = "=2.6.1"
+
+[pins.getrandom]
+crate = "getrandom"
+version = "=0.2.17"
+
+[pins.time]
+crate = "time"
+version = "=0.3.55"
+features = "std+parsing (RFC 3339 read of Netlify ISO bodies only)"
