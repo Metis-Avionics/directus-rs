@@ -413,6 +413,12 @@ dependencies = [
 [[package]]
 name = "directus-auth"
 version = "0.1.0"
+dependencies = [
+ "directus-core",
+ "directus-db",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "directus-cache"
