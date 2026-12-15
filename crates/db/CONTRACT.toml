@@ -46,6 +46,10 @@ shape = "404 ROUTE_NOT_FOUND — do NOT implement POST /items/:collection/query"
 
 [quirk_ledger.quirks.get_aggregate_crash]
 shape = "GET aggregate bracket shapes crash the fork's path extractor (extract-paths-from-query.ts fields is not iterable); port must reproduce byte-identical 500 INTERNAL_SERVER_ERROR for the captured shapes — DEFAULT harness decision: replicate byte-exact"
+# Orchestrator directive 2026-12-15 (rule addition, machine-checked):
+parity_mode = "mode-flagged: ReplicateForkBytes (default) reproduces the golden crash bytes; CorrectAggregate (flag parity.crash_replication=false) serves typed/correct aggregate behavior — the shadow differ runs BOTH routers per fixture and reports which mode was diffed"
+selector = "fixture field expect in {crash-bytes, correct-aggregate}"
+enforcement = "crates/api/tests/shadow_selftest.rs: request_matrix (crash-bytes) + aggregate_correct_mode_serves_fork_shape (correct-aggregate) + aggregate_crash_bytes_match_the_captured_fork_bytes (byte pin)"
 
 [quirk_ledger.quirks.system_items_denied]
 shape = "directus_users via items route -> 403 FORBIDDEN for admin token (controller isSystemCollection gate, api/src/controllers/items.ts readHandler)"

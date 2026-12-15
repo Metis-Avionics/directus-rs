@@ -113,6 +113,26 @@ impl Engine<'_> {
         Ok(items)
     }
 
+    /// Read with a pre-built selection (the API layer attaches `deep`
+    /// parameters to the children before the child merges).
+    pub async fn read_by_query_with_selection(
+        &self,
+        collection: &str,
+        query: &ItemsQuery,
+        selection: &crate::lower_selection::Selection,
+    ) -> Result<Vec<Value>, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+
+        let items = self
+            .read_by_query_selection(collection, meta, query, selection)
+            .await?;
+
+        Ok(self.shape_rows_selection(meta, items, selection))
+    }
+
     /// `readOne` port: pk filter + row → single item; MISSING rows and
     /// malformed keys raise the fork's plain `ForbiddenError` (privacy — capture:
     /// `/items/blog_posts/99999` → 403 FORBIDDEN "You don't have permission to

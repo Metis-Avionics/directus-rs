@@ -24,7 +24,9 @@ pub const QUERY_LIMIT_MAX_UNSET: bool = true;
 /// `Aggregate` input: `{ operation: fields }` with the sanitizer's value
 /// shapes preserved. Strings are split to CSV arrays; arrays pass; objects are
 /// the crash trigger.
-pub type Aggregate = BTreeMap<String, AggregateValue>;
+/// Aggregate entries in REQUEST order (fork: `Object.entries(aggregate)`
+/// preserves the JSON/qs insertion order — captured `min` before `max`).
+pub type Aggregate = Vec<(String, AggregateValue)>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AggregateValue {
@@ -351,7 +353,7 @@ pub fn sanitize_aggregate(raw: &Value) -> Aggregate {
 
     if let Value::Object(map) = aggregate {
         for (operation, value) in map {
-            result.insert(operation, AggregateValue::sanitize(&value));
+            result.push((operation, AggregateValue::sanitize(&value)));
         }
     }
 

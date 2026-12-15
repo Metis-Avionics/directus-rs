@@ -1,25 +1,39 @@
 [package]
-name = "directus-api"
-description = "Axum binary of the Rust Directus migration: /server/ping + /server/info and the error wire contract."
+name = "directus_api"
+description = "Axum binary of the Rust Directus migration: M1 items-read rung (server + items slice)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "directus_api"
+path = "src/lib.rs"
+
 [[bin]]
-name = "directus-api"
+name = "directus_api"
 path = "src/main.rs"
 
 [dependencies]
 directus-core = { workspace = true }
+directus-auth = { workspace = true }
+directus-db = { workspace = true }
+directus-permissions = { workspace = true }
+directus-query = { workspace = true }
+directus-schema = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
-[dev-dependencies]
-tower = { workspace = true }
+[features]
+# Heavier integration tests (shadow selftest drives the router in-process).
+loom-tests = []
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tower = { workspace = true }

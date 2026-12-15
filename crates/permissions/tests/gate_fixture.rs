@@ -9,14 +9,13 @@ use directus_permissions::field_map::{
     AggregateInput, AggregateValue, FieldMapQuery, RelationResolver, SelectionPath,
 };
 use directus_permissions::gate::{AggregateParity, GateContext, process_ast};
-use std::collections::BTreeMap;
 
 struct BlogResolver;
 
 impl RelationResolver for BlogResolver {
-    fn related_of(&self, collection: &str, field: &str) -> Option<&str> {
+    fn related_of(&self, collection: &str, field: &str) -> Option<String> {
         match (collection, field) {
-            ("blog_posts", "author") => Some("authors"),
+            ("blog_posts", "author") => Some("authors".to_owned()),
             _ => None,
         }
     }
@@ -177,11 +176,10 @@ async fn public_reads_reject_with_the_captured_collection_reason() {
 #[tokio::test]
 async fn aggregate_crash_shape_replicates_and_correct_mode_serves() {
     let db = fixture_db().await;
-    let mut aggregate: AggregateInput = BTreeMap::new();
-    aggregate.insert(
+    let aggregate: AggregateInput = vec![(
         "sum".to_owned(),
-        AggregateValue::from_query_value(&serde_json::json!({"views": "x"})),
-    );
+        AggregateValue::from_query_value(&serde_json::json!({ "views": "x" })),
+    )];
 
     let query = FieldMapQuery {
         aggregate: Some(aggregate),

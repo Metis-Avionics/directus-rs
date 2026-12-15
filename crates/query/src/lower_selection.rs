@@ -61,6 +61,56 @@ pub enum SelectionOrder {
     Child(usize),
 }
 
+/// `get-deep-query` port subset: `deep[<relationalField>][<_param>]` trees
+/// attach their sub-parameters (without the `_` prefix) to the matching child
+/// selection — `_filter`, `_fields`, `_limit`, `_offset`, `_sort`.
+pub fn apply_deep_selection(mut selection: Selection, deep: Option<&Value>) -> Selection {
+    let Some(Value::Object(deep_map)) = deep else {
+        return selection;
+    };
+
+    for (field, subtree) in deep_map {
+        let Some(subtree_object) = subtree.as_object() else {
+            continue;
+        };
+        let params = subtree_object;
+
+        let mut sub_query = Map::new();
+
+        for (key, value) in params {
+            let Some(param) = key.strip_prefix('_') else {
+                continue;
+            };
+
+            // _fields normalizes to the child leaf names
+            let normalized = if param == "fields" {
+                match value {
+                    Value::Object(fields_map) => {
+                        // deep[author][_fields][name]=name (express shape)
+                        Value::String(fields_map.keys().cloned().collect::<Vec<_>>().join(","))
+                    }
+                    Value::String(text) => Value::String(text.clone()),
+                    other => other.clone(),
+                }
+            } else {
+                value.clone()
+            };
+
+            sub_query.insert(param.to_owned(), normalized);
+        }
+
+        if let Some(child) = selection
+            .children
+            .iter_mut()
+            .find(|child| child.field == *field)
+        {
+            child.deep = sub_query;
+        }
+    }
+
+    selection
+}
+
 /// `getRelation` subset: relation resolution in either direction.
 pub fn resolve_relation(
     schema: &RegistrySchema,
@@ -145,6 +195,53 @@ fn expand_and_build(
     let fields = dedupe(fields);
     let expanded = expand_wildcards(schema, collection, meta, fields, alias)?;
     build_selection(schema, collection, &expanded, alias)
+}
+
+/// Public wildcard expansion of a raw fields list (the API gate runs
+/// `convertWildcards` before `processAst` — get-ast-from-query order).
+/// Child wildcards (`field.*`) expand against the RELATED collection; scalar
+/// dotted wildcards (`id.*`) reduce to the scalar.
+pub fn expand_fields(
+    schema: &RegistrySchema,
+    collection: &str,
+    fields: Vec<String>,
+    alias: &Map<String, Value>,
+) -> Result<Vec<String>, DirectusError> {
+    let Some(meta) = schema.collection(collection) else {
+        return Err(collection_forbidden(collection));
+    };
+
+    let expanded = expand_wildcards(schema, collection, meta, dedupe(fields), alias)?;
+    let mut output = Vec::with_capacity(expanded.len());
+
+    for field in expanded {
+        if let Some((root, rest)) = field.split_once('.')
+            && rest == "*"
+        {
+            let expanded = resolve_relation(schema, collection, root).and_then(|(related, _)| {
+                schema.collection(&related).map(|related_meta| {
+                    related_meta
+                        .field_order
+                        .iter()
+                        .map(|child_field| format!("{root}.{child_field}"))
+                        .collect::<Vec<_>>()
+                })
+            });
+
+            match expanded {
+                Some(children) => output.extend(children),
+                // Non-relational dotted wildcard reduces to the scalar
+                // (capture: `*.*` yields plain scalar columns).
+                None => output.push(root.to_owned()),
+            }
+
+            continue;
+        }
+
+        output.push(field);
+    }
+
+    Ok(output)
 }
 
 fn dedupe(items: Vec<String>) -> Vec<String> {
@@ -404,7 +501,42 @@ fn build_selection(
         }
     }
 
+    // Capture-derived wire order: alias-resolved outputs follow the non-alias
+    // leaves (fork `fields=total,title` + `alias[total]=views` renders
+    // `{"title":…,"total":…}` — capture fields_alias).
+    reorder_aliases_last(&mut selection, alias);
+
     Ok(selection)
+}
+
+fn reorder_aliases_last(selection: &mut Selection, alias: &Map<String, Value>) {
+    let alias_keys: Vec<String> = alias.keys().cloned().collect();
+
+    if alias_keys.is_empty() || selection.order.is_empty() {
+        return;
+    }
+
+    let mut non_alias_order: Vec<SelectionOrder> = Vec::new();
+    let mut alias_order: Vec<SelectionOrder> = Vec::new();
+
+    for entry in selection.order.drain(..) {
+        let is_alias = match &entry {
+            SelectionOrder::Leaf(index) => selection
+                .leaves
+                .get(*index)
+                .is_some_and(|leaf| alias_keys.contains(&leaf.output)),
+            SelectionOrder::Child(_) => false,
+        };
+
+        if is_alias {
+            alias_order.push(entry);
+        } else {
+            non_alias_order.push(entry);
+        }
+    }
+
+    selection.order = non_alias_order;
+    selection.order.append(&mut alias_order);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

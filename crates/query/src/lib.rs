@@ -25,7 +25,8 @@ pub mod params;
 pub mod qs;
 
 pub use lower_selection::{
-    RelationKind, Selection, SelectionChild, SelectionLeaf, parse_selection, resolve_relation,
+    RelationKind, Selection, SelectionChild, SelectionLeaf, apply_deep_selection, expand_fields,
+    parse_selection, resolve_relation,
 };
 pub use params::{
     Aggregate, AggregateValue, ItemsQuery, QUERY_LIMIT_DEFAULT, QUERY_LIMIT_MAX_UNSET, QueryLimits,

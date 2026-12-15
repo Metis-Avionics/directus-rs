@@ -55,12 +55,13 @@ impl AggregateParity {
 
 /// Bundle of the schema-facing callbacks the gate needs, so `process_ast`
 /// stays a two-argument call (fork passes a `Context` object likewise).
+/// `Send + Sync` bounds keep the handler future shareable across tokio tasks.
 pub struct GateContext<'a> {
-    pub resolver: &'a dyn RelationResolver,
+    pub resolver: &'a (dyn RelationResolver + Sync),
     /// Registry lookup: active status per collection (`archived` = inactive).
-    pub collection_status: &'a dyn Fn(&str) -> Option<String>,
+    pub collection_status: &'a (dyn Fn(&str) -> Option<String> + Sync),
     /// Registry lookup: field names per collection.
-    pub schema_fields: &'a dyn Fn(&str) -> Option<BTreeSet<String>>,
+    pub schema_fields: &'a (dyn Fn(&str) -> Option<BTreeSet<String>> + Sync),
 }
 
 pub async fn process_ast(

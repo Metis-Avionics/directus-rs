@@ -26,7 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Aggregate input: `{ operation: fields }` as delivered by the query
 /// sanitizer (strings already split to arrays).
-pub type AggregateInput = BTreeMap<String, AggregateValue>;
+/// Aggregate input in REQUEST order (`Object.entries` parity).
+pub type AggregateInput = Vec<(String, AggregateValue)>;
 
 /// Per-operation aggregate value — arrays execute; objects are the fork's
 /// crash shape (PARITY_HARNESS.md §3, quirk 5).
@@ -143,11 +144,11 @@ pub enum FieldMapOutcome {
 /// collection for `collection.field` in EITHER direction (m2o many-side →
 /// one-side, o2m via `one_field`).
 pub trait RelationResolver {
-    fn related_of(&self, collection: &str, field: &str) -> Option<&str>;
+    fn related_of(&self, collection: &str, field: &str) -> Option<String>;
 }
 
 impl RelationResolver for () {
-    fn related_of(&self, _collection: &str, _field: &str) -> Option<&str> {
+    fn related_of(&self, _collection: &str, _field: &str) -> Option<String> {
         None
     }
 }
@@ -174,8 +175,7 @@ pub fn field_map_from_query(
 
             context = resolver
                 .related_of(&context, segment)
-                .unwrap_or(&context)
-                .to_owned();
+                .unwrap_or_else(|| context.clone());
         }
 
         let prefix = child.path.join(".");
@@ -205,7 +205,7 @@ pub fn field_map_from_query(
 
     // Aggregate (other paths; `*` skipped; objects crash).
     if let Some(aggregate) = &query.aggregate {
-        for value in aggregate.values() {
+        for (_operation, value) in aggregate {
             match value {
                 AggregateValue::InvalidObject(_) => return FieldMapOutcome::ForkAggregateCrash,
                 AggregateValue::Fields(fields) => {
@@ -249,7 +249,7 @@ fn walk_paths(
         accumulated.push(segment.clone());
 
         if let Some(related) = resolver.related_of(&context, segment) {
-            context = related.to_owned();
+            context = related;
         }
     }
 
@@ -400,9 +400,9 @@ mod tests {
     struct FixtureResolver;
 
     impl RelationResolver for FixtureResolver {
-        fn related_of(&self, collection: &str, field: &str) -> Option<&str> {
+        fn related_of(&self, collection: &str, field: &str) -> Option<String> {
             match (collection, field) {
-                ("blog_posts", "author") => Some("authors"),
+                ("blog_posts", "author") => Some("authors".to_owned()),
                 _ => None,
             }
         }
@@ -487,11 +487,10 @@ mod tests {
 
     #[test]
     fn aggregate_invalid_object_reports_the_fork_crash_shape() {
-        let mut aggregate: AggregateInput = BTreeMap::new();
-        aggregate.insert(
+        let aggregate: AggregateInput = vec![(
             "sum".to_owned(),
             AggregateValue::from_query_value(&json!({ "views": "x" })),
-        );
+        )];
 
         let outcome = field_map_from_query(
             &FixtureResolver,
@@ -505,11 +504,10 @@ mod tests {
         assert!(matches!(outcome, FieldMapOutcome::ForkAggregateCrash));
 
         // Array-valued aggregates flow through; wildcards skip entries.
-        let mut aggregate: AggregateInput = BTreeMap::new();
-        aggregate.insert(
+        let aggregate: AggregateInput = vec![(
             "sum".to_owned(),
             AggregateValue::Fields(vec!["views".into(), "*".into()]),
-        );
+        )];
 
         let outcome = field_map_from_query(
             &FixtureResolver,
