@@ -1,0 +1,61 @@
+# CONTRACT-grc.toml — machine-checked rules for the GRC control-test pack
+# (theSix contract-file habit, crates/db convention). Parsed by the
+# include_str! test in src/grc.rs; drift fails `cargo test`, not an operator.
+#
+# The claim under test (grc-control-test-brief.md): a healthcare data-center
+# operator can run its ENTIRE cyber risk management platform (GRC) on
+# directus-rs — schema, authz, evidence, workflows — with mitred consuming it
+# through the same permission-gated API every other client uses.
+
+[crate]
+name = "directus-api"
+pack = "grc-control-pack"
+brief = "/home/mint/metis-program/evidence/grc-control-test-brief.md"
+
+[[invariants]]
+id = "grc-role-matrix"
+rule = "Three GRC roles carry the declared matrix: risk-owner = read all + create findings/assessments/control-tasks/reports + update control-tasks; auditor = read-only with the financial-mask field CSV on grc_assets (annual_revenue_impact, compliance_budget) and grc_reports (financial_exposure, premium_delta) and zero create/update/delete rows anywhere; grc-admin = full CRUD on all seven collections; anonymous carries no policy and is denied. Every permission row names a non-empty fields CSV (a fields-NULL row grants nothing per fetch_permissions — fork processPermissions CSV semantics)"
+checked_by = "crates/api/tests/grc_control_test.rs: grc_control_matrix (sqlite hermetic default) + grc_control_test_pg (DIRECTUS_GRC_PG_TEST=1)"
+
+[[invariants]]
+id = "findings-mirror-schema-pin"
+rule = "grc_findings mirrors mitred.findings/v1 observation objects: schema_version pins the 'mitred.findings/v1' const (consumers reject any other value), (tool, observation_id) is the dedupe key behind a UNIQUE index, severity/confidence ride the v1 enum vocabularies, and the sample findings document is the committed .scanning/mitred.findings/v1 shape (tests/goldens/grc/findings-v1-sample.json — validator-verified by scripts/security/validate_findings.py)"
+checked_by = "grc.rs tests: contract_is_valid_and_names_its_proofs + pack_snapshot_is_deterministic; grc_control_test.rs: grc_control_matrix (findings section: dedupe index + both sample rows through the create gate)"
+
+[[invariants]]
+id = "deadline-engine-nis2-cer"
+rule = "grc_control_tasks carries the deadline engine fields with NIS2/CER semantics: deadline_source ∈ {NIS2, CER, NIST-800-53}, deadline_article pins the directive/regulation article (e.g. 'NIS2 Art. 21(2)(g)'), deadline_due is an ISO-8601 instant string, deadline_status ∈ {open, done, overdue}; seeded tasks cover both NIS2 and CER articles"
+checked_by = "grc_control_test.rs: grc_control_matrix (deadline-engine section: NIS2/CER filtered reads with source/article/instant/status assertions)"
+
+[[invariants]]
+id = "apply-path-through-the-engine"
+rule = "The pack applies through the deterministic apply seam (GrcPack::apply): DDL + directus_collections/directus_relations meta + roles/policies/access/permissions rows in ONE transaction scope per fork CollectionsService.createOne transaction semantics (services/collections.ts:120-267; the fork's POST /collections drives exactly these writes through knex). Roles/policies/access/users/permission ids are deterministic uuid-format literals on the fork's column types (20240806A-permissions-policies.ts) with the ::uuid cast suffix on pg binds (policy.rs cast_suffix convention). The snapshot artifact (tests/goldens/grc/pack-snapshot.json) is byte-frozen in fork RawCollection/Relation shape so the POST /collections + /relations + /permissions rung can apply this exact pack verbatim"
+checked_by = "grc_control_test.rs: pack_snapshot_is_byte_frozen + grc_control_matrix (existence section: registry collections/field order/relations/policy rows; apply_rejects_unsupported_dialects_loudly)"
+
+[[invariants]]
+id = "permission-matrix-through-the-gate"
+rule = "The matrix asserts through the live router gate (process_ast: directus_access → directus_policies → directus_permissions with $VARIABLE substitution): auditor explicit financial-field read → 403 FORBIDDEN with the fork byte reason 'You don't have permission to access field \"<field>\" in collection \"<collection>\" or it does not exist. Queried in root.' (field_map.rs create_fields_forbidden_error, fork validate-path-permissions.ts); auditor wildcard read over a masked collection → 403 fields-forbidden listing both masked fields (plural join, ', '); risk-owner findings create → 200 data read-back; auditor create → 403 collection-forbidden (assertCollectionActive('create') shape); anonymous read and create → 403 collection-forbidden"
+checked_by = "grc_control_test.rs: grc_control_matrix (the matrix section) — dialect-shared across hermetic sqlite and flag-gated pg (DIRECTUS_GRC_PG_TEST=1, pg_replay.rs patterns)"
+
+[[invariants]]
+id = "create-gate-action-is-create"
+rule = "POST /items/:collection gates with action 'create' (fork: services/items.ts createOne → assertCollectionActive('create')) — never 'read'. A read-rows-only principal (auditor) MUST be denied on create; a principal with create rows (risk-owner) MUST pass. Engine parity note: the fork's createOne runs NO field-level processAst on create payload keys (collection-level access check only); the port's gate machinery additionally validates payload keys against the create row's fields CSV — with fields='*' create rows the outcomes are identical, and the deviation is inert for this pack"
+checked_by = "grc_control_test.rs: grc_control_matrix (create outcomes for risk-owner/grc-admin/auditor/anonymous) + the CREATE_ACTION parameter on run_gate (src/items.rs)"
+
+[[invariants]]
+id = "nist-800-53-mirror-tied-to-the-registry"
+rule = "grc_controls is a NIST 800-53 catalog mirror subset: every row pins control_id + framework + d3fend_technique; the mirror includes the controls this repo's own living.toml [[frameworks.NIST-800-53]] registry carries (SA-11 conformance-harness CI gates, AC-3 authZ parity) — the platform maps its OWN posture into the operator's control catalog"
+checked_by = "grc_control_test.rs: grc_control_matrix (controls-mirror section: AC-3/SA-11/NIS2/CER rows with framework tie-in + D3FEND mapping)"
+
+[[invariants]]
+id = "byte-shaped-readbacks"
+rule = "grc_reports and grc_findings read-backs ride the fork envelope shape {\"data\":{…}} with the registry field order preserved (create read-back = SELECT in registry field_order per engine create_one); financial-exposure masked reads never carry the masked key for the auditor persona"
+checked_by = "grc_control_test.rs: grc_control_matrix (byte-shaped readbacks section: grc_reports/1 envelope, auditor non-financial report read, create read-back registry field order)"
+
+# ── Engine-coverage ledger (honest scope of what the pack can exercise today) ─
+[engine_coverage]
+routed_actions = "read (GET /items), create (POST /items) — gate-exercised; update/delete ride as seeded permission rows until the M4 write rung routes them"
+unrouted_schema_apply = "POST /collections, GET /collections/:collection, POST /relations, GET /relations, POST/GET /permissions are UNROUTED in the Rust router (crates/api/src/server.rs): the parity-critical schema-management rung. The pack apply seam consumes the same declaration the snapshot artifact freezes; that rung applies the pack verbatim through the routes. ESCALATED, not faked"
+field_masking_seam = "Field-level masking rides the fork-exact fields-CSV permission check at the gate (validatePathPermissions port). The fork's per-row CASE/WHEN conditional machinery (inject-cases.ts) is the documented unported seam (permissions crate module docs) — this pack exercises the ported half"
+rungs = "apply seam supports Sqlite (hermetic default) + Postgres (flag-gated DIRECTUS_GRC_PG_TEST with pg_replay.rs patterns into the DEDICATED directus_grc_test database — the shared fork-parity database is never mutated; one-time bootstrap CREATE DATABASE directus_grc_test). MySQL/Cockroach/MSSQL variants add per-rung DDL follow-ups on their rungs (CONTRACT.toml [rung.*] pattern); pack apply refuses other dialects with DbError::UnsupportedDialect"
+dedupe_flow = "(tool, observation_id) UNIQUE index is pack-level; the idempotent dedupe WRITE flow (Inbox/Outbox exactly-once) is the findings-ingest wave's proving ground — duplicate-create error translation is a rung note, not a matrix row"

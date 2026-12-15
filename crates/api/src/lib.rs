@@ -7,6 +7,7 @@
 //! `ROUTE_NOT_FOUND` parity). Valve: handler NotImplemented degrades loudly to
 //! SERVICE_UNAVAILABLE (no fallback rung wired inside this process).
 
+pub mod grc;
 pub mod http;
 pub mod items;
 pub mod ladder;
