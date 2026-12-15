@@ -41,6 +41,10 @@ loom-tests = []
 # console from a separate host (docs/TRACK_C.md §9).
 console = ["dep:directus-web"]
 default = ["console"]
+# mssql rung (CONTRACT.toml [rung.mssql]): chains the schema (→ db) TDS-bridge
+# feature so `--features mssql` enables the full variant chain; the state.rs
+# DB_CLIENT=mssql env arm is dialect-vocabulary (Dialect enum, ungated).
+mssql = ["directus-schema/mssql"]
 
 [lints]
 workspace = true
