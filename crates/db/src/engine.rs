@@ -24,6 +24,16 @@ pub enum Db {
     MySql(sqlx::MySqlPool),
     /// The sqlite rung pool.
     Sqlite(sqlx::SqlitePool),
+    /// oracle rung (`CONTRACT.toml [rung.oracle]`): TNS/TTC over Oracle's own
+    /// pure-Rust thin driver (`oracledb` crate — github.com/oracle/rust-
+    /// oracledb, the node-oracledb lineage the fork's knex client rides).
+    /// Cargo-feature `oracle` — the beta-published driver stays out of the
+    /// hermetic default battery (see workspace Cargo.toml). The pool handle
+    /// is `Arc`-wrapped: `oracledb::Pool` manages its own background worker
+    /// and is not `Clone`/`Copy`; every clone shares it. Calls are
+    /// SYNCHRONOUS like node-oracledb and ride `spawn_blocking`.
+    #[cfg(feature = "oracle")]
+    Oracle(std::sync::Arc<oracledb::Pool>),
 }
 
 /// A row as the engine materializes it: column name (as selected / aliased) →
@@ -122,6 +132,26 @@ impl Db {
                     .await?;
                 Ok(Self::Sqlite(pool))
             }
+            #[cfg(feature = "oracle")]
+            Dialect::Oracle => {
+                // The fork's knex-oracledb connection posture
+                // (`resolveConnectString` in node_modules/knex lib/dialects/
+                // oracledb/index.js): `host:port/database` service-name TNS
+                // connect string, user/password credentials. The engine URL
+                // carries the same components (state.rs renders
+                // `oracle://user:password@host:port/service`); the driver's
+                // pool worker performs session creation.
+                let (config, pool_bounds) = parse_oracle_location(location)?;
+                let pool_config = oracledb::PoolConfig::default()
+                    .set_credentials(&config.0, &config.1)
+                    .set_connect_string(&config.2)
+                    .map_err(|error| DbError::Configuration(error.to_string()))?
+                    .set_min_connections(pool_bounds.0)
+                    .set_max_connections(pool_bounds.1);
+                let pool = oracledb::create_pool(pool_config)
+                    .map_err(|e| DbError::Oracle(e.to_string()))?;
+                Ok(Self::Oracle(std::sync::Arc::new(pool)))
+            }
             other => Err(DbError::UnsupportedDialect {
                 dialect: other.as_client().to_owned(),
             }),
@@ -134,6 +164,8 @@ impl Db {
             Self::Postgres(_) => Dialect::Postgres,
             Self::MySql(_) => Dialect::MySql,
             Self::Sqlite(_) => Dialect::Sqlite,
+            #[cfg(feature = "oracle")]
+            Self::Oracle(_) => Dialect::Oracle,
         }
     }
 
@@ -167,6 +199,32 @@ impl Db {
                 let rows = query.fetch_all(pool).await?;
                 rows.iter().map(sqlite_row).collect()
             }
+            #[cfg(feature = "oracle")]
+            Self::Oracle(pool) => {
+                // The fork's knex-oracledb posture: knex rewrites `?` → `:1..:N`
+                // in source order (`positionBindings`, node_modules/knex
+                // lib/dialects/oracle/index.js) and the oracledb driver binds
+                // positionally; the fragment resolution renders `:{i}` the same
+                // way. Every call is synchronous (the driver is node-oracledb's
+                // Rust sibling) and rides spawn_blocking; the acquired pooled
+                // connection is returned to the pool when the scope drops
+                // (driver's `Drop` → `return_connection`).
+                let text = sql.resolve(|i| format!(":{i}"));
+                let boxed = oracle_params(&sql.binds);
+                let pool = pool.clone();
+                let inner = tokio::task::spawn_blocking(move || {
+                    let binds: Vec<&dyn oracledb::ToDbValue> =
+                        boxed.iter().map(|value| value.as_ref()).collect();
+                    let conn = pool.acquire().map_err(|e| DbError::Oracle(e.to_string()))?;
+                    let cursor = conn
+                        .query(&text, &binds)
+                        .map_err(|e| DbError::Oracle(e.to_string()))?;
+                    decode_oracle_cursor(cursor)
+                })
+                .await
+                .map_err(|e| DbError::Oracle(format!("join: {e}")))?;
+                inner
+            }
         }
     }
 
@@ -199,6 +257,26 @@ impl Db {
             Self::Sqlite(pool) => Ok(Transaction {
                 inner: TxInner::Sqlite(Some(pool.begin().await?)),
             }),
+            #[cfg(feature = "oracle")]
+            Self::Oracle(pool) => {
+                // The fork's knex-oracle transaction shape (knex
+                // lib/dialects/oracledb/transaction.js): NO BEGIN statement —
+                // the txn scope is "hold one connection, autocommit off,
+                // commit/rollback at the end"; the acquired session dies
+                // `isTransaction = true` so `_query` skips the implicit
+                // commit. The oracledb driver defaults autocommit off
+                // (verified in the feasibility spike: uncommitted INSERT
+                // rolls back), so holding the connection IS the scope.
+                let conn = tokio::task::spawn_blocking({
+                    let pool = pool.clone();
+                    move || pool.acquire().map_err(|e| DbError::Oracle(e.to_string()))
+                })
+                .await
+                .map_err(|e| DbError::Oracle(format!("join: {e}")))?;
+                Ok(Transaction {
+                    inner: TxInner::Oracle(Some(conn?)),
+                })
+            }
         }
     }
 
@@ -230,6 +308,8 @@ enum TxInner<'a> {
     Postgres(Option<sqlx::Transaction<'a, sqlx::Postgres>>),
     MySql(Option<sqlx::Transaction<'a, sqlx::MySql>>),
     Sqlite(Option<sqlx::Transaction<'a, sqlx::Sqlite>>),
+    #[cfg(feature = "oracle")]
+    Oracle(Option<oracledb::Connection>),
 }
 
 impl Transaction<'_> {
@@ -265,42 +345,128 @@ impl Transaction<'_> {
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
             }
+            #[cfg(feature = "oracle")]
+            TxInner::Oracle(tx) => {
+                // Same `?` → `:n` rewrite as `fetch_rows`; the txn-scoped
+                // connection keeps autocommit off for its whole scope
+                // (knex-oracle posture). The connection TAKES out of the
+                // scope for the blocking call and returns into it — the
+                // scope stays the single pooled session for its lifetime.
+                let text = sql.resolve(|i| format!(":{i}"));
+                let boxed = oracle_params(&sql.binds);
+                let conn = tx.take().expect("transaction still open");
+                let (result, conn) = tokio::task::spawn_blocking(move || {
+                    let binds: Vec<&dyn oracledb::ToDbValue> =
+                        boxed.iter().map(|value| value.as_ref()).collect();
+                    let outcome = conn
+                        .execute(&text, &binds)
+                        .map(|_| ())
+                        .map_err(|e| DbError::Oracle(e.to_string()));
+                    (outcome, conn)
+                })
+                .await
+                .map_err(|e| DbError::Oracle(format!("join: {e}")))?;
+                *tx = Some(conn);
+                result?;
+            }
         }
         Ok(())
     }
 
     /// Commits the transaction (each dialect's own commit). Consumes the tx.
     pub async fn commit(mut self) -> Result<(), DbError> {
-        let result = match &mut self.inner {
+        #[cfg(feature = "oracle")]
+        if let TxInner::Oracle(slot) = &mut self.inner {
+            let conn = slot.take().expect("transaction still open");
+            let result = tokio::task::spawn_blocking(move || conn.commit())
+                .await
+                .map_err(|e| DbError::Oracle(format!("join: {e}")))?;
+            return match result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(DbError::Oracle(error.to_string())),
+            };
+        }
+
+        let result: Result<(), sqlx::Error> = match &mut self.inner {
             TxInner::Postgres(slot) => slot.take().expect("transaction still open").commit().await,
             TxInner::MySql(slot) => slot.take().expect("transaction still open").commit().await,
             TxInner::Sqlite(slot) => slot.take().expect("transaction still open").commit().await,
+            #[cfg(feature = "oracle")]
+            TxInner::Oracle(_) => unreachable!("oracle commit handled above"),
         };
         Ok(result?)
     }
 
     /// Rolls the transaction back; consumes the tx and never fails the
     /// caller (rollback failure is loud-logged, not surfaced).
-    pub async fn rollback(mut self) {
-        let _ = match &mut self.inner {
-            TxInner::Postgres(slot) => {
+    pub async fn rollback(self) {
+        let inner = self.inner;
+
+        #[cfg(feature = "oracle")]
+        let inner = match inner {
+            TxInner::Oracle(slot) => {
+                let conn = slot.expect("transaction still open");
+                // Loud-degrade: rollback failures log at error and never
+                // reach the caller; the connection returns to the pool on
+                // scope drop either way.
+                let result = tokio::task::spawn_blocking(move || conn.rollback()).await;
+                match result {
+                    Err(join_error) => {
+                        tracing::error!(error = %join_error, "oracle txn rollback join failed")
+                    }
+                    Ok(Err(error)) => {
+                        tracing::error!(error = %error, "oracle txn rollback failed")
+                    }
+                    Ok(Ok(())) => {}
+                }
+                return;
+            }
+            other => other,
+        };
+
+        #[cfg(not(feature = "oracle"))]
+        let _ = match inner {
+            TxInner::Postgres(mut slot) => {
                 slot.take()
                     .expect("transaction still open")
                     .rollback()
                     .await
             }
-            TxInner::MySql(slot) => {
+            TxInner::MySql(mut slot) => {
                 slot.take()
                     .expect("transaction still open")
                     .rollback()
                     .await
             }
-            TxInner::Sqlite(slot) => {
+            TxInner::Sqlite(mut slot) => {
                 slot.take()
                     .expect("transaction still open")
                     .rollback()
                     .await
             }
+        };
+
+        #[cfg(feature = "oracle")]
+        let _ = match inner {
+            TxInner::Postgres(mut slot) => {
+                slot.take()
+                    .expect("transaction still open")
+                    .rollback()
+                    .await
+            }
+            TxInner::MySql(mut slot) => {
+                slot.take()
+                    .expect("transaction still open")
+                    .rollback()
+                    .await
+            }
+            TxInner::Sqlite(mut slot) => {
+                slot.take()
+                    .expect("transaction still open")
+                    .rollback()
+                    .await
+            }
+            TxInner::Oracle(_) => unreachable!("oracle rollback handled above"),
         };
     }
 }
@@ -686,6 +852,12 @@ pub enum DbError {
     #[error("invalid configuration: {0}")]
     /// A configuration value the engine cannot act on.
     Configuration(String),
+    #[error("oracle driver failure: {0}")]
+    /// The oracle rung's TNS driver surfaced an error (`oracledb` crate —
+    /// connect strings, pool acquisition, ORA- server errors, decode
+    /// mismatches). Message-form like [`DbError::Configuration`] because the
+    /// driver's error type is its own (`oracledb::Error`), not `sqlx::Error`.
+    Oracle(String),
 }
 
 impl From<sqlx::Error> for DbError {
@@ -778,4 +950,168 @@ mod numeric_wire_tests {
             Some("-Infinity".to_owned())
         );
     }
+}
+
+/// Parse the engine's oracle location (`oracle://user:password@host:port/
+/// service` — the shape `crates/api/src/state.rs` renders from the fork's
+/// `DB_*` env) into the driver's (user, password, connectString) triple plus
+/// pool bounds. The connect string is exactly the fork's knex-oracledb
+/// `resolveConnectString` spell (`host:port/database`, service name).
+#[cfg(feature = "oracle")]
+fn parse_oracle_location(
+    location: &str,
+) -> Result<((String, String, String), (usize, usize)), DbError> {
+    let rest = location.strip_prefix("oracle://").ok_or_else(|| {
+        DbError::Configuration(format!("oracle location must be oracle://…: {location}"))
+    })?;
+    let (creds, host_part) = rest.rsplit_once('@').ok_or_else(|| {
+        DbError::Configuration("oracle location needs user:password@host".to_owned())
+    })?;
+    let (user, password) = creds.split_once(':').ok_or_else(|| {
+        DbError::Configuration("oracle credentials need user:password".to_owned())
+    })?;
+    let (hostport, service) = host_part.split_once('/').ok_or_else(|| {
+        DbError::Configuration("oracle location needs host:port/service".to_owned())
+    })?;
+    let (host, port) = match hostport.split_once(':') {
+        Some((host, port)) => (host, port),
+        None => (hostport, "1521"),
+    };
+    let connect_string = format!("{host}:{port}/{service}");
+    Ok((
+        (user.to_owned(), password.to_owned(), connect_string),
+        (1, 10),
+    ))
+}
+
+/// Materialize the fragment's bind list as the driver's `&dyn ToDbValue`
+/// parameters. Bools ride `1/0` per the fork's knex-oracledb `prepBindings`
+/// (`typeof value === 'boolean'` → number — node_modules/knex lib/dialects/
+/// oracledb/index.js), NULL binds as an untyped null, numbers bind i64 when
+/// exactly integral, strings ride verbatim, JSON payloads ride serialized
+/// text (the fork's varchar2(4000)-is-json posture for json columns).
+#[cfg(feature = "oracle")]
+fn oracle_params(binds: &[Value]) -> Vec<Box<dyn oracledb::ToDbValue>> {
+    binds
+        .iter()
+        .map(|value| match value {
+            Value::Null => Box::new(None::<String>) as Box<dyn oracledb::ToDbValue>,
+            Value::Bool(flag) => {
+                Box::new(if *flag { 1i64 } else { 0i64 }) as Box<dyn oracledb::ToDbValue>
+            }
+            Value::Number(number) => {
+                if let Some(i) = number.as_i64()
+                    && number.as_f64().is_some_and(|f| f == i as f64)
+                {
+                    Box::new(i) as Box<dyn oracledb::ToDbValue>
+                } else {
+                    Box::new(number.as_f64().unwrap_or(0.0)) as Box<dyn oracledb::ToDbValue>
+                }
+            }
+            Value::String(text) => Box::new(text.clone()) as Box<dyn oracledb::ToDbValue>,
+            Value::Array(_) | Value::Object(_) => {
+                Box::new(value.to_string()) as Box<dyn oracledb::ToDbValue>
+            }
+        })
+        .collect()
+}
+
+/// Decode one oracle cursor into `RowMap`s keyed by (aliased) column name,
+/// rows in fetch order and columns in describe order — the fork's knex-
+/// oracledb surface: node-oracledb hands the payload service raw driver
+/// values, so NUMBER arrives as a JS number (i64 when exactly integral,
+/// f64 otherwise), VARCHAR2/CHAR/CLOB as strings, native BOOLEAN as booleans.
+#[cfg(feature = "oracle")]
+fn decode_oracle_cursor(cursor: oracledb::Cursor) -> Result<Vec<RowMap>, DbError> {
+    let meta: Vec<(String, &'static oracledb::DbType)> = cursor
+        .columns()
+        .iter()
+        .map(|m| (m.name().to_owned(), m.db_type()))
+        .collect();
+    let mut rows = Vec::new();
+    for row in cursor {
+        let row = row.map_err(|e| DbError::Oracle(e.to_string()))?;
+        let mut map = RowMap::new();
+        for (index, (name, db_type)) in meta.iter().enumerate() {
+            map.insert(name.clone(), decode_cell_oracle(&row, index, *db_type));
+        }
+        rows.push(map);
+    }
+    Ok(rows)
+}
+
+#[cfg(feature = "oracle")]
+fn decode_cell_oracle(
+    row: &oracledb::Row,
+    index: usize,
+    db_type: &'static oracledb::DbType,
+) -> Value {
+    // The type dispatch mirrors node-oracledb's thin-client fetch table; the
+    // type names verified live in the feasibility spike (server 23.26.4.0.0).
+    // Type identity rides `DbType::num()` (the driver's published oracle-type
+    // ids) — matching by const identity, which survives the driver's fresh
+    // per-statement `Metadata` describes (ptr identity does not).
+    if db_type.is_date_type() {
+        // TIMESTAMP / DATE / TIMESTAMP WITH (LOCAL) TIME ZONE: decode to the
+        // driver's ISO text (`YYYY-MM-DDTHH:MM:SS[.nnn…]`). No matrix or
+        // system-meta surface carries date/time columns (the auth/session
+        // expiry filter rides server-side `SYSDATE` per the fork's
+        // `NLS_TIMESTAMP_FORMAT` session merge); the exact node-oracledb
+        // JS-Date re-serialization spine is recorded in `CONTRACT.toml
+        // [rung.oracle]` known_gaps.
+        if let Ok(Some(timestamp)) = row.get::<Option<oracledb::OracleTimestamp>>(index) {
+            return Value::String(timestamp.to_string());
+        }
+        return Value::Null;
+    }
+
+    if db_type.num() == oracledb::DB_TYPE_BOOLEAN.num() {
+        // Oracle 23ai native BOOLEAN (no matrix surface carries one — the
+        // fork's knex boolean columns are NUMBER(1)).
+        if let Ok(Some(flag)) = row.get::<Option<bool>>(index) {
+            return Value::Bool(flag);
+        }
+        return Value::Null;
+    }
+
+    if db_type.num() == oracledb::DB_TYPE_NUMBER.num()
+        || db_type.num() == oracledb::DB_TYPE_BINARY_INTEGER.num()
+    {
+        // NUMBER → JS number (node-oracledb NUMERIC fetch). Exact-integral
+        // values ride i64 (COUNT/SUM/MAX over the fixture ints stay `5/150/50`
+        // like the captured bytes); anything else rides f64. The exact-text
+        // `OracleNumber` arm only fires past i64/f64 fidelity — recorded
+        // posture, unreachable on the matrix.
+        if let Ok(Some(value)) = row.get::<Option<i64>>(index) {
+            return Value::Number(value.into());
+        }
+        if let Ok(Some(value)) = row.get::<Option<f64>>(index)
+            && let Some(number) = serde_json::Number::from_f64(value)
+        {
+            return Value::Number(number);
+        }
+        if let Ok(Some(exact)) = row.get::<Option<oracledb::OracleNumber>>(index) {
+            return Value::String(exact.to_string());
+        }
+        return Value::Null;
+    }
+
+    if db_type.is_string_type() {
+        // VARCHAR2/NVARCHAR2/CHAR/CLOB/… → JS strings (node-oracledb STRING
+        // fetch; LOBs auto-fetched for the fixture sizes). The fork's knex
+        // json columns are varchar2(4000) `check (… is json)` — plain
+        // VARCHAR2 — and ride here too (the engine's json shaping layer does
+        // document-side handling per schema type).
+        if let Ok(Some(text)) = row.get::<Option<String>>(index) {
+            return Value::String(text);
+        }
+        return Value::Null;
+    }
+
+    // Remaining types (native BOOLEAN-typed OSON, RAW/BLOB/ROWID/objects/
+    // native OSON JSON columns) have no matrix or registry surface: uuid
+    // columns are char(36) strings, json columns are varchar2(4000). They
+    // decode to null with the gap recorded in `CONTRACT.toml [rung.oracle]`
+    // known_gaps (the mssql rung posture for decode-less types).
+    Value::Null
 }

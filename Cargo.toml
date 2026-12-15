@@ -94,6 +94,29 @@ sqlx = { version = "=0.9.1", default-features = false, features = [
 # driver hands uuid values back as strings). Version already resolved in the
 # lock via rig-core.
 uuid = "=1.29.3"
+# ── oracle rung (CONTRACT.toml [rung.oracle]) ────────────────────────────────
+# The fork's `DB_CLIENT=oracledb` boots knex's oracledb client over node-
+# oracledb 6.10 (thin, TNS/TTC) — full pass on gvenzl/oracle-free:23-slim
+# (runbook §12: 112 migrations + admin + ping + login + parity seed 2026-12-15).
+# sqlx 0.9.1 ships NO oracle database (docs.rs feature list: postgres/sqlite/
+# mysql only) and the pure-Rust TNS landscape checked from crates.io resolved
+# to ONE conformance-grade candidate: Oracle's own `oracledb` crate
+# (github.com/oracle/rust-oracledb, 26.0.0-beta.6 — pure Rust thin client,
+# no OCI/ODPI-C, the node-oracledb lineage, ships its own integration-test
+# battery). Live feasibility spike verified every matrix primitive against
+# the runbook stack: connect + server version 23.26.4.0.0, CREATE/DROP,
+# name-and-position binds, commit/rollback, aliased joins, exact-i64 NUMBER
+# aggregates, LIKE, GROUP BY, bound OFFSET/FETCH, statement re-query — and
+# 3/3 stable runs. The `oracle`-lineage alternative (crate `oracle-rs`
+# 0.1.7, no OCI) was spiked FIRST and rejected on live evidence: it connects,
+# but non-deterministically drops the session after the first statement
+# ("ORA-00000: Server rejected the operation and closed the connection" on
+# identical static DDL, 2 of 3 runs on a freshly-restarted clean container —
+# transport-level race, not fixable at the consumer). Opt-in workspace dep
+# riding the `directus-db/oracle` cargo feature so the default battery stays
+# hermetic. The driver is SYNCHRONOUS (like node-oracledb): the engine wraps
+# every call in tokio `spawn_blocking`. Exact pin per AGENTS.md.
+oracledb = { version = "=26.0.0-beta.6", default-features = false }
 # Agent framework for M4+; verified existing on crates.io (rust-version 1.97.1).
 # See README.md and docs/PLATFORM_INTEGRATION.md.
 rig-core = "=0.48.0-rc.2"

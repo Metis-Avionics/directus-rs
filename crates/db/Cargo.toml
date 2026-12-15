@@ -14,6 +14,7 @@ sqlx = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+oracledb = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Machine-checked CONTRACT.toml parsing (include_str! gate test below).
@@ -23,6 +24,13 @@ toml = { workspace = true }
 # Heavier integration tests (pool smoke, soak battery). Deterministic tests run
 # without the flag; the loom battery is opt-in so shared-machine runs stay light.
 loom-tests = []
+# oracle rung (CONTRACT.toml [rung.oracle]): Oracle's own pure-Rust thin
+# driver (`oracledb` crate — github.com/oracle/rust-oracledb), SYNCHRONOUS
+# like the fork's node-oracledb; the engine wraps calls in spawn_blocking.
+# Opt-in so the hermetic default battery never compiles the alpha-grade
+# (beta-published) TNS stack; the replay battery + api run with `--features
+# oracle`.
+oracle = ["dep:oracledb"]
 
 [lints]
 workspace = true

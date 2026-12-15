@@ -320,9 +320,16 @@ pub trait SqlDialect {
     /// Bind placeholder for 1-based parameter `index`
     /// (`$1` pg-family, `?` mysql/sqlite, `@n` mssql, `:n` oracle).
     ///
-    /// Conformance caveat: knex mssql/oracle placeholder rendering must be
-    /// diffed against captured generated SQL at M1 (see
-    /// `docs/CONFORMANCE.md`, golden capture plan).
+    /// The oracle spelling is fork-verified (oracle rung 2026-12-15): knex
+    /// rewrites `?` → `:1..:N` in source order on the oracle/oracledb
+    /// clients (`positionBindings`, node_modules/knex
+    /// `lib/dialects/oracle/index.js`), and the engine's `Db::Oracle` arm
+    /// renders `:{i}` with the driver binding positionally.
+    ///
+    /// Conformance caveat (mssql only now): the mssql placeholder rendering
+    /// must be diffed against captured generated SQL at M1 (see
+    /// `docs/CONFORMANCE.md`, golden capture plan — the oracle caveat is
+    /// resolved by the oracle rung's capture).
     fn placeholder(&self, index: usize) -> String;
 
     /// Quote and escape an identifier for `ORDER BY`/`WHERE` fragments.
