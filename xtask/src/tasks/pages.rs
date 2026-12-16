@@ -233,7 +233,7 @@ fn escape_html(value: &str) -> String {
 /// Directus reference, provenance line), zero client code.
 fn write_page(path: &Path, title: &str, nav: &str, body: &str) -> Result<(), String> {
     let page = format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n{STYLE}\n</head>\n<body>\n<header><h1>directus-rs</h1>\n{nav}</header>\n<main>\n{body}\n</main>\n<footer>\n<p><em>directus-rs</em> is an independent GPL-3.0-only Rust reimplementation (MIT-licensed docs); <em>Directus</em> is referenced nominatively as the behavioral source of truth. No affiliation, no endorsement, no product use of the name beyond factual reference.</p>\n<p>Static site — no JavaScript, no client code, generated from repository docs by <code>cargo xtask pages</code>.</p>\n</footer>\n</body>\n</html>\n"
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n{STYLE}\n</head>\n<body>\n<header><h1>directus-rs</h1>\n{nav}</header>\n<main>\n{body}\n</main>\n<footer>\n<p><em>directus-rs</em> is an independent MIT-licensed Rust reimplementation of the Directus experience, distributed as an MSCL-1.0-GPL product derivative (notices: THIRD_PARTY_LICENSES.md); <em>Directus</em> is referenced nominatively as the behavioral source of truth. No affiliation, no endorsement, no product use of the name beyond factual reference.</p>\n<p>Static site — no JavaScript, no client code, generated from repository docs by <code>cargo xtask pages</code>.</p>\n</footer>\n</body>\n</html>\n"
     );
     std::fs::write(path, page).map_err(fs_error)
 }

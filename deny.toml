@@ -7,9 +7,8 @@ all-features = true
 [licenses]
 version = 2
 allow = [
-    # The workspace's own license ([workspace.package].license): every workspace
-    # path crate is GPL-3.0-only and cargo-deny checks synthesized path deps.
-    "GPL-3.0-only",
+    # The workspace's own license ([workspace.package].license = "MIT"):
+    # cargo-deny checks synthesized path deps, so MIT must stay on this list.
     "MIT",
     "MIT-0",
     "Apache-2.0",

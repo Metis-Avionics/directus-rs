@@ -154,11 +154,14 @@ summary table there, status `enforced` by the replay batteries.
   [crates/db/CONTRACT.toml](crates/db/CONTRACT.toml) and
   [crates/ext-host/CONTRACT.toml](crates/ext-host/CONTRACT.toml) (quirk and rung rows),
   [docs/quirk-ledger-public.md](docs/quirk-ledger-public.md) (public quirk ledger extract).
-- **Licensing:** this repository is an independent Rust implementation built against
-  behavioral contracts (goldens, differential conformance) — no reference source is copied.
-  The reference-implementation notice (MSCL-1.0-GPL reference; no MSCL code included; the
-  derivative-compliance position; the acknowledged future GPL-3.0 grant; trademark
-  nominative use; no-fee commitment) is [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+- **Licensing:** this repository is licensed **MIT** (root `LICENSE`) as an
+  MSCL-1.0-GPL product derivative — owner decision of record 2026-12-16.
+  Built against behavioral contracts (goldens, differential conformance); no
+  reference source file is copied. The reference-implementation notice and the
+  per-crate-path **derived-code mapping** (which paths carry the MSCL-1.0-GPL
+  lineage; unmodified vendoring = none; acknowledged future GPL-3.0 grant;
+  trademark nominative use; no-fee commitment) live in
+  [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
   The license review is engineering-grade; a formal legal pass is recommended before first
   external users. Dependency carriers are reviewed in CI (`deny.toml`).
 - **Where divergences get their provenance:** every ledger row in this document names the
