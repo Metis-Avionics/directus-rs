@@ -26,8 +26,8 @@
 //! [`ValveOperation`]s: calling them raises `DirectusError::NotImplemented` —
 //! the rung-ladder valve (`crates/core/src/error.rs:226-233`, AGENTS §5) —
 //! they need the AI-provider and JWT registry rows from their own waves
-//! (their typed seams already land registry-neutral under [`ops::ai`] /
-//! [`ops::json_web_token`]). Unported ops route loud instead of faking
+//! (their typed seams already land registry-neutral under [`ai`] /
+//! [`json_web_token`]). Unported ops route loud instead of faking
 //! chain outcomes.
 //!
 //! Operation ids absent from the fork's registry do NOT get a valve: the

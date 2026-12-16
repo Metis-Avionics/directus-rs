@@ -115,7 +115,7 @@ pub fn service_unavailable_row(service: &str, reason: &str) -> Json {
     Json::Object(row)
 }
 
-/// The [`OperationError`] a thrown fork `@directus/errors` instance folds
+/// The [`crate::error::OperationError`] a thrown fork `@directus/errors` instance folds
 /// into — the reject data IS the class row ([`directus_error_row`]).
 pub fn directus_error_fault(error: DirectusError) -> crate::error::OperationError {
     crate::error::OperationError::Fault {
