@@ -524,12 +524,24 @@ jobs:
       - name: Install pinned sqlmap ($SQLMAP_VERSION)
         run: pip install --disable-pip-version-check "sqlmap==${SQLMAP_VERSION}"
 
-      - name: Derive the sqlmap target list from the fixture registry
+      # ABSOLUTE PATHS, DERIVED BEFORE ANY `cd` — sqlmap resolves `-m`(bulk
+      # file)`/`-o` against its OWN process cwd, and the venv shim `cd`s into
+      # the sqlmap clone before exec; a relative `sqlmap-urls.txt` then
+      # resolves into the CLONE and the GET pass dies with
+      # `[CRITICAL] the specified bulk file does not exist` (the latent CI-
+      # recipe bug the cross-repo scan lane found + recorded; local runs pass
+      # absolute paths — scripts/security/run-scans.sh). The files are written
+      # to $RUNNER_TEMP (absolute by construction) and handed over resolved via
+      # GITHUB_ENV, so no later cwd change can re-relativize them. Pins are
+      # untouched: sqlmap == 1.10.12 as before.
+      - name: Derive the sqlmap target list from the fixture registry (absolute paths)
         run: |
           python3 scripts/security/sqlmap_targets.py \
             --manifest target/scan-target.endpoints.json \
             --base "$SCAN_TARGET_URL" \
-            --urls sqlmap-urls.txt --posts sqlmap-posts.tsv
+            --urls "$RUNNER_TEMP/sqlmap-urls.txt" --posts "$RUNNER_TEMP/sqlmap-posts.tsv"
+          echo "SQLMAP_URLS_FILE=$RUNNER_TEMP/sqlmap-urls.txt" >> "$GITHUB_ENV"
+          echo "SQLMAP_POSTS_FILE=$RUNNER_TEMP/sqlmap-posts.tsv" >> "$GITHUB_ENV"
 
       # LOUD NOTE — scanning scope: what follows sends crafted (potentially
       # write-shaped) requests at the throwaway seeded sqlite booted above.
@@ -538,8 +550,17 @@ jobs:
       # run has authority over exactly its own tmpdir; nothing else).
       - name: sqlmap (batch, budget-capped at 10 minutes)
         run: |
+          # Fail-closed assertion — each derived target file MUST exist at its
+          # ABSOLUTE path before sqlmap is invoked; a missing file is a loud
+          # pipeline failure, never a scan against an empty bulk file.
+          for f in "$SQLMAP_URLS_FILE" "$SQLMAP_POSTS_FILE"; do
+            [ -f "$f" ] || echo "::error::sqlmap target file missing before exec: $f (derive step must run first; paths are absolute so a later cwd change cannot break resolution)" >&2
+          done
+          test -f "$SQLMAP_URLS_FILE"
+          test -f "$SQLMAP_POSTS_FILE"
+          echo "sqlmap targets (absolute): $(wc -l < "$SQLMAP_URLS_FILE") urls, $(grep -c . "$SQLMAP_POSTS_FILE") posts"
           bash scripts/security/run_sqlmap.sh \
-            "$SCAN_TARGET_URL" sqlmap-urls.txt sqlmap-posts.tsv \
+            "$SCAN_TARGET_URL" "$SQLMAP_URLS_FILE" "$SQLMAP_POSTS_FILE" \
             "$SCAN_TARGET_TOKEN" "$RUNNER_TEMP/sqlmap-out" sqlmap-log.txt 600 \
             || rc=$?
           echo "sqlmap driver rc=${rc:-0}"
