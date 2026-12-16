@@ -1119,3 +1119,73 @@ this workspace) are skipped conservatively rather than parsed nested.
   (documented in the test header); machine disk is at 95% (mssql
   worktree's regenerable target/ was removed mid-wave; not reproducible
   on CI hosts).
+## Session GRC-2 apply-path control tests (2026-12-16, branch control-test/apply-path, worktree /tmp/opencode/dr-grc2)
+
+**done**
+- The write path's control-objective map, machine-checked: `crates/api/CONTRACT-apply-path.toml`
+  (10 controls A–J: admin-only gates, protected prefixes, batch transaction scope, /relations
+  referential integrity chain, the /permissions vertical ladder, the horizontal fields gate,
+  the 200-answered regression gate, the body-literal families, required-field presence, the
+  cast-csv readback) — each row carries its fork citation, 800-53 Rev.5 citations and
+  CWE/CAPEC/ATT&CK ontology ids; `crates/api/tests/grc2_apply_path.rs` parses it (toml dev-dep)
+  and asserts every row ties to a real battery test + the findings register.
+- The five adversarial personas (plain / read / service / anonymous / bad-token) seeded from
+  the capture wave's identity shapes; battery `co_a..co_j` 10/10 green + the contract machine-check.
+- The GRC-2 oracle: `apply-path-captures.json` (97 live :8070 rows, fork head 4302fe6ea) verified
+  by a SECOND live replay on a private fresh boot (:8074, the fork_reference recipe: bootstrap
+  BEFORE dev, fresh sqlite) — `apply-path-fork-replay.json` (64 rows, the full persona matrix
+  incl. the 403→204→200 escalation ladder) — plus the VITEST-ENVELOPE ORACLE:
+  `apply-path-vitest-oracle.json` (the fork's own vitest specs green on the pinned head —
+  @directus/errors 7 files/25 tests + the api process-payload/assert-collection-active 29 tests;
+  two independent oracle lanes over the same envelope claims).
+- Engine fixes for the found defects (findings register `crates/api/tests/goldens/grc/
+  findings-apply-path.json`, mitred.findings/v1, validator-verified, 9 rows, CWE-typed:
+  7 fixed + 2 residual):
+  - the 200-answered create-gate precedent carried to byte parity (processPayload create gate
+    on the meta-row creates; the 403/204/200 ladder byte-pinned);
+  - REQUIRED-FIELD PRESENCE (FailedValidation envelope port: crates/core FailedValidation
+    variant + the isFieldNullable/GENERATE_SPECIAL rule slice in create_row) — POST /policies {}
+    previously inserted a name-less policy (200) vs the fork's 400 `Validation failed for field
+    "name". Value is required.`;
+  - the BODY-GATE families: the JSON `null` literal is REJECTED (the earlier "null passes" was
+    the no-body/GET capture misread — body-parser 2.4.0's strict first-char gate reads
+    lib/types/json.js:75-131; the live boot fabricated `Unexpected token 'n'…`), the
+    quote-raw embedding, whitespace-only → EOF family, `{`/`[`-led structural failures pass the
+    positioned message through (serde/V8 TEXT mapping = documented residual);
+  - the SCHEMA-ONLY create's false FORBIDDEN (the readback required a meta row; the fork renders
+    `meta: null` — capture row 1) — readOne rides readByQuery semantics now;
+  - the FK/unique/not-null constraint translation moved to the shared seam
+    (crates/query/src/lower.rs db_error) — the /items orphan lane answered 503 where the fork
+    renders 400 `Invalid foreign key.`; the apply rung's translate keeps the fork's unhandled-500
+    for the unmapped residue.
+- Living.toml [session_log] row (below) + the gate posture: `cargo xtask ci --fast` green at
+  the wave commit (see the closing report).
+
+**next** (suggested for the follow-up session)
+- The restricted-resource (licence) entitlement seam: a product milestone, not a rung patch —
+  the fork's ResourceRestrictedError bytes are pinned (replay rows 12/48) for whoever lands the
+  entitlement substrate.
+- The body-adapter positioned-TEXT mapping slice: V8's `Expected ':' after property name in JSON
+  at position N (line L column C).` texts verbatim (serde's differ within the same
+  envelope/class/status — residual row 9).
+- processPayload's presets application + field `validation` FILTER rules (the FailedValidation
+  filter family) stay unported — the presence slice is the landed subset.
+- Rebase onto origin/main when the main chain pushes (the wave's base predates the oracle/perf
+  merges being pushed; b2b7ef2 is already merged into local main, the wave rides on top).
+- The pg apply-variant battery rider (DIRECTUS_PG_TEST flag, schema_apply_pg patterns) for the
+  FK-integrity chain on another dialect.
+
+**risks**
+- The oracle forks: :8070 (the capture wave's instance) is still ALIVE with the data state pinned
+  by the captures; the :8074 private replay boot has shut down since its replay (the db persists
+  at /tmp/opencode/dr-grc2-probe.db) — re-boot with the documented recipe (bootstrap BEFORE dev,
+  fresh sqlite) if a re-verification is ever needed; :8055/:8060/:8062/:8066/:8068/:8072/:8073
+  belong to other waves/agents. Never point a probe at these without a fresh bootstrap (the
+  artifacts' premise is the replayed state, not a live shared instance).
+- The :memory: sqlite pool quirk surfaced: the POOL collapses to sequential reuse only in
+  single-flight tests; a tx opened from the pool can move the seed connection — the battery's
+  cross-connection proofs ride API-visible states (dupe re-posts) instead of raw SQL counts
+  (schema_apply's table_names pattern for the physical proofs). Any battery reading a tx-committed
+  state over the pool should use API proofs first.
+- The findings register's `remediation_ref` rows name this wave's commits — merge order changes
+  the refs' reach, not the bytes.

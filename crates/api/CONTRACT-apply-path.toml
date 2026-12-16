@@ -1,0 +1,163 @@
+# GRC-2 apply-path control contract (CONTRACT-apply-path.toml)
+#
+# The write path = the schema-apply POSTs (POST /collections, /relations,
+# /permissions (+ /policies)) and the /items create lane they gate. This
+# file is the machine-checked control-objective map: crates/api/tests/
+# grc2_apply_path.rs carries `contract_apply_path_controls()` which parses it
+# (toml dev-dep) and asserts every control row (id, routes, gate, fork
+# citation, 800-53 citation, ontology citation) plus the findings register
+# coverage. Fork head pinned: 4302fe6eafc81c15edf74f57789a123af2f1d085.
+# Oracle evidence: goldens/grc/apply-path-captures.json (the :8070 capture
+# wave), goldens/grc/apply-path-fork-replay.json (the private :8074 replay),
+# goldens/grc/apply-path-vitest-oracle.json (the fork's vitest envelope
+# specs), goldens/grc/findings-apply-path.json (the CWE-typed register,
+# validator-verified against .scanning/findings-schema.json).
+
+schema = "grc.apply-path-controls/v1"
+fork_head = "4302fe6eafc81c15edf74f57789a123af2f1d085"
+branch = "control-test/apply-path"
+
+# ── the write path's control objectives ─────────────────────────────────────
+# 800-53 = NIST SP 800-53 Rev. 5 control families (AC access control, CM
+# configuration control, SI system integrity). ontology = CWE / CAPEC /
+# ATT&CK ids for the MITRED knowledge-ontology join.
+
+[[controls]]
+id = "A"
+routes = ["/collections", "/relations"]
+gate = "the admin-only service gate — a non-entitled principal answers the bare FORBIDDEN fork byte, never 200"
+fork_cite = "api/src/services/collections.ts:67 (CollectionsService.createOne), api/src/services/relations.ts:193 (RelationsService.createOne)"
+80053 = ["AC-3", "AC-6(2)", "CM-5(1)"]
+ontology = ["CWE-862", "CWE-285", "CAPEC-1", "T1068"]
+tests = ["co_a_admin_only_gates_on_collections_and_relations", "co_g_no_200_answered_to_unauthorized_creates"]
+
+[[controls]]
+id = "B"
+routes = ["/collections"]
+gate = "the protected `directus_` prefix (+ `/`, padding, whitespace, non-string, duplicate, schema/meta requirement) — byte-exact InvalidPayload reasons"
+fork_cite = "api/src/services/collections.ts:70-91"
+80053 = ["CM-5(1)", "SI-10"]
+ontology = ["CWE-20", "CAPEC-240"]
+tests = ["co_b_collections_protected_prefix_and_identifier_shapes"]
+
+[[controls]]
+id = "C"
+routes = ["/collections"]
+gate = "the batch createMany rides ONE transaction scope — a member failure rolls the whole batch back (no half-applied DDL)"
+fork_cite = "api/src/services/collections.ts:113-121 (transaction(trx))"
+80053 = ["CM-5(1)", "SI-6"]
+ontology = ["CWE-754"]
+tests = ["co_c_collections_batch_transaction_rollback"]
+
+[[controls]]
+id = "D"
+routes = ["/relations", "/items/:collection"]
+gate = "referential integrity: collection/field existence, primary-key protection, related collection existence, the duplicate-relation check, then the physical FK (orphans 400 `Invalid foreign key.`)"
+fork_cite = "api/src/services/relations.ts:204-238 (the validation chain) + dialects/sqlite.ts extractError (the FK class)"
+80053 = ["AC-3", "SI-10"]
+ontology = ["CWE-20", "CWE-862"]
+tests = ["co_d_relations_referential_integrity_chain"]
+
+[[controls]]
+id = "E"
+routes = ["/permissions"]
+gate = "the vertical escalation ladder: no create row → 403 collection-forbidden (byte-exact); create row only → 204 no-payload read-back (the controller's Forbidden → next() translation); +read row → 200 with the cast-csv row"
+fork_cite = "api/src/permissions/modules/process-payload/process-payload.ts:47-64 + controllers/permissions.ts:21-51"
+80053 = ["AC-3", "AC-6(2)"]
+ontology = ["CWE-862", "CWE-288", "CAPEC-1", "T1098"]
+tests = ["co_e_permissions_vertical_escalation_ladder", "co_j_permission_fields_csv_cast_readback"]
+
+[[controls]]
+id = "F"
+routes = ["/permissions"]
+gate = "the horizontal fields-allowlist gate: fieldsAllowed ⊇ payload keys or the fields-forbidden byte (singular/plural `\", \"` join)"
+fork_cite = "api/src/permissions/modules/process-payload/process-payload.ts:55-64 + process-ast/utils/validate-path/create-error.ts"
+80053 = ["AC-4", "AC-6(2)"]
+ontology = ["CWE-285", "CAPEC-212"]
+tests = ["co_f_permissions_horizontal_fields_gate"]
+
+[[controls]]
+id = "G"
+routes = ["/collections", "/relations", "/permissions", "/policies"]
+gate = "the 200-answered regression gate (the worked precedent: the wave-1 create gate ran the read action; read-row-only principals wrote) — every non-entitled principal × every apply route answers 4xx of the captured class, including the batch lane"
+fork_cite = "api/src/services/items.ts:123 (assertCollectionActive + the action-true gate); the grc-pack wave-1 findings"
+80053 = ["AC-3", "AC-6(2)"]
+ontology = ["CWE-862", "CAPEC-1", "T1068"]
+tests = ["co_g_no_200_answered_to_unauthorized_creates"]
+
+[[controls]]
+id = "H"
+routes = ["/collections", "/relations", "/permissions", "/policies"]
+gate = "the body gate: strict-mode first-char families (object/array/empty pass; null/true/false/number/string fabricated bytes; whitespace/EOF families; the positioned families) — live-replayed per dialect-neutral byte table"
+fork_cite = "api/node_modules body-parser@2.4.0 lib/types/json.js:75-131 (createStrictSyntaxError) + the live :8074 replay rows 3-14"
+80053 = ["AC-3", "SI-10", "SI-11"]
+ontology = ["CWE-20", "CWE-754"]
+tests = ["co_h_body_literal_families"]
+
+[[controls]]
+id = "I"
+routes = ["/policies", "/permissions"]
+gate = "the required-field presence gate (the _submitted/_nnull fieldValidationRules slice) — FAILED_VALIDATION envelope bytes (field/path/type, code last) for missing/NULL required columns"
+fork_cite = "api/src/permissions/modules/process-payload/process-payload.ts:66-113 + is-field-nullable.ts + packages/constants/src/fields.ts:115 (GENERATE_SPECIAL) + packages/validation/src/errors/failed-validation.ts"
+80053 = ["SI-10", "SI-11"]
+ontology = ["CWE-20"]
+tests = ["co_i_policies_required_field_presence"]
+
+[[controls]]
+id = "J"
+routes = ["/permissions"]
+gate = "the `directus_permissions.fields` cast-csv system field — CSV stored on the write, the array read-back (the fork's system-data special)"
+fork_cite = "api/src/services/permissions.ts (readByQuery shaping) + system-data specials"
+80053 = ["SI-6"]
+ontology = []
+tests = ["co_j_permission_fields_csv_cast_readback"]
+
+# ── the adversarial personas (the capture wave's identity matrix) ───────────
+
+[[personas]]
+id = "plain"
+shape = "app-access policy, NO permission rows — the vertical-escalation probe"
+token = "grc2-token-plain"
+
+[[personas]]
+id = "read"
+shape = "read-row-only principal (rows granted through the rung's own gate)"
+token = "grc2-token-read"
+
+[[personas]]
+id = "service"
+shape = "the ladder principal — create/read rows granted THROUGH the rung's gate, no admin_access"
+token = "grc2-token-service"
+
+[[personas]]
+id = "anonymous"
+shape = "no Authorization header (the unauthenticated probe)"
+no_header = true
+
+[[personas]]
+id = "bad-token"
+shape = "bogus bearer (the identity gate's credentials class)"
+token = "grc2-bogus-token"
+
+# ── residuals (findings-apply-path.json keeps the live bytes) ────────────────
+
+[[residuals]]
+id = "restricted-resource-entitlement-gate"
+finding = "grc2-restricted-resource-entitlement-gate-residual"
+note = "the fork's licence gate (custom_permission_rules_enabled → RESOURCE_RESTRICTED 403) is upstream-only: no entitlement substrate in this rung; the live fork bytes are pinned (replay rows 12/48) for the milestone that lands the entitlement seam"
+
+[[residuals]]
+id = "body-positioned-text-mapping"
+finding = "grc2-body-positioned-text-mapping-residual"
+note = "the serde/V8 positioned parse-error TEXTS differ within the same envelope/class/status; the strict, EOF, whitespace and empty families are byte-exact (live rows 3-14)"
+
+[[residuals]]
+id = "process-payload-presets-and-filter-rules"
+finding = "grc2-process-payload-filter-rules-residual"
+note = "processPayload's presets application and the field `validation` FILTER rules (the FailedValidationError filter family) stay unported — the presence slice (CO-I) is the landed byte-exact subset"
+
+[findings]
+register = "crates/api/tests/goldens/grc/findings-apply-path.json"
+schema = "mitred.findings/v1"
+fixed = ["grc2-create-gate-read-action-403-parity", "grc2-body-null-literal-accept", "grc2-body-quote-escaping-divergence", "grc2-body-ws-and-structural-families", "grc2-policies-required-presence-missing", "grc2-schema-only-create-false-forbidden", "grc2-sqlite-fk-violation-served-503"]
+residual = ["grc2-restricted-resource-entitlement-gate-residual", "grc2-process-payload-filter-rules-residual", "grc2-body-positioned-text-mapping-residual"]

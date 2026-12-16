@@ -71,6 +71,53 @@ impl LicenseInvalidFailure {
     }
 }
 
+/// The FailedValidation extension payload — Boxed: the variant keeps the
+/// taxonomy's size discipline (clippy `result_large_err` — the envelope
+/// enum must stay small; the pre-existing variants sit well under the
+/// 240-byte ceiling).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailedValidationExt {
+    /// The violated field.
+    pub field: String,
+    /// The item path before the field (empty at the top level).
+    pub path: Vec<Value>,
+    /// The violated rule type (`required`, `nnull`, `email`, …).
+    pub r#type: String,
+    /// The allowed value(s) for the `valid` family (`eq`/`in`/`gt`/…).
+    pub valid: Option<Value>,
+    /// The forbidden value(s) for the `invalid` family (`neq`/`nin`/…).
+    pub invalid: Option<Value>,
+    /// The matched text for the `contains` family.
+    pub substring: Option<String>,
+}
+
+/// The boxed-variant convenience constructors (the create-gate's rule misses).
+impl FailedValidationExt {
+    /// A top-level `required` miss — `_submitted` fails for the field.
+    pub fn required(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            path: Vec::new(),
+            r#type: "required".to_owned(),
+            valid: None,
+            invalid: None,
+            substring: None,
+        }
+    }
+
+    /// A top-level `nnull` miss — `_nnull` fails for the field.
+    pub fn nnull(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            path: Vec::new(),
+            r#type: "nnull".to_owned(),
+            valid: None,
+            invalid: None,
+            substring: None,
+        }
+    }
+}
+
 /// The exceptions the Node API can put on the wire. Variant names mirror the
 /// upstream classes with the `Error` suffix dropped
 /// (`InvalidCredentialsError` → [`DirectusError::InvalidCredentials`], …).
@@ -78,7 +125,7 @@ impl LicenseInvalidFailure {
 /// `NotImplemented` is the only non-upstream variant: it is the M0–M3
 /// fallback-to-Node valve and must never reach a client through the native
 /// rung — the router intercepts it (crates/router, docs/MIGRATION_PHASES.md).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DirectusError {
     /// **AddonNotAvailableError** · `ADDON_NOT_AVAILABLE` · 409
     AddonNotAvailable,
@@ -115,6 +162,16 @@ pub enum DirectusError {
         /// Upstream `reason?: string`, omitted from the wire when absent.
         reason: Option<String>,
     },
+    /// **FailedValidationError** · `FAILED_VALIDATION` · 400
+    ///
+    /// The field-validation family — the fork carries this error in
+    /// `@directus/validation`, not `packages/errors` (fork citations:
+    /// `packages/validation/src/errors/failed-validation.ts`
+    /// messageConstructor + `utils/joi-to-error-extensions.ts`; the create
+    /// gate renders it from `processPayload`'s `_submitted`/`_nnull`
+    /// fieldValidationRules and Joi's `any.required` mapping). The typed
+    /// suffix arms mirror the fork's full `messageConstructor` switch.
+    FailedValidation(Box<FailedValidationExt>),
     /// **HitRateLimitError** · `REQUESTS_EXCEEDED` · 429
     ///
     /// The message is fixed at construction time against `Date.now()`
@@ -341,6 +398,7 @@ impl DirectusError {
             Self::ContainsNullValues { .. } => "CONTAINS_NULL_VALUES",
             Self::ContentTooLarge => "CONTENT_TOO_LARGE",
             Self::EmailLimitExceeded { .. } => "EMAIL_LIMIT_EXCEEDED",
+            Self::FailedValidation { .. } => "FAILED_VALIDATION",
             Self::Forbidden { .. } => "FORBIDDEN",
             Self::HitRateLimit { .. } => "REQUESTS_EXCEEDED",
             Self::IllegalAssetTransformation { .. } => "ILLEGAL_ASSET_TRANSFORMATION",
@@ -390,6 +448,7 @@ impl DirectusError {
             Self::ContainsNullValues { .. } => 400,
             Self::ContentTooLarge => 413,
             Self::EmailLimitExceeded { .. } => 429,
+            Self::FailedValidation { .. } => 400,
             Self::Forbidden { .. } => 403,
             Self::HitRateLimit { .. } => 429,
             Self::IllegalAssetTransformation { .. } => 400,
@@ -511,6 +570,125 @@ impl DirectusError {
             Self::InvalidIp => "Invalid IP address.".into(),
             Self::InvalidOtp => "Invalid user OTP.".into(),
             Self::InvalidPayload { reason } => format!("Invalid payload. {reason}."),
+            Self::FailedValidation(ext) => {
+                let FailedValidationExt {
+                    field,
+                    path,
+                    r#type,
+                    valid,
+                    invalid,
+                    substring,
+                } = &**ext;
+
+                let at_path = if path.is_empty() {
+                    String::new()
+                } else {
+                    let pieces = path
+                        .iter()
+                        .map(|piece| match piece {
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    format!(" at \"{pieces}\"")
+                };
+
+                let mut message = format!("Validation failed for field \"{field}\"{at_path}.");
+
+                if let Some(valid) = valid {
+                    match r#type.as_str() {
+                        "eq" => {
+                            message += &format!(" Value has to be {}.", quote_valid(valid));
+                        }
+                        "ieq" => {
+                            message += &format!(
+                                " Value has to be {} (case-insensitive).",
+                                quote_valid(valid)
+                            );
+                        }
+                        "lt" => {
+                            message +=
+                                &format!(" Value has to be less than {}.", quote_valid(valid))
+                        }
+                        "lte" => {
+                            message += &format!(
+                                " Value has to be less than or equal to {}.",
+                                quote_valid(valid)
+                            );
+                        }
+                        "gt" => {
+                            message +=
+                                &format!(" Value has to be greater than {}.", quote_valid(valid));
+                        }
+                        "gte" => {
+                            message += &format!(
+                                " Value has to be greater than or equal to {}.",
+                                quote_valid(valid)
+                            );
+                        }
+                        "in" => {
+                            message += &format!(" Value has to be one of {}.", quote_list(valid));
+                        }
+                        _ => {}
+                    }
+                }
+
+                if let Some(invalid) = invalid {
+                    match r#type.as_str() {
+                        "neq" => {
+                            message += &format!(" Value can't be {}.", quote_valid(invalid));
+                        }
+                        "nieq" => {
+                            message += &format!(
+                                " Value can't be {} (case-insensitive).",
+                                quote_valid(invalid)
+                            );
+                        }
+                        "nin" => {
+                            message += &format!(" Value can't be one of {}.", quote_list(invalid));
+                        }
+                        _ => {}
+                    }
+                }
+
+                if let Some(substring) = substring {
+                    match r#type.as_str() {
+                        "contains" => message += &format!(" Value has to contain \"{substring}\"."),
+                        "icontains" => {
+                            message += &format!(
+                                " Value has to contain \"{substring}\" (case-insensitive)."
+                            );
+                        }
+                        "ncontains" => {
+                            message += &format!(" Value can't contain \"{substring}\".");
+                        }
+                        "nicontains" => {
+                            message += &format!(
+                                " Value can't contain \"{substring}\" (case-insensitive)."
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+
+                match r#type.as_str() {
+                    "null" => message += " Value has to be null.",
+                    "nnull" => message += " Value can't be null.",
+                    "empty" => message += " Value has to be empty.",
+                    "nempty" => message += " Value can't be empty.",
+                    "required" => message += " Value is required.",
+                    "regex" => message += " Value doesn't have the correct format.",
+                    "email" => message += " Value has to be a valid email address.",
+                    "unsafe" => message += " Value is not a safe number.",
+                    _ => {
+                        // An unmapped type rides the bare prefix (the fork's
+                        // constructor falls through the whole switch too).
+                    }
+                }
+
+                message
+            }
             Self::InvalidPathParameter { reason } => format!("Invalid path parameter. {reason}."),
             Self::InvalidProviderConfig { .. } => "Invalid config.".into(),
             Self::InvalidProvider => "Invalid provider.".into(),
@@ -696,6 +874,24 @@ impl DirectusError {
             Self::InvalidPayload { reason } => {
                 m.insert("reason".into(), reason.clone().into());
             }
+            Self::FailedValidation(ext) => {
+                // The fork's extension insertion order: field, path, then the
+                // rule type, then the comparison value it carries
+                // (`joiValidationErrorItemToErrorExtensions`); `code` stays
+                // last (the `errorHandler` spread).
+                m.insert("field".into(), ext.field.clone().into());
+                m.insert("path".into(), Value::Array(ext.path.clone()));
+                m.insert("type".into(), ext.r#type.clone().into());
+                if let Some(valid) = &ext.valid {
+                    m.insert("valid".into(), valid.clone());
+                }
+                if let Some(invalid) = &ext.invalid {
+                    m.insert("invalid".into(), invalid.clone());
+                }
+                if let Some(substring) = &ext.substring {
+                    m.insert("substring".into(), substring.clone().into());
+                }
+            }
             Self::InvalidPathParameter { reason } => {
                 m.insert("reason".into(), reason.clone().into());
             }
@@ -828,6 +1024,27 @@ fn opt_string(value: &Option<String>) -> Value {
         Some(value) => Value::String(value.clone()),
         None => Value::Null,
     }
+}
+
+/// The FailedValidation `valid`/`invalid` rendering — the fork's
+/// `"${val}"` piece template (`messageConstructor`); strings keep the inner
+/// quote pair, numbers/bools render bare.
+fn quote_valid(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("\"{text}\""),
+        other => other.to_string(),
+    }
+}
+
+/// The `in`/`nin` list rendering — the fork's `toArray(valid).map((val) =>
+/// `"${val}"`).join(', ')`.
+fn quote_list(value: &Value) -> String {
+    let pieces: Vec<String> = match value {
+        Value::Array(items) => items.iter().map(quote_valid).collect(),
+        single => vec![quote_valid(single)],
+    };
+
+    pieces.join(", ")
 }
 
 /// Upstream pattern: `'Value ' (+ `"${value}" ` / `for field "${field}" ` /
@@ -999,6 +1216,11 @@ mod tests {
                 },
                 "EMAIL_LIMIT_EXCEEDED",
                 429,
+            ),
+            (
+                DirectusError::FailedValidation(Box::new(FailedValidationExt::required("name"))),
+                "FAILED_VALIDATION",
+                400,
             ),
             (DirectusError::Forbidden { reason: None }, "FORBIDDEN", 403),
             (
@@ -1246,6 +1468,55 @@ mod tests {
         assert_eq!(
             extensions,
             json!({ "collection": "articles", "field": null, "code": "NOT_NULL_VIOLATION" })
+        );
+    }
+
+    /// The `_submitted`/`_nnull` required-field family — the fork's
+    /// `failed-validation.ts messageConstructor` bytes, live-replayed on the
+    /// private probe boot (`apply-path-fork-replay.json` row 13):
+    /// `Validation failed for field "name". Value is required.` with the
+    /// field/path/type extensions before `code`.
+    #[test]
+    fn failed_validation_required_wire_shape() {
+        let error =
+            DirectusError::FailedValidation(Box::new(FailedValidationExt::required("name")));
+        assert_eq!(
+            error.message(),
+            "Validation failed for field \"name\". Value is required."
+        );
+        let entry = crate::envelope::ErrorEntry::from_directus(&error);
+        let serialized = serde_json::to_string(&entry).expect("entry serializes");
+        assert_eq!(
+            serialized,
+            r#"{"message":"Validation failed for field \"name\". Value is required.","extensions":{"field":"name","path":[],"type":"required","code":"FAILED_VALIDATION"}}"#
+        );
+    }
+
+    /// The `_nnull` family's message suffix (fork `nnull` switch arm).
+    #[test]
+    fn failed_validation_nnull_message() {
+        let error = DirectusError::FailedValidation(Box::new(FailedValidationExt::nnull("policy")));
+        assert_eq!(
+            error.message(),
+            "Validation failed for field \"policy\". Value can't be null."
+        );
+    }
+
+    /// Nested paths render ` at "a.b"` and the `eq` family quotes the value
+    /// (fork `atPath` + `valid` arms).
+    #[test]
+    fn failed_validation_nested_eq_message() {
+        let error = DirectusError::FailedValidation(Box::new(FailedValidationExt {
+            field: "field-a".into(),
+            path: vec![Value::String("meta".into())],
+            r#type: "eq".into(),
+            valid: Some(Value::Number(1.into())),
+            invalid: None,
+            substring: None,
+        }));
+        assert_eq!(
+            error.message(),
+            "Validation failed for field \"field-a\" at \"meta\". Value has to be 1."
         );
     }
 

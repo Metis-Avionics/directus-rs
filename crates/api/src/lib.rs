@@ -14,6 +14,7 @@
 //! the db crate's DDL emitter mirrors.
 
 mod auth;
+mod body;
 pub mod collections;
 pub mod grc;
 pub mod http;

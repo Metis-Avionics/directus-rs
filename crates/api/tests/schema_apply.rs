@@ -872,11 +872,14 @@ async fn post_permissions_and_policies_write_the_row_shapes() {
         "INVALID_FOREIGN_KEY"
     );
 
-    // Anonymous posts too — fork-verbatim: the items createOne runs
-    // `assertCollectionActive('create')` only; there is NO permission-row
-    // write gate on the system-table POST routes (the fork's
-    // PermissionsService.createOne adds just the license gate, out of this
-    // rung's scope). The row lands.
+    // Anti-escalation (fork-verbatim, live-pinned): the items createOne's
+    // `processPayload` gate runs for EVERY non-admin — the fork's
+    // PermissionsService.createOne → super.createOne carries the
+    // fetchPermissions('create') + fields-allowlist gates
+    // (process-payload.ts:47-64). Anonymous answers the capture row 46
+    // bytes (the 200-answered precedent's own regression row — the
+    // pre-fork-truth battery expected 200; corrected with the replay
+    // evidence).
     let (status, body) = post_json(
         &fixture.app,
         "/permissions",
@@ -885,10 +888,18 @@ async fn post_permissions_and_policies_write_the_row_shapes() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 403, "{body}");
+    let parsed: Value = serde_json::from_str(&body).expect("envelope");
+    assert_eq!(
+        parsed["errors"][0]["message"],
+        "You don't have permission to access collection \"directus_permissions\" or it does not exist. Queried in root."
+    );
+    assert_eq!(parsed["errors"][0]["extensions"]["code"], "FORBIDDEN");
 
-    // A granted principal posts rows through the same route: permission
-    // rows land for every accountability.
+    // A granted principal posts rows through the same route — AFTER the
+    // admin grants their policy a create row (the fork's gate requires a
+    // `create` row on the table; a read row does NOT a creator make — the
+    // 200-answered precedent).
     //
     // Bind a persona: role + access + user rows for the granted policy.
     fixture
@@ -900,6 +911,38 @@ async fn post_permissions_and_policies_write_the_row_shapes() {
         ])
         .await
         .expect("persona");
+
+    // before the grant: the same principal answers the collection-forbidden
+    // class (no create rows on directus_permissions)
+    let (status, body) = post_json(
+        &fixture.app,
+        "/permissions",
+        &json!({"policy": "policy-battery-1", "collection": "perm_notes", "action": "create", "fields": "*"}).to_string(),
+        Some("granted-token"),
+    )
+    .await;
+    assert_eq!(status, 403, "a read-only policy cannot write: {body}");
+
+    // the admin grants the create row (through the same rung)
+    let grant = json!({"policy": "policy-battery-1", "collection": "directus_permissions", "action": "create", "fields": "*", "permissions": null, "validation": null});
+    let (status, _body) = post_json(
+        &fixture.app,
+        "/permissions",
+        &grant.to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // + the read row so the create's read-back flows (200 not 204)
+    let grant = json!({"policy": "policy-battery-1", "collection": "directus_permissions", "action": "read", "fields": "*", "permissions": null, "validation": null});
+    let (status, _body) = post_json(
+        &fixture.app,
+        "/permissions",
+        &grant.to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200);
 
     let (status, body) = post_json(
         &fixture.app,
