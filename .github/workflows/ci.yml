@@ -26,7 +26,10 @@ jobs:
       - name: cargo-deny binary
         uses: taiki-e/install-action@cargo-deny
 
-      - name: Run the nine-step program gate
+      - name: cargo-machete binary
+        uses: taiki-e/install-action@cargo-machete
+
+      - name: Run the ten-step program gate
         run: cargo xtask ci
 
       - name: Loom model run (cheap, deterministic)

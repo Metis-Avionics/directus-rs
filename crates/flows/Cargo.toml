@@ -39,7 +39,6 @@ daf-crypto = { workspace = true }
 uuid = { workspace = true }
 # `_regex` filter compare values (fork: JS RegExp — flavor ledger row).
 regex = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -58,3 +57,10 @@ loom-tests = ["dep:loom"]
 [dev-dependencies]
 proptest = { workspace = true }
 toml = { workspace = true }
+
+[package.metadata.cargo-machete]
+# loom is a feature-carrier: the dep-loom consumer is the `loom-tests`
+# feature (the ext-host pattern, CONTRACT.toml [loom]); the default-feature
+# walk never selects it, so machete flags what is actually consumed when the
+# feature is on.
+ignored = ["loom"]
