@@ -56,8 +56,9 @@ fn deno_core_pin_and_optional_edge_agree() {
     );
 }
 
-/// daf-messaging: the git+rev dep with the exact pin and the recorded
-/// post-publish flip (crates.io max stable 0.3.1 < theDAF line 0.3.4).
+/// daf-messaging + daf-crypto: the flip LANDED — version-only registry pins on
+/// the published line (crates.io caught up: messaging 0.3.4, crypto re-banded
+/// 0.3.5 carrying thesix =0.6.2 to the index — theD A F heal, PRs #63/#64).
 #[test]
 fn daf_messaging_git_pin_and_flip_row() {
     let workspace = workspace_manifest();
@@ -65,18 +66,11 @@ fn daf_messaging_git_pin_and_flip_row() {
     assert_eq!(
         messaging["version"].as_str().expect("version"),
         "=0.3.4",
-        "the exact pin rides the git dep (flip row: CONTRACT [platform])"
+        "the exact pin rides the registry row (the flip landed)"
     );
-    let git = messaging["git"].as_str().expect("git source");
     assert!(
-        git.ends_with("Metis-Avionics/theDAF.git"),
-        "the pinned platform source carries the org scope: {git}"
-    );
-    let rev = messaging["rev"].as_str().expect("rev");
-    assert_eq!(
-        rev.len(),
-        40,
-        "a full-commit pin (determinism over freshness, [watching]-style)"
+        messaging.get("git").is_none() && messaging.get("rev").is_none(),
+        "the registry pin carries NO git/rev edge — the platform line is crates.io-only from the flip on"
     );
 
     let contract = contract();
@@ -91,8 +85,8 @@ fn daf_messaging_git_pin_and_flip_row() {
     let crypto = &workspace["workspace"]["dependencies"]["daf-crypto"];
     assert_eq!(
         crypto["version"].as_str().expect("version"),
-        "=0.3.4",
-        "the keyring dep shares the publishing-line pin"
+        "=0.3.5",
+        "the keyring dep rides the heal band (0.3.5 = the thesix =0.6.2 index carrier — theD A F PR #64)"
     );
 }
 
