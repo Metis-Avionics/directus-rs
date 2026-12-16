@@ -25,9 +25,9 @@ members = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.99"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
-repository = "https://github.com/RAliane-REBORN/directus-rs"
+repository = "https://github.com/Metis-Avionics/directus-rs"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -39,21 +39,21 @@ missing_docs = "warn"
 
 [workspace.dependencies]
 # ── internal crates ──────────────────────────────────────────────
-directus-core = { path = "crates/core", version = "0.1.0" }
-directus-schema = { path = "crates/schema", version = "0.1.0" }
-directus-db = { path = "crates/db", version = "0.1.0" }
-directus-auth = { path = "crates/auth", version = "0.1.0" }
-directus-permissions = { path = "crates/permissions", version = "0.1.0" }
-directus-query = { path = "crates/query", version = "0.1.0" }
-directus-cache = { path = "crates/cache", version = "0.1.0" }
-directus-store = { path = "crates/store", version = "0.1.0" }
-directus-agents = { path = "crates/agents", version = "0.1.0" }
-directus-router = { path = "crates/router", version = "0.1.0" }
-directus-flows = { path = "crates/flows", version = "0.1.0" }
-directus-web = { path = "crates/web", version = "0.1.0" }
-directus-testkit = { path = "testkit", version = "0.1.0" }
-directus-xtest = { path = "crates/xtest", version = "0.1.0" }
-directus-mcp = { path = "crates/mcp", version = "0.1.0" }
+directus-core = { path = "crates/core", version = "0.1.1" }
+directus-schema = { path = "crates/schema", version = "0.1.1" }
+directus-db = { path = "crates/db", version = "0.1.1" }
+directus-auth = { path = "crates/auth", version = "0.1.1" }
+directus-permissions = { path = "crates/permissions", version = "0.1.1" }
+directus-query = { path = "crates/query", version = "0.1.1" }
+directus-cache = { path = "crates/cache", version = "0.1.1" }
+directus-store = { path = "crates/store", version = "0.1.1" }
+directus-agents = { path = "crates/agents", version = "0.1.1" }
+directus-router = { path = "crates/router", version = "0.1.1" }
+directus-flows = { path = "crates/flows", version = "0.1.1" }
+directus-web = { path = "crates/web", version = "0.1.1" }
+directus-testkit = { path = "testkit", version = "0.1.1" }
+directus-xtest = { path = "crates/xtest", version = "0.1.1" }
+directus-mcp = { path = "crates/mcp", version = "0.1.1" }
 
 # ── external, exact pins (convention: see AGENTS.md) ─────────────
 tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time"] }
@@ -175,8 +175,8 @@ async-trait = "=0.1.92"
 # replaces the former sibling path dep (…/theDAF/…), which only resolved where
 # both repos sit side-by-side: CI and every foreign clone died at workspace
 # manifest load (runs 49587057168, 49615654484).
-daf-messaging = { git = "https://github.com/Metis-Avionics/theDAF.git", rev = "97a9a7981fa51ecc8af41c0e36722488117dc523", version = "=0.3.4" }
-daf-crypto = { git = "https://github.com/Metis-Avionics/theDAF.git", rev = "97a9a7981fa51ecc8af41c0e36722488117dc523", version = "=0.3.4" }
+daf-messaging = { version = "=0.3.4" }
+daf-crypto = { version = "=0.3.5" }
 # ── flows `exec` op engine (doctrine Q7=B) ────────────────────────
 rquickjs = { version = "=0.15.0", features = ["futures"] }
 # ── Track C console (crates/web) ─────────────────────────────────
@@ -198,7 +198,7 @@ rmcp = { version = "=3.15.0", default-features = false, features = ["server", "m
 # the post-publish flip row updates this line). `token-bucket` is the
 # feature-gated FIXED-WINDOW limiter that reproduces the fork's
 # rate-limiter-flexible semantics (probed mapping: theDAF.toml [resilience]).
-daf-resilience = { git = "https://github.com/Metis-Avionics/theDAF.git", rev = "97a9a7981fa51ecc8af41c0e36722488117dc523", version = "=0.1.0", features = ["token-bucket"] }
+daf-resilience = { version = "=0.1.0", features = ["token-bucket"] }
 # ── GitHub Pages artifact task (xtask `pages`) ───────────────────
 # Markdown → static HTML renderer for the public-identity Pages site
 # (COMPATIBILITY.md + quirk ledger + README architecture summary). Verified

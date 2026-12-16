@@ -1140,8 +1140,9 @@ dependencies = [
 
 [[package]]
 name = "daf-crypto"
-version = "0.3.4"
-source = "git+https://github.com/Metis-Avionics/theDAF.git?rev=97a9a7981fa51ecc8af41c0e36722488117dc523#97a9a7981fa51ecc8af41c0e36722488117dc523"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c78aee04de4137e827b4ec3678ac02bc47ff2e7889318e81b467e4e177606a20"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1156,7 +1157,8 @@ dependencies = [
 [[package]]
 name = "daf-messaging"
 version = "0.3.4"
-source = "git+https://github.com/Metis-Avionics/theDAF.git?rev=97a9a7981fa51ecc8af41c0e36722488117dc523#97a9a7981fa51ecc8af41c0e36722488117dc523"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38f7ab1c9ffcc9b5b70b3b18dd79c15378530f7ab4464867f0f080603d3a7ff1"
 dependencies = [
  "async-trait",
  "daf-crypto",
@@ -1168,7 +1170,8 @@ dependencies = [
 [[package]]
 name = "daf-resilience"
 version = "0.1.0"
-source = "git+https://github.com/Metis-Avionics/theDAF.git?rev=97a9a7981fa51ecc8af41c0e36722488117dc523#97a9a7981fa51ecc8af41c0e36722488117dc523"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5af2425e91d06634331ebe8c0c14b0257d273348d7ce1d4eb0c79cd6172171f"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2084,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "directus-agents"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directus-core",
  "rig-core",
@@ -2093,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "directus-auth"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "directus-core",
@@ -2104,11 +2107,11 @@ dependencies = [
 
 [[package]]
 name = "directus-cache"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "directus-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directus-testkit",
  "serde",
@@ -2118,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "directus-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "openssl",
  "oracledb",
@@ -2135,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "directus-ext-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "daf-crypto",
@@ -2156,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "directus-flows"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "daf-crypto",
@@ -2178,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "directus-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "daf-resilience",
@@ -2198,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "directus-permissions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directus-core",
  "directus-db",
@@ -2208,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "directus-query"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "directus-core",
@@ -2223,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "directus-router"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directus-core",
  "tracing",
@@ -2231,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "directus-schema"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directus-cache",
  "directus-db",
@@ -2245,18 +2248,18 @@ dependencies = [
 
 [[package]]
 name = "directus-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directus-core",
 ]
 
 [[package]]
 name = "directus-testkit"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "directus-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "dioxus",
@@ -2273,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "directus-web-e2e"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directus-auth",
  "directus-db",
@@ -2286,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "directus-xtest"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "loom",
  "proptest",
@@ -2300,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "directus_api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "directus-auth",
@@ -6159,7 +6162,8 @@ dependencies = [
 [[package]]
 name = "thesix"
 version = "0.6.2"
-source = "git+https://github.com/Metis-Avionics/theSix.git?rev=7279d6226dbde1a9664dc5e855c1d507b78a3fb3#7279d6226dbde1a9664dc5e855c1d507b78a3fb3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24d2fccb0fbc0b0068d8318a1b8aa5c650dc3e33b9a50cefbbf7dfe4885b20ca"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -7566,7 +7570,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directus-auth",
  "directus-db",
@@ -7730,3 +7734,8 @@ dependencies = [
  "resb",
  "serde",
 ]
+
+[[patch.unused]]
+name = "thesix"
+version = "0.6.2"
+source = "git+https://github.com/Metis-Avionics/theSix.git?rev=7279d6226dbde1a9664dc5e855c1d507b78a3fb3#7279d6226dbde1a9664dc5e855c1d507b78a3fb3"
