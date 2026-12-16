@@ -1176,10 +1176,12 @@ this workspace) are skipped conservatively rather than parsed nested.
   FK-integrity chain on another dialect.
 
 **risks**
-- Two oracle forks now run on this box: :8070 (the capture wave's instance, data state pinned by
-  the captures) and :8074 (the private replay boot, fresh-dr-grc2-probe.db) — DO NOT point future
-  probes at :8074 without a fresh bootstrap (the replayed state is the battery's premise);
-  :8055/:8060/:8062/:8066/:8068/:8072/:8073 belong to other waves/agents.
+- The oracle forks: :8070 (the capture wave's instance) is still ALIVE with the data state pinned
+  by the captures; the :8074 private replay boot has shut down since its replay (the db persists
+  at /tmp/opencode/dr-grc2-probe.db) — re-boot with the documented recipe (bootstrap BEFORE dev,
+  fresh sqlite) if a re-verification is ever needed; :8055/:8060/:8062/:8066/:8068/:8072/:8073
+  belong to other waves/agents. Never point a probe at these without a fresh bootstrap (the
+  artifacts' premise is the replayed state, not a live shared instance).
 - The :memory: sqlite pool quirk surfaced: the POOL collapses to sequential reuse only in
   single-flight tests; a tx opened from the pool can move the seed connection — the battery's
   cross-connection proofs ride API-visible states (dupe re-posts) instead of raw SQL counts
