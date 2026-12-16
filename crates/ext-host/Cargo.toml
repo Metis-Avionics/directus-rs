@@ -34,6 +34,10 @@ async-trait = { workspace = true }
 # CONTRACT.toml / living.toml are TOML); the deterministic fail-closed walk
 # lives in src/policy_file.rs.
 toml = { workspace = true }
+# The module-loader manifest's content pins (ext-host.loader.v1 `sha256`
+# rows): SHA-256 over exactly the bytes served to the sandbox. The 0.10 pin
+# shares the lock's digest 0.10.7 tree (see the workspace row comment).
+sha2 = { workspace = true }
 # The ops:bridge allow-list is the flows engine's own registry table
 # (ONE authority — the bridge mirrors nothing); the flows crate compiles
 # without the `host` feature (rquickjs is not a V8 build).
