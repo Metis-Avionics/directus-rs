@@ -1,0 +1,73 @@
+{
+ "schema": "grc.apply-path-vitest-oracle/v1",
+ "fork_repo": "/home/mint/directus",
+ "fork_head": "4302fe6eafc81c15edf74f57789a123af2f1d085",
+ "generated_at": "2026-12-15T23:55:00Z",
+ "purpose": "The vitest-envelope oracle: the fork's OWN vitest specs pin the error envelope classes and the create-gate semantics the apply-path control battery byte-claims. Every spec below ran green on the pinned fork head at wave time; the class bytes were ALSO live-replayed on the private :8074 boot (apply-path-fork-replay.json) — two independent oracle lanes over the same envelope claims.",
+ "specs": [
+  {
+   "spec": "packages/errors/src/errors/invalid-payload.test.ts",
+   "tests": 2,
+   "class": "INVALID_PAYLOAD · 400 — the `Invalid payload. ${reason}.` template the body-gate families ride"
+  },
+  {
+   "spec": "packages/errors/src/errors/collection-inactive.test.ts",
+   "tests": 1,
+   "class": "COLLECTION_INACTIVE · 403 — the assertCollectionActive('create') family"
+  },
+  {
+   "spec": "packages/errors/src/errors/invalid-foreign-key.test.ts",
+   "tests": 7,
+   "class": "INVALID_FOREIGN_KEY · 400 — the /relations FK + /items orphan lane (CO-D)"
+  },
+  {
+   "spec": "packages/errors/src/errors/not-null-violation.test.ts",
+   "tests": 4,
+   "class": "NOT_NULL_VIOLATION · 400 — the constraint translation family"
+  },
+  {
+   "spec": "packages/errors/src/errors/record-not-unique.test.ts",
+   "tests": 5,
+   "class": "RECORD_NOT_UNIQUE · 400 — the constraint translation family"
+  },
+  {
+   "spec": "packages/errors/src/errors/contains-null-values.test.ts",
+   "tests": 1,
+   "class": "CONTAINS_NULL_VALUES · 400 — the write-path value validation family"
+  },
+  {
+   "spec": "packages/errors/src/create-error.test.ts",
+   "tests": 5,
+   "class": "the envelope factory — code-last extensions, status mapping (the rung's ErrorEntry contract)"
+  },
+  {
+   "spec": "api/src/permissions/modules/process-payload/process-payload.test.ts",
+   "tests": 18,
+   "class": "the create-gate: admin skip, empty-permissions forbidden, the fields-allowlist forbidden, the validation-rule slice (CO-E/CO-F/CO-I ports)"
+  },
+  {
+   "spec": "api/src/permissions/modules/assert-collection-active/assert-collection-active.test.ts",
+   "tests": 11,
+   "class": "the collection-active arm of the create gate"
+  }
+ ],
+ "totals": {
+  "files": 9,
+  "tests": 54,
+  "run": "pnpm --filter @directus/errors exec vitest run <specs> (25 tests, 7 files) + pnpm --filter @directus/api exec vitest run <specs> (29 tests, 2 files) — 23:11+23:20 runs, all green"
+ },
+ "live_replay": {
+  "artifact": "apply-path-fork-replay.json",
+  "boot": "PORT=8074, DB_CLIENT=sqlite3, fresh /tmp/opencode/dr-grc2-probe.db, `pnpm cli bootstrap` BEFORE `pnpm dev` (the captures' fork_reference recipe)",
+  "rows": 64,
+  "status_mix": {
+   "200": 16,
+   "400": 24,
+   "403": 22,
+   "401": 0,
+   "204": 1,
+   "500": 1
+  },
+  "note": "the 500 row = the pre-fix body-gate session's login riding the deleted-inode db (probe infrastructure, not a fork behavior row); the persona probes re-ran clean on the reset boot"
+ }
+}
