@@ -10,7 +10,7 @@ env:
 
 jobs:
   gate:
-    name: cargo xtask ci (fmt + clippy + test + doc + deny + loom-compile + contract + lint-rayon + policy)
+    name: cargo xtask ci (fmt + clippy + test + doc + deny + machete + loom-compile + contract + lint-rayon + policy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
