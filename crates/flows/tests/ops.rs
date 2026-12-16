@@ -88,11 +88,25 @@ async fn valve_rides_ladder(engine: &BuiltinFlowEngine, op_type: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn valve_set_is_the_seven_seam_dependent_ids() {
+async fn valve_set_is_the_remaining_seam_ids() {
     let engine = BuiltinFlowEngine::fork_default();
     for op_type in directus_flows::ops::VALVED_OPERATION_TYPES {
         valve_rides_ladder(&engine, op_type).await;
     }
+}
+
+/// The valve table is the THREE remaining seam ids (ai-* + json-web-token;
+/// the four item ops ride their store seam this wave — tests/item_ops.rs).
+#[test]
+fn valve_table_is_three() {
+    assert_eq!(
+        directus_flows::ops::VALVED_OPERATION_TYPES.as_slice(),
+        [
+            "ai-image".to_owned(),
+            "ai-text".to_owned(),
+            "json-web-token".to_owned(),
+        ]
+    );
 }
 
 // ── log ─────────────────────────────────────────────────────────────────────
