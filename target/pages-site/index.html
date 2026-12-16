@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>directus-rs — Rust strangler-fig migration of the Directus API</title>
+<style>
+body{font-family:ui-monospace,monospace;max-width:80ch;margin:1rem auto;padding:0 1rem;line-height:1.5;color:#1a1a1a;background:#fbfbfb}
+header h1{margin:.2rem 0}
+nav a{margin-right:.6rem}
+code{background:#eee;padding:.1em .3em}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ccc;padding:.3em .5em;text-align:left;vertical-align:top}
+footer{margin-top:2rem;border-top:1px solid #ccc;padding-top:.8rem;font-size:.85em;color:#555}
+</style>
+</head>
+<body>
+<header><h1>directus-rs</h1>
+<nav><a href="index.html">Architecture</a> · <a href="compatibility.html">Compatibility &amp; quirk ledger</a> · <a href="m5-progress.html">M5 checklist progress</a></nav></header>
+<main>
+<h1>directus-rs</h1>
+<p><strong>Rust strangler-fig migration of the Directus API</strong> (Node.js → Rust), running on the
+Metis-Avionics platform (theSix 0.6.0, daf-six, daf-crypto, daf-agents).</p>
+<p>Directus is a headless CMS/API over any SQL database. This repository rebuilds the
+API in Rust behind the running Node fork <strong>(<code>/home/mint/directus</code>, the behavioral
+oracle)</strong> using the strangler-fig pattern: every route exists as a per-route
+fallback ladder and moves up the ladder (node → proxy → native) only as each Rust
+implementation proves byte-level conformance.</p>
+<pre><code>┌ Native ─┐ full Rust implementation (M1: items-read engine, M4: writes/auth/…)
+↓
+┌ Proxy ──┐ Rust edge (M3: TLS 1.3 + hybrid ML-KEM, ML-DSA mTLS, governor policy)
+↓
+┌ Node ───┘ the un-migrated truth: the fork, called until M5 retirement
+</code></pre>
+<h2>Milestones</h2>
+<table><thead><tr><th>Phase</th><th>Scope</th><th>Status</th></tr></thead><tbody>
+<tr><td><strong>M0</strong></td><td>This scaffold: workspace, exception taxonomy + envelopes, <code>/server/ping</code> + <code>/server/info</code>, rung-ladder skeleton, CI gate. All crates compile green with real unit tests.</td><td>✅ done</td></tr>
+<tr><td><strong>M1</strong></td><td>Items-read engine conformance (query AST → SQL per dialect, permission gate, shadow conformance vs the fork)</td><td>scaffolded</td></tr>
+<tr><td><strong>M2</strong></td><td>External router split + sealed cache tier (six-tier daf-six cache, generation rebind, governor policy)</td><td>designed (<code>crates/cache</code>)</td></tr>
+<tr><td><strong>M3</strong></td><td>Rust edge: TLS 1.3 + hybrid ML-KEM, ML-DSA mTLS, governor rung ladder native→proxy→node</td><td>designed (<code>crates/router</code>)</td></tr>
+<tr><td><strong>M4+</strong></td><td>Writes, auth, assets, websocket, GraphQL + rig-based agents/MCP</td><td>designed (<code>crates/store</code>, <code>crates/agents</code>)</td></tr>
+<tr><td><strong>M5</strong></td><td>Node retirement</td><td>—</td></tr>
+</tbody></table>
+<p>The phase contracts live in <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/MIGRATION_PHASES.md"><code>docs/MIGRATION_PHASES.md</code></a>; conformance
+method (<code>blackbox</code> suite, shadow-diff harness, golden capture) in
+<a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/CONFORMANCE.md"><code>docs/CONFORMANCE.md</code></a>.</p>
+<h2>Crate map</h2>
+<table><thead><tr><th>Crate</th><th>Role</th><th>Status</th></tr></thead><tbody>
+<tr><td><code>crates/core</code></td><td>Exception taxonomy (fork-mirrored, 41 upstream classes + the <code>NotImplemented</code> valve), wire envelopes (<code>{ errors: [...] }</code> / <code>{ data }</code>)</td><td>ready</td></tr>
+<tr><td><code>crates/schema</code></td><td><code>SchemaOverview</code> / <code>CollectionsMap</code> / <code>FieldsMap</code> / <code>RelationsMap</code> domain types</td><td>scaffold</td></tr>
+<tr><td><code>crates/db</code></td><td><code>Dialect</code> (fork <code>DatabaseClient</code>/<code>Driver</code> vocabulary) + <code>SqlDialect</code> trait; <strong>no engine dep yet</strong></td><td>scaffold</td></tr>
+<tr><td><code>crates/auth</code></td><td>Session / token types (redacted <code>Debug</code> on tokens)</td><td>scaffold</td></tr>
+<tr><td><code>crates/permissions</code></td><td><code>$CURRENT_USER</code>-family variable kinds, Accountability, raw permission filter</td><td>scaffold</td></tr>
+<tr><td><code>crates/query</code></td><td>Query AST: fields / filter tree / sort / aggregate</td><td>scaffold</td></tr>
+<tr><td><code>crates/cache</code></td><td>Six-tier sealed cache seam + generation rebind</td><td>documented seam</td></tr>
+<tr><td><code>crates/store</code></td><td><code>DataAccess</code> / <code>CasRepository</code> (daf-repository semantics)</td><td>documented seam</td></tr>
+<tr><td><code>crates/agents</code></td><td>rig-based tool trait + NoopAgent valve</td><td>scaffold</td></tr>
+<tr><td><code>crates/mcp</code></td><td>MCP parity lane (rmcp =3.15.0): the fork's <code>/mcp</code> tool table on the workspace's own axum router — TokenBucket rate limit, static-token auth + OAuth seam, tools through the permission-gated <code>DataAccess</code> seam (MCP = parity-only lane; native daf-agents is primary)</td><td>scaffold (tools = loud valves until store wiring)</td></tr>
+<tr><td><code>crates/router</code></td><td>Governor rung ladder + <code>NotImplemented</code> valve dispatch</td><td>ready for M1</td></tr>
+<tr><td><code>crates/api</code></td><td>axum binary: <code>/server/ping</code>, <code>/server/info</code>, error wire contract, middleware wiring point</td><td>ready for M1</td></tr>
+<tr><td><code>xtask</code></td><td><code>cargo xtask ci</code> (fmt + clippy + test gate); <code>pages</code> renders the static GitHub-Public-Identity site (README + COMPATIBILITY + quirk ledger + Track C M5 progress — no JS)</td><td>ready</td></tr>
+<tr><td><code>testkit</code></td><td>Fault-injection stub, dev-only</td><td>ready</td></tr>
+</tbody></table>
+<h2>Platform integration (pending wave — do NOT add these path deps yet)</h2>
+<table><thead><tr><th>Dependency</th><th>Version</th><th>Lands in</th><th>Status</th><th>Pin rule</th></tr></thead><tbody>
+<tr><td><code>thesix</code></td><td><strong>0.6.0</strong></td><td>router governor</td><td>path dep until published</td><td><code>=0.6.0</code> exact</td></tr>
+<tr><td><code>daf-six</code></td><td><strong>0.3.2</strong></td><td><code>crates/cache</code> (six tiers), <code>crates/store</code> (repo backing)</td><td>path dep until published</td><td><code>=0.3.2</code> exact</td></tr>
+<tr><td><code>daf-crypto</code></td><td><strong>0.3.2</strong></td><td><code>crates/auth</code> + <code>crates/store</code> digests + M3 edge crypto</td><td>path dep until published</td><td><code>=0.3.2</code> exact</td></tr>
+<tr><td><code>daf-agents</code></td><td><strong>0.1.0</strong></td><td><code>crates/agents</code> runtime</td><td>path dep until published</td><td><code>=0.1.0</code> exact</td></tr>
+</tbody></table>
+<p>Full contracts: <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/PLATFORM_INTEGRATION.md"><code>docs/PLATFORM_INTEGRATION.md</code></a>.</p>
+<h2>Vendored dependencies (taken now)</h2>
+<table><thead><tr><th>Dependency</th><th>Version</th><th>Why now</th></tr></thead><tbody>
+<tr><td><code>rig-core</code></td><td><strong><code>0.48.0-rc.2</code></strong></td><td>agents tool surface exists in this scaffold (task spec pins it; verified on crates.io — newest version, <code>rust_version</code> 1.97.1, edition 2024; no deviation needed)</td></tr>
+</tbody></table>
+<h2>Conventions</h2>
+<p>Exact <code>=version</code> pins, <code>cargo xtask ci</code> as the only gate, loud degradation, conventional
+commits, session handover notes — see <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/AGENTS.md"><code>AGENTS.md</code></a>.</p>
+<h2>Quickstart</h2>
+<pre><code class="language-sh">just            # list recipes
+just ci         # the full gate (what CI runs)
+cargo run -p directus-api   # serve /server/ping + /server/info on :8055
+curl -s localhost:8055/server/ping   # → pong
+</code></pre>
+
+</main>
+<footer>
+<p><em>directus-rs</em> is an independent MIT-licensed Rust reimplementation of the Directus experience, distributed as an MSCL-1.0-GPL product derivative (notices: THIRD_PARTY_LICENSES.md); <em>Directus</em> is referenced nominatively as the behavioral source of truth. No affiliation, no endorsement, no product use of the name beyond factual reference.</p>
+<p>Static site — no JavaScript, no client code, generated from repository docs by <code>cargo xtask pages</code>.</p>
+</footer>
+</body>
+</html>
