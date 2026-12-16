@@ -41,6 +41,45 @@ pub fn collection_forbidden(collection: &str) -> DirectusError {
 
 /// Maps a storage failure onto the fork's 503 service-unavailable shape.
 pub fn db_error(error: directus_db::DbError) -> DirectusError {
+    // The constraint families ride the fork's dialect-extraction classes
+    // (`api/src/database/errors/dialects/{sqlite,pg,mysql,mssql}.ts`):
+    // foreign-key → InvalidForeignKey (400, `Invalid foreign key.`), unique
+    // → RecordNotUnique (400), not-null → NotNullViolation (400). The rest
+    // degrades loud (ServiceUnavailable with the engine's reason).
+    let text = error.to_string();
+
+    if text.contains("FOREIGN KEY constraint failed")
+        || text.contains("violates foreign key constraint")
+        || text.contains("a foreign key constraint fails")
+    {
+        return DirectusError::InvalidForeignKey {
+            collection: None,
+            field: None,
+            value: None,
+            constraint: None,
+        };
+    }
+
+    if text.contains("UNIQUE constraint failed")
+        || text.contains("violates unique constraint")
+        || text.contains("Duplicate entry")
+    {
+        return DirectusError::RecordNotUnique {
+            collection: None,
+            field: None,
+            value: None,
+            primary_key: None,
+        };
+    }
+
+    if text.contains("NOT NULL constraint failed") || text.contains("violates not-null constraint")
+    {
+        return DirectusError::NotNullViolation {
+            collection: None,
+            field: None,
+        };
+    }
+
     DirectusError::ServiceUnavailable {
         service: "database".into(),
         reason: error.to_string(),

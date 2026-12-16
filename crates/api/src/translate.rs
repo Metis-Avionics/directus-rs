@@ -12,44 +12,19 @@
 use directus_core::error::DirectusError;
 use directus_db::DbError;
 
-/// Translate one engine failure onto the fork's exception surface.
+/// Translate one engine failure onto the fork's exception surface. The
+/// constraint families are the shared seam's translation (the query engine's
+/// `db_error` — one code path per dialect family); the unmapped residue
+/// degrades to the fork's unhandled-exception envelope (`errorHandler`'s
+/// 500 `An unexpected error occurred.`), NOT the read engine's
+/// ServiceUnavailable (that is the read rung's loud-degradation posture; the
+/// apply path answers the fork's 500 for unexpected write failures).
 #[must_use]
 pub fn translate_db_error(error: DbError) -> DirectusError {
-    let text = error.to_string();
-
-    if text.contains("FOREIGN KEY constraint failed")
-        || text.contains("violates foreign key constraint")
-        || text.contains("a foreign key constraint fails")
-    {
-        return DirectusError::InvalidForeignKey {
-            collection: None,
-            field: None,
-            value: None,
-            constraint: None,
-        };
+    match directus_query::lower::db_error(error) {
+        DirectusError::ServiceUnavailable { .. } => DirectusError::Internal,
+        translated => translated,
     }
-
-    if text.contains("UNIQUE constraint failed")
-        || text.contains("violates unique constraint")
-        || text.contains("Duplicate entry")
-    {
-        return DirectusError::RecordNotUnique {
-            collection: None,
-            field: None,
-            value: None,
-            primary_key: None,
-        };
-    }
-
-    if text.contains("NOT NULL constraint failed") || text.contains("violates not-null constraint")
-    {
-        return DirectusError::NotNullViolation {
-            collection: None,
-            field: None,
-        };
-    }
-
-    DirectusError::Internal
 }
 
 #[cfg(test)]
