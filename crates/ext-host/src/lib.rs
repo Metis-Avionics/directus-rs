@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 //! `directus-ext-host` — the M4 extension host (deno_core-embedded sandbox
-//! class), W1 skeleton + W2 capability seam + W3 loader isolation. Version
+//! class), W1 skeleton + W2 capability seam + W3 loader isolation + W4 the
+//! flows-engine bridge adapter & the event-bridge JS dispatch loop. Version
 //! planning: **0.1.0** (unpublished crate; the pure-logic seams compile
-//! ALWAYS, engine glue behind the default-off `host` feature). No
+//! ALWAYS, engine glue behind the default-off `host` feature — the W4
+//! adapter compiles ALWAYS too: the flows crate is not a V8 build). No
 //! in-repo changelog is kept; this heading is the version-planning record.
 //!
 //! What W2 lands (the capability/permission seam):
@@ -24,8 +26,35 @@
 //!   bytes), plus the `directus:ops` bridge module (import-gated by an
 //!   `ops:bridge` grant).
 //!
-//! Pure logic (`capability`, `policy_file`, `bridge`, and the rest below)
-//! compiles ALWAYS so CI gates it without a V8 build.
+//! Pure logic (`capability`, `policy_file`, `bridge`, `bound_executor`,
+//! and the rest below) compiles ALWAYS so CI gates it without a V8 build;
+//! the W4 adapter compiles ALWAYS too — the flows crate is not a V8
+//! build. The engine glue (`engine`, behind `host`) carries the W4 event
+//! machinery.
+//!
+//! What W4 lands (the flows-engine adapter + the JS dispatch loop):
+//! * [`bound_executor`] — the [`bound_executor::BoundBridgeExecutor`]:
+//!   the ops:bridge's approved calls bind to the REAL flows engine
+//!   (`directus_flows`'s fork-parity 17-op registry, `exec` real on
+//!   rquickjs, doctrine Q7=B): the W2 gate order RE-asserts at the engine
+//!   boundary per call (the both-sides check), the call's data seeds the
+//!   fork's keyed data, the engine templates the options (flows.ts:590),
+//!   resolve returns the op's own result (flows.ts:612), and
+//!   rejects/drift/valves surface loud (the NotImplemented valve rides
+//!   OUT for the rung ladder, AGENTS §5).
+//! * the engine's event machinery (behind `host`): `directus:events`
+//!   (`filter`/`action` — the fork's register shapes, TypeError texts
+//!   byte-exact) registers handlers as v8 function handles; the dispatch
+//!   loop executes the W1 `FilterChannel` contract FOR REAL (sequential,
+//!   payload-replacing, promise-aware under the per-handler budget, the
+//!   zero-listener fast path); actions ride the durable Q4=A lane (the
+//!   injected `ActionDispatcher`, unbound = typed loud
+//!   `LaneUnavailable`); the loop is capability-plane INDEPENDENT and
+//!   the loader plane bounds registration — the composition matrix
+//!   extension (tests/engine_events.rs pins the flagship: a
+//!   loader-admitted module with an ops grant calls a real op through
+//!   the bridge from inside a handler; without the grant the same call
+//!   refuses).
 //!
 //! ## Doctrine (binding)
 //!
@@ -96,6 +125,7 @@
 //! agents' gates pay zero engine cost. The decision + bounded probe record
 //! is `CONTRACT.toml [engine]`, machine-checked by `tests/contract.rs`.
 
+pub mod bound_executor;
 pub mod bridge;
 pub mod capability;
 pub mod contract;
