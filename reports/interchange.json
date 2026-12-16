@@ -1,0 +1,270 @@
+{
+  "contract": "mitred.interchange.v1",
+  "generated_by": "directus-schema::interchange emitter — shadow_selftest fixture registry seed (authors/blog_posts/tags/blog_posts_tags junction + policy-admin)",
+  "license": "MIT — see docs/MATCHGOITHM.md (open methodology)",
+  "nodes": [
+    {
+      "id": "col:authors",
+      "kind": "collection",
+      "label": "authors",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "col:blog_posts",
+      "kind": "collection",
+      "label": "blog_posts",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "col:blog_posts_tags",
+      "kind": "collection",
+      "label": "blog_posts_tags",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "col:tags",
+      "kind": "collection",
+      "label": "tags",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:authors.country",
+      "kind": "field",
+      "label": "authors.country",
+      "parent": "col:authors",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:authors.id",
+      "kind": "field",
+      "label": "authors.id",
+      "parent": "col:authors",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:authors.name",
+      "kind": "field",
+      "label": "authors.name",
+      "parent": "col:authors",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:blog_posts.author",
+      "kind": "field",
+      "label": "blog_posts.author",
+      "parent": "col:blog_posts",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:blog_posts.id",
+      "kind": "field",
+      "label": "blog_posts.id",
+      "parent": "col:blog_posts",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:blog_posts.published",
+      "kind": "field",
+      "label": "blog_posts.published",
+      "parent": "col:blog_posts",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:blog_posts.title",
+      "kind": "field",
+      "label": "blog_posts.title",
+      "parent": "col:blog_posts",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:blog_posts.views",
+      "kind": "field",
+      "label": "blog_posts.views",
+      "parent": "col:blog_posts",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:blog_posts_tags.id",
+      "kind": "field",
+      "label": "blog_posts_tags.id",
+      "parent": "col:blog_posts_tags",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:blog_posts_tags.post",
+      "kind": "field",
+      "label": "blog_posts_tags.post",
+      "parent": "col:blog_posts_tags",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:blog_posts_tags.tag",
+      "kind": "field",
+      "label": "blog_posts_tags.tag",
+      "parent": "col:blog_posts_tags",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:tags.id",
+      "kind": "field",
+      "label": "tags.id",
+      "parent": "col:tags",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "fld:tags.tag",
+      "kind": "field",
+      "label": "tags.tag",
+      "parent": "col:tags",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "rel:blog_posts-author",
+      "kind": "relation",
+      "label": "blog_posts.author",
+      "parent": "col:blog_posts",
+      "target": "col:authors",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "rel:blog_posts_tags-post",
+      "kind": "relation",
+      "label": "blog_posts_tags.post",
+      "parent": "col:blog_posts_tags",
+      "target": "col:blog_posts",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "rel:blog_posts_tags-tag",
+      "kind": "relation",
+      "label": "blog_posts_tags.tag",
+      "parent": "col:blog_posts_tags",
+      "target": "col:tags",
+      "tactics": [],
+      "cwes": []
+    },
+    {
+      "id": "pol:policy-admin",
+      "kind": "policy",
+      "label": "policy-admin role policy",
+      "tactics": [],
+      "cwes": []
+    }
+  ],
+  "edges": [
+    {
+      "from": "col:authors",
+      "to": "fld:authors.country",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:authors",
+      "to": "fld:authors.id",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:authors",
+      "to": "fld:authors.name",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts",
+      "to": "fld:blog_posts.author",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts",
+      "to": "fld:blog_posts.id",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts",
+      "to": "fld:blog_posts.published",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts",
+      "to": "fld:blog_posts.title",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts",
+      "to": "fld:blog_posts.views",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts",
+      "to": "rel:blog_posts-author",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts_tags",
+      "to": "fld:blog_posts_tags.id",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts_tags",
+      "to": "fld:blog_posts_tags.post",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts_tags",
+      "to": "fld:blog_posts_tags.tag",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts_tags",
+      "to": "rel:blog_posts_tags-post",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:blog_posts_tags",
+      "to": "rel:blog_posts_tags-tag",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:tags",
+      "to": "fld:tags.id",
+      "kind": "fan-out"
+    },
+    {
+      "from": "col:tags",
+      "to": "fld:tags.tag",
+      "kind": "fan-out"
+    },
+    {
+      "from": "rel:blog_posts-author",
+      "to": "col:authors",
+      "kind": "fan-in"
+    },
+    {
+      "from": "rel:blog_posts_tags-post",
+      "to": "col:blog_posts",
+      "kind": "fan-in"
+    },
+    {
+      "from": "rel:blog_posts_tags-tag",
+      "to": "col:tags",
+      "kind": "fan-in"
+    }
+  ]
+}
