@@ -18,7 +18,10 @@ pub mod jwt;
 pub mod login;
 pub mod verify;
 
-pub use jwt::{TokenClaims, decode_claims, is_directus_jwt, sign_access_jwt, verify_access_jwt};
+pub use jwt::{
+    TokenClaims, b64url_decode, b64url_encode, decode_claims, hmac_sha256, is_directus_jwt,
+    sign_access_jwt, verify_access_jwt,
+};
 pub use login::{
     AuthConfig, DEFAULT_AUTH_PROVIDER, Exhausted, LoginAttemptsLimiter, LoginContext, LoginInput,
     LoginMode, LoginOptions, LoginOutcome, SessionRow, login_local, logout_local, nanoid64,

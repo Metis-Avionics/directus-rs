@@ -417,8 +417,8 @@ pub fn rejection_payload(run: &FlowRun) -> Json {
     run.keyed_data.get(LAST_KEY).cloned().unwrap_or(Json::Null)
 }
 
-/// The built-in engine: the fork's 17 op types, exec implemented, the rest
-/// valve entries ([`ops`]).
+/// The built-in engine: the fork's 17 op types — the ported ops real over
+/// the surface seams, the remaining seam ids the valve entries ([`ops`]).
 pub struct BuiltinFlowEngine {
     operations: HashMap<String, Arc<dyn FlowOperation>>,
     audit: Arc<dyn FlowAudit>,

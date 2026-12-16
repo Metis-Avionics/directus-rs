@@ -64,7 +64,7 @@ env_scope = "process.env comes from keyed data $env ?? {} (exec.ts:26); the Flow
 [flow_chain]
 trait = "FlowEngine::execute_operation(op_type, payload: &KeyedData, context: &OperationContext) -> Result<OperationOutcome, DirectusError> — async_trait object-safe; BuiltinFlowEngine is the seed impl"
 outcomes = "fork executeOperation shapes: resolve (successor = operation.resolve), reject (successor = operation.reject, data = classification of the thrown value: Error → {name,message,...} minus stack, string → JSON-parsed if valid JSON else the string, object → as-is; api/src/flows.ts:613-633), unknown (op type absent from the registry → warn + {successor: null, data: null}; flows.ts:567-571) — Unknown is fork-registry parity, NOT a valve"
-valve = "fork-known-but-unported ops (7 of 17: ai-image, ai-text, item-create, item-delete, item-read, item-update, json-web-token) surface DirectusError::NotImplemented — the rung-ladder valve (crates/core): the CALLER routes loud, never faked as a chain reject; the other TEN ops are natively ported (src/ops/ registry — see [ops.ports]; the 7 wait for the AI-provider, item-store and JWT seams from their own waves). Registry op_types are the fork's 17 (api/src/operations/* ids mirrored in src/ops/mod.rs)"
+valve = "fork-known-but-unported ops (3 of 17: ai-image, ai-text, json-web-token) surface DirectusError::NotImplemented — the rung-ladder valve (crates/core): the CALLER routes loud, never faked as a chain reject; the other FOURTEEN ops are natively ported (src/ops/ registry — see [ops.ports] + [items.divergences]) — this wave un-valved the four item ops over the typed ItemStore seam, an unwired store keeping the valve posture. Registry op_types are the fork's 17 (api/src/operations/* ids mirrored in src/ops/mod.rs)"
 keyed_data = "$trigger/$last seeded = the trigger payload; $accountability; $env = FLOWS_ENV_ALLOW_LIST pick; each op writes keyedData[op.key] + keyedData[$last] (flows.ts:460-487); options templating rides the applyOptionsData port ({{ path }} mustache, src/options.rs — micromustache subset documented there)"
 audit = "activity (Action RUN on directus_flows) when flow.accountability !== null, revisions when 'all' (flows.ts:490-531) — typed FlowAudit hooks (default no-op); DB wiring lands with the api rung; the fork's redactObject optionData pass for log/ai-text/ai-image is a recorded seam (REDACTED_OPERATION_TYPES), not ported this wave"
 error_on_reject = "manual/webhook async!==true + error_on_reject===true, and event+filter triggers, surface keyedData[$last] as the flow rejection (flows.ts:533-544) — typed FlowRejection, not a panic"
@@ -80,6 +80,10 @@ request = "fold {header,value}[] headers (last entry wins on dup keys; missing '
 mail = "the mail record dispatches as a SEALED envelope on daf-messaging's mail.send lane (worker-topic taxonomy map: mailer queue → mail.send); send failures log at error AND resolve null (fork mailService.send().catch(logger.error)); trimmed fromName gates the from object (address = the EMAIL_FROM surface pick); type template→{name||'base', data||{}}, else body (fork md() render rides the worker's lane — ledger row mail_render_lane); the fork email limiter (RATE_LIMITER_EMAIL_FLOWS_*, default OFF) rejects EmailLimitExceededError rows (429, fork messageConstructor bytes incl. ms-long format)"
 notification = "directus_notifications rows via DataAccess: permissions $trigger/absent keep the run's accountability, $full nulls it, $public/role-uuids route the NotImplemented valve until the permissions rung (getAccountabilityForRole needs the permission vocabulary); recipient rides toArray, message/collection/item render optionToString when truthy else null; one minted record id per row, ids resolve (fork createMany keys — our mint is the ledger row notification_ids)"
 trigger = "optionToObject(payload) ?? null; ONE sealed envelope per payload on the flow.<name> lane (flow ids ride the topic grammar — lowercase uuids pass); serial/batch/parallel shape the fork's WAITING only — envelope-wise every mode dispatches every entry; resolve data is null per dispatched payload (the fork's no-return-projection AND unknown-flow-id shape; the awaited inner results ride the async lane — ledger row trigger_results); grammar-rejected names warn + resolve null (covers the fork not-found surface, never a reject)"
+item_create = "permissions resolve the fork's accountability matrix (absent/$trigger keep the run's, $full = the system arm, $public the default anonymous one, a role uuid rides getAccountabilityForRole — the rung's fetchRolesTree + fetchGlobalAccess); payload rides optionToObject ?? null (a falsy object → null, a JSON-string payload parses — the parse throw is the op's reject), createMany(toArray(payload)) returns the created-key array; emitEvents rides the store seam (no event bus yet — ledger row item_events)"
+item_read = "key-less/empty-key → readByQuery (rows array), one key → readOne (the row, the fork's privacy byte on a missing/malformed key), multiple/comma-split keys → readMany; query parses through optionToObject (invalid text throws the SyntaxError row; scalars/arrays sanitize keyless); sanitization rides the rung's sanitize_query with the fork's flows posture (no default limit — QUERY_LIMIT_MAX unset, probe parity with the api read path)"
+item_update = "the fork's zod input mirror (keys: array(string|number), query: record|nullable, payload: record|array(record)|nullable — reason bytes probe-verified from zod@4.6.7 + formatZodError); 'cannot use both \"key\" and \"query\"' + the batch rows byte-exact; the no-op matrix rides lodash isEmpty (numbers/booleans/empty arrays are 'empty' — node_modules probe); updateBatch (a batch payload carries its own keys) / updateByQuery (getKeysByQuery + the write) / updateMany with the fork's scalar single-key return"
+item_delete = "the keys/query zod gates (array(string|number), record|nullable), the 'cannot use both' row, the no-op matrix (`!hasKeys && !hasQuery` → null), deleteByQuery / deleteMany with the fork's scalar single-key return"
 
 [ops.divergences]
 row_shape = "reject rows serialize as the fork's serializeErrors output {name, message, code?, status?, extensions?} — the fork keeps LIVE Error instances in keyedData (JSON.stringify drops their non-enumerable message; the fork's stringify surface for a plain Error is {}), ours writes the JSON rows directly: same wire bytes the fork's exec-input side already carries, message included by convention (probe: exec_outcomes keyed_error_rows pins it)"
@@ -102,6 +106,39 @@ sleep_overflow = "fork: setTimeout(delay ≥ 2³¹) warns 'TimerOverflowWarning'
 transform_syntax_bytes = "fork: optionToObject's JSON.parse throws V8 SyntaxError wording ('Unexpected token ... is not valid JSON'); ours: our own wording ('invalid JSON text: <serde detail>') at the SAME {name:'SyntaxError'} class — engine-native bytes, never rewritten to V8"
 number_string_format = "fork String(number) vs serde Display: identical for the exact-integer and common-decimal chain; JS exponential forms (>1e21) and -0 diverge (quirk row; the chain surface carries plain numbers)"
 
+# ── the item-op wave (the item-store seam) ───────────────────────────────────
+[items.divergences]
+item_option_to_object_throw = "fork: optionToObject THROWS at the op layer — a non-parseable string payload/query is the fork's JSON.parse SyntaxError (packages/utils probe: 'not-json' throws, '' throws 'Unexpected end of JSON input'); ours: the same {name:'SyntaxError'} class at our byte wording ('invalid JSON text: <serde detail>', the transform convention) — byte-exact at OUR owned surface"
+item_scalar_service_payload = "fork: item-create's createMany(toArray(5)) rides the service/knex edge with the fork's engine-native error shapes; ours: the op routes the scalar payload to the rung's query engine, whose InvalidPayload('No data was provided') byte carries the reject (typed, recorded — never faked as fork bytes)"
+item_activity_rows = "fork: ItemsService mutations write directus_activity + revision rows (emitEvents only gates the webhook event surface); ours: the rung's mutation path writes NO activity/revision rows yet (the flow-run audit writes the flow's own rows only) — the item-mutation audit surface rides the api rung's mutation hooks wave, ledgered, never faked"
+item_events = "fork: {emitEvents: !!emitEvents} reaches the service (webhook subscribers via the fork's emitter); ours: the rung has no event bus — the option is accepted, the store seam ignores it (a rung-later row; the fork's flows default is OFF)"
+item_role_not_found = "fork: getAccountabilityForRole's missing-role throw is a PLAIN new Error (no code/status; the chain's JSON.stringify row would be empty); ours: the ledgered engine-convention row {name:'Error', message:'Configured role \"<role>\" isn't a valid role ID or doesn't exist.'} per [ops.divergences] plain_error_rows"
+item_null_accountability = "fork: a NULL run accountability = the unaccountable service posture (permission checks SKIP); ours: the rung gate maps the null run to the admin-gate identity (checks skip — the same observable posture) with the admin+app shape, ledgered for the record"
+
+[items.invariants_note]
+# The fork's item-create/read/update/delete handlers + getAccountabilityForRole
+# + sanitizeQuery were read source-verbatim on the porting day; the
+# node_modules probes (packages/utils optionToObject/parseJSON, lodash
+# isEmpty/isNil, zod@4.6.7 formatZodError) pin the byte surfaces the suites
+# assert (crates/flows/tests/item_ops.rs).
+
+[ai.divergences]
+ai_provider_unconfigured = "fork: a server with AI_ENABLED on reaches a REAL provider call (the ai SDK's generateText/generateImage over the @directus/ai provider ids); ours: the typed Unconfigured seam reject — {name:'DirectusError', message:'Service \"ai\" is unavailable. No AI provider is wired into this rung.', code SERVICE_UNAVAILABLE, status 503} (OUR ledgered row, never presented as fork bytes; everything BEFORE the provider call is fork-verified)"
+ai_settings_reads = "fork: getAISettings reads + the AssetsService reference/file reads + the folder persistence + telemetry (braintrust/langfuse) ride the fork's services; ours: the provider-ward surfaces are seam rows (the typed request carries the fork's option projection: files/referenceImages/aspectRatio/quality verbatim behind the seam, never faked)"
+ai_reply_schema = "fork: the output:'object' schema normalization (addAdditionalPropertiesToJsonSchema + requireEveryKey + the strict-mode reply checker + 'The reply didn't match the output schema' describeIssues rows) rides the provider's structured output; ours: the raw schema option carries behind the seam (the pre-provider gates ARE verified: the not-object/empty-properties/__proto__ rows)"
+
+# ── the json-web-token seam (registry-neutral this wave) ─────────────────────
+[jwt.crypto]
+surface = "the ONE workspace HS256 implementation — directus-auth's login-seam primitives (hmac_sha256 + the unpadded b64url pair); daf-crypto is the LANES' keyed substrate, the op's secret is the per-flow config string (the fork's shape) — never a keyring slot"
+registry = "the json-web-token op id STAYS on the valve this wave (orchestrator sequencing): ops/json_web_token.rs is the typed seam landing (JwtCrypto + the fork-shaped option gates), the registry row rides a later wave"
+
+[jwt.divergences]
+jwt_algorithms = "fork: jsonwebtoken covers HS256/384/512 + the RS/ES/PS asymmetric families; ours: the HS256 core only (the asymmetry + non-256 hashes ride a later row) — a non-HS256 sign request carries the fork's sign.js secret-form row, a non-HS256 verify the 'invalid algorithm' JsonWebTokenError row (probes pin both)"
+jwt_header_passthrough = "fork: options.header merges INTO the signed header (kid/alg overrides); ours: the HS256 JWT header only, the header option keys ride a later row"
+jwt_timespan_units = "fork: ms@2's full unit grammar for expiresIn/notBefore (incl. 'M' month = 30.44d and 'y' float approximations); ours: the bounded integer-unit port (ms/s/m/h/d/w/M/y) — the fork's exact seconds for the common forms, ledgered for the exotic ones"
+jwt_claims_order = "probe-pinned: user claims verbatim, then iat (skipped by noTimestamp — which also DELETES a user iat), then nbf, exp, aud, iss, sub, jti — mirrored verbatim"
+jwt_mutate_payload = "fork: options.mutatePayload writes the claim mutations back onto the CALLER's payload object; ours: immutable (the fork's own op takes the payload by value per handler call — no observable chain difference)"
+
 [ops.invariants_note]
 # The probe transcripts backing this table: the fork's built packages/utils +
 # packages/validation dist + joi@18.3.1 were driven against the operator
@@ -121,8 +158,8 @@ checked_by = "tests/exec_outcomes.rs + tests/exec_limits.rs assert the ledgered 
 
 [[invariants]]
 id = "fork-op-set-parity"
-rule = "the registry covers EXACTLY the fork's 17 operation ids (api/src/operations/*); TEN are ported natively ([ops.ports]); the 7 seam-dependent ids (ai-*, item-*, json-web-token) stay ValveOperation; ids outside the fork set route as unknown (fork flows.ts:567-571)"
-checked_by = "tests/flow_chain.rs valve battery (VALVED_OPERATION_TYPES) + tests/contract.rs op-set pin + ops/registry count assert"
+rule = "the registry covers EXACTLY the fork's 17 operation ids (api/src/operations/*); FOURTEEN are ported natively ([ops.ports] + [items.divergences]); the 3 seam-dependent ids (ai-*, json-web-token) stay ValveOperation; ids outside the fork set route as unknown (fork flows.ts:567-571)"
+checked_by = "tests/flow_chain.rs valve battery (VALVED_OPERATION_TYPES) + tests/item_ops.rs un-valve battery + tests/contract.rs op-set pin + ops/registry count assert"
 
 [[invariants]]
 id = "exact-pins"

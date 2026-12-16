@@ -2,7 +2,7 @@
 //!
 //! Fork oracle: `/home/mint/directus/api/src/operations/*` — the 17 built-in
 //! operation ids (mirrored verbatim below, `manager.ts:860-873` registers
-//! them by directory). TEN natively-ported ops (doctrine Q7=B for the
+//! them by directory). FOURTEEN natively-ported ops (doctrine Q7=B for the
 //! embedded one):
 //!
 //! * [`exec`] — the fork's ONLY JS op, embedded on rquickjs (Q7=B);
@@ -16,14 +16,19 @@
 //! * [`super::ops::mail`] / [`super::ops::trigger`] — sealed-envelope lanes
 //!   (`mail.send` / `flow.<name>`, daf-messaging worker taxonomy);
 //! * [`super::ops::notification`] — the directus_notifications insert via
-//!   DataAccess.
+//!   DataAccess;
+//! * [`super::ops::items`] — `item-create`/`item-read`/`item-update`/
+//!   `item-delete` over the typed [`items::ItemStore`] seam (the fork's
+//!   ItemsService surface; the production [`items::DbItemStore`] rides the
+//!   rung's items write path, unwired runs route the valve).
 //!
-//! The remaining fork ids (`ai-image`, `ai-text`, `item-create`,
-//! `item-delete`, `item-read`, `item-update`, `json-web-token`) stay
+//! The remaining fork ids (`ai-image`, `ai-text`, `json-web-token`) stay
 //! [`ValveOperation`]s: calling them raises `DirectusError::NotImplemented` —
 //! the rung-ladder valve (`crates/core/src/error.rs:226-233`, AGENTS §5) —
-//! they need the AI-provider, item-store and JWT seams from their own
-//! lanes/waves. Unported ops route loud instead of faking chain outcomes.
+//! they need the AI-provider and JWT registry rows from their own waves
+//! (their typed seams already land registry-neutral under [`ops::ai`] /
+//! [`ops::json_web_token`]). Unported ops route loud instead of faking
+//! chain outcomes.
 //!
 //! Operation ids absent from the fork's registry do NOT get a valve: the
 //! engine reports the fork's `unknown` outcome for them (flows.ts:567-571).
@@ -38,8 +43,12 @@ use crate::engine::{FlowOperation, KeyedData, OperationContext};
 use crate::error::OperationError;
 use crate::exec::{self, ExecLimits, LogSink};
 
+pub mod ai;
 pub mod basic;
 pub mod condition;
+pub mod fault_rows;
+pub mod items;
+pub mod json_web_token;
 pub mod lane;
 pub mod mail;
 pub mod notification;
@@ -47,6 +56,7 @@ pub mod parse_filter;
 pub mod request;
 pub mod trigger;
 pub mod utils;
+pub mod utils_lite;
 pub mod validate;
 
 /// The fork's built-in operation ids (api/src/operations/*).
@@ -70,17 +80,10 @@ pub const FORK_OPERATION_TYPES: [&str; 17] = [
     "trigger",
 ];
 
-/// The fork op ids REMAINING on the valve (the seams they need belong to
-/// other waves: AI providers, the item store, JWT crypto).
-pub const VALVED_OPERATION_TYPES: [&str; 7] = [
-    "ai-image",
-    "ai-text",
-    "item-create",
-    "item-delete",
-    "item-read",
-    "item-update",
-    "json-web-token",
-];
+/// The fork op ids REMAINING on the valve (the AI-provider registry rows +
+/// the JWT registry row; their typed seams land registry-neutral under
+/// [`ai`] / [`json_web_token`] this wave).
+pub const VALVED_OPERATION_TYPES: [&str; 3] = ["ai-image", "ai-text", "json-web-token"];
 
 /// The op surface: every seam the ported ops need. The defaults keep the
 /// fork's observable chain outcomes for engine-only/test runs (mail logs +
@@ -104,6 +107,9 @@ pub struct OpsSurface {
     pub notifications: Arc<dyn notification::NotificationInsert>,
     /// The `flow.<name>` trigger lane (sealed envelopes).
     pub trigger_lane: Arc<dyn trigger::TriggerLane>,
+    /// The item store the four `item-*` ops ride (the fork's ItemsService
+    /// face; unwired runs keep the valve posture).
+    pub items: Arc<dyn items::ItemStore>,
     /// The clock: `$NOW` stamps, lane created-stamps.
     pub clock: Arc<dyn condition::FlowClock>,
 }
@@ -120,6 +126,7 @@ impl std::fmt::Debug for OpsSurface {
             .field("transport", &"<transport>")
             .field("notifications", &"<insert>")
             .field("trigger_lane", &"<lane>")
+            .field("items", &"<items>")
             .field("clock", &"<clock>")
             .finish()
     }
@@ -128,7 +135,8 @@ impl std::fmt::Debug for OpsSurface {
 impl Default for OpsSurface {
     /// The fork-default surface: exec on the default limits + tracing sink;
     /// mail/trigger on the unwired lanes (fork's logged-failure shapes);
-    /// transport + notifications unwired (valve posture); the system clock.
+    /// transport + notifications + the item store unwired (valve posture);
+    /// the system clock.
     fn default() -> Self {
         Self {
             exec_limits: ExecLimits::default(),
@@ -139,6 +147,7 @@ impl Default for OpsSurface {
             transport: Arc::new(request::NoTransport),
             notifications: Arc::new(notification::UnwiredNotifications),
             trigger_lane: Arc::new(lane::UnwiredTriggerLane),
+            items: Arc::new(items::UnwiredItemStore),
             clock: Arc::new(condition::SystemClock),
         }
     }
@@ -171,6 +180,15 @@ impl OpsSurface {
             mail_limiter: Some(Arc::new(mail::EmailRateLimiter::new(
                 points, duration, message,
             ))),
+            ..self
+        }
+    }
+
+    /// Wires the item store the four `item-*` ops ride (the rung's
+    /// ItemsService face — the api AppState pair in production).
+    pub fn with_items(self, store: Arc<dyn items::ItemStore>) -> Self {
+        Self {
+            items: store,
             ..self
         }
     }
@@ -261,7 +279,7 @@ impl FlowOperation for ValveOperation {
     }
 }
 
-/// The registry: the 10 ported ops over the surface + the 7 remaining
+/// The registry: the 14 ported ops over the surface + the 3 remaining
 /// valves (the fork's 17-op set, machine-checked by tests/contract.rs).
 pub fn builtin_operations(surface: &OpsSurface) -> Vec<Arc<dyn FlowOperation>> {
     let exec_op: Arc<dyn FlowOperation> = Arc::new(ExecOperation::new(
@@ -288,6 +306,10 @@ pub fn builtin_operations(surface: &OpsSurface) -> Vec<Arc<dyn FlowOperation>> {
         Arc::new(trigger::TriggerOperation::new(Arc::clone(
             &surface.trigger_lane,
         ))),
+        Arc::new(items::ItemCreateOperation::new(Arc::clone(&surface.items))),
+        Arc::new(items::ItemReadOperation::new(Arc::clone(&surface.items))),
+        Arc::new(items::ItemUpdateOperation::new(Arc::clone(&surface.items))),
+        Arc::new(items::ItemDeleteOperation::new(Arc::clone(&surface.items))),
     ];
     let mut ops = ported;
     for op_type in VALVED_OPERATION_TYPES {

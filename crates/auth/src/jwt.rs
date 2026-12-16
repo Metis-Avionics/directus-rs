@@ -21,7 +21,11 @@ use directus_core::error::DirectusError;
 
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn b64url_decode(input: &str) -> Option<Vec<u8>> {
+/// Base64url (unpadded) decode — the JWS segment alphabet. Public because the
+/// flows `json-web-token` op (fork `api/src/operations/json-web-token`) rides
+/// the SAME primitives as this crate's login-seam mint/verify: one crypto
+/// surface for the workspace, never a second implementation.
+pub fn b64url_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut acc: u32 = 0;
     let mut bits = 0u32;
@@ -47,7 +51,10 @@ fn b64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn b64url_encode(input: &[u8]) -> String {
+/// Base64url (unpadded) encode, per RFC 7515 — no `=` padding, the shape Node
+/// `jsonwebtoken` emits. Public for the same single-surface reason as
+/// [`b64url_decode`].
+pub fn b64url_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
 
     for chunk in input.chunks(3) {
@@ -155,7 +162,10 @@ fn sha256(input: &[u8]) -> [u8; 32] {
 
 // ── HMAC-SHA256 (RFC 2104) ───────────────────────────────────────────────────
 
-pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+/// HMAC-SHA-256 — the HS256 JWS signature primitive the login seam's mint and
+/// verify both ride. Public so the flows `json-web-token` op stays on the ONE
+/// workspace crypto implementation rather than re-rolling an HMAC.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut block_key = [0u8; BLOCK];
 

@@ -20,11 +20,12 @@
 //! * [`engine`] — the [`engine::FlowEngine`] seam (+ [`engine::BuiltinFlowEngine`])
 //!   and the chain walk (`run_flow`): keyed data, successors, statuses,
 //!   activity/revision audit hooks, `error_on_reject` and `return:` semantics.
-//! * [`ops`] — the fork's 17 operation types; TEN ported natively (exec on
-//!   rquickjs, plus log/sleep/transform/throw-error/condition/request/mail/
-//!   notification/trigger over their seams), the remaining 7 as typed
-//!   `NotImplemented` valves ([`ops::ValveOperation`]) — the rung-ladder
-//!   semantics from `crates/core`, routes loud, never fakes a chain reject.
+//! * [`ops`] — the fork's 17 operation types; FOURTEEN ported natively (exec
+//!   on rquickjs, plus log/sleep/transform/throw-error/condition/request/
+//!   mail/notification/trigger and the four item ops over their seams),
+//!   the remaining 3 as typed `NotImplemented` valves
+//!   ([`ops::ValveOperation`]) — the rung-ladder semantics from
+//!   `crates/core`, routes loud, never fakes a chain reject.
 //! * [`audit`] — the flow-run activity/revision rows (fork flows.ts:490-531)
 //!   through DataAccess + the `redactObject` port (FLOW_SECRET_KEYS +
 //!   env-value substring redaction).

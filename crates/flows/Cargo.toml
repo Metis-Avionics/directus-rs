@@ -17,6 +17,18 @@ directus-core = { workspace = true }
 # The notification op rides the single data-access seam (directus_notifications
 # rows persist through `DataAccess`; the M0 placeholder stays a valve).
 directus-store = { workspace = true }
+# The item-store ops (item-create/read/update/delete): the real items write
+# path — reads/creates ride the `directus-query` engine the api items routes
+# run, mutations write through `directus-db`, gates through
+# `directus-permissions`, role accountabilities through `directus-auth`
+# (the fork's getAccountabilityForRole surface).
+directus-db = { workspace = true }
+directus-schema = { workspace = true }
+directus-permissions = { workspace = true }
+directus-query = { workspace = true }
+directus-auth = { workspace = true }
+# The json-web-token op's mint/verify ride the auth login seam's exact HS256
+# crypto primitives (`sign_access_jwt` + pub helpers) — one crypto surface.
 async-trait = { workspace = true }
 # The embedded QuickJS engine (doctrine Q7=B): exec is the fork's ONLY JS
 # operation, done natively. Feature/pin decision: CONTRACT.toml [exec.rquickjs].
