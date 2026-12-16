@@ -37,6 +37,15 @@ layering = "capability gates run FIRST (deployment policy), fork-parity scope SE
 policy_file = "ext-host.policy.v1 TOML (committed spec crates/ext-host/POLICY_SPEC.md, include_str!-pinned by tests/policy_parse.rs): top-level exactly {schema, defaults, extension}; strict grant literals allow|deny|ask; per-capability refinement keys exhausted (fetch-urls/fetch-methods, paths/write, keys, ops; time state-only); unknown keys/capabilities/grants/op-ids/fs-patterns are LOUD typed errors at parse time — deterministic walk, identical input identical outcome"
 ops_bridge = "the directus:ops bridge is allow-listed to EXACTLY the 17 flows-registry ops (directus_flows::ops::FORK_OPERATION_TYPES — ONE authority, the bridge mirrors nothing), typed payloads per op from the fork's type Options (OP_PAYLOAD_SPECS, every field oracle-cited), fixed gate order registry-allow-list → capability grant + per-op rows → typed payload, unknown option fields fail closed (documented divergence from the fork's pass-through), executor unbound = typed loud rejection (the flows adapter is the W3 seam)"
 
+# ── the loader-isolation seam (W3) ────────────────────────────────────────
+[loader]
+manifest = "ext-host.loader.v1 TOML (committed spec crates/ext-host/MANIFEST_SPEC.md, include_str!-pinned by tests/loader_tables.rs' closed loop): top-level exactly {schema, limits, cache, root, module}; limits/cache REQUIRED (this grammar has no default budgets anywhere); module rows exactly {name, root, path, sha256, size}; unknown keys/caps smuggles/undeclared roots/duplicate keys are LOUD parse refusals; the pinned sizes sum into the budgets and the cache budgets must SUBSUME the manifest scale"
+default_deny = "the loader loads NOTHING by default: an unlisted module (entry or import) refuses at resolution with LoaderError::NotAllowListed; an empty/absent manifest is ZERO grant surface, not an empty allow-list with defaults"
+pins = "every row pins sha256 over EXACTLY the served bytes (sha2 =0.10.9 on the digest 0.10.7 lock line — ONE hash function, no drift) AND the exact byte size (SizeMismatch names declared vs actual); verification is per load: bounded read (max-module-bytes + 1; one more byte refusals BEFORE further materialization) → size pin → hash pin (both digests in the message) → UTF-8 → cache admission"
+paths_protocols = "ModulePath grammar: plain POSIX-relative; .. traversal, absolute, backslash, colon (scheme/drive/stream shapes), percent-byte (decoded-traversal evasion), NUL, //, dot-segments, and URL-unsafe bytes (the parser would re-encode them — vendor keys round-trip byte-exactly) are typed refusals; NO remote protocol is ever servable and file:// is NOT a loader protocol (roots are manifest-relative directories; the import join re-asserts ABOVE the W1 policy resolve); a symlink smuggled inside a root refuses on the canonicalized path per load (PathEscape)"
+cache = "content-pinned identity (vendor key, sha256 pin): a manifest regeneration that drifts a pin changes the identity, so a stale byte-stream for the same key can never serve (the warm cache serves only its VERIFIED bytes even after the on-disk file tampers; the cold cache re-verifies and refuses HashMismatch); budgets are typed loud walls (CacheEntriesExhausted/CacheBytesExhausted — byte wall first), never silent eviction, and structurally unreachable for manifest-served loads (the parse-time subsume rule)"
+composition = "TWO INDEPENDENT planes: the loader NEVER consults a capability (traversal/protocol/size/cache refusals are grant-state-independent — allow/deny/ask all refuse the same loading decision); capabilities NEVER consult the loader (an allow-list row grants nothing: the manifest grammar declares no capability fields and a smuggling row is a loud UnknownKey); the directus:ops import gate stays capability-only (W2); each plane's refusals keep their own typed vocabulary (tests/loader_capability.rs pins the matrix; the engine battery pins the seam at runtime)"
+
 # ── daf-messaging publishing posture (the platform path dep) ─────────────────
 [platform]
 daf_messaging = "git+rev dep on Metis-Avionics/theDAF @ 97a9a79 (the platform-w0-recovery 0.3.4 line), exact pin =0.3.4 — crates.io max stable is 0.3.1 (verified 2026-12-15), i.e. the line is NOT yet indexed; per AGENTS section 1 the pin is exact and the consumption is explicit (the former sibling path dep only resolved on side-by-side clones — CI and foreign clones died at workspace-manifest load)"
@@ -101,6 +110,26 @@ id = "policy-parse-fail-closed"
 rule = "the policy parser is a deterministic, total, fail-closed function: exactly schema ext-host.policy.v1; unknown keys/capabilities/grants/op-ids are LOUD typed errors; malformed fs patterns re-validate through the model grammar; identical input yields identical outcome; an absent policy or extension holds no grants"
 checked_by = "tests/policy_parse.rs fuzz-lite battery (arbitrary-text + token-soup never-panic, schema-skew, unknown-name loudness, env/fs refinement fuzz, parse determinism) + src/policy_file.rs unit rows"
 
+[[invariants]]
+id = "loader-manifest-fail-closed"
+rule = "the loader manifest parser is a deterministic, total, fail-closed function: exactly schema ext-host.loader.v1; limits/cache rows REQUIRED (no default budgets); unknown keys, undeclared roots, duplicate module keys, traversal/absolute/backslash/colon/percent/NUL path shapes and budget contradictions are LOUD typed errors; identical input yields identical tables + identity digest"
+checked_by = "tests/loader_tables.rs (spec closed loop, smuggling classes, loud-class pins, determinism) + src/loader.rs unit rows + parse-total proptest"
+
+[[invariants]]
+id = "loader-pins-and-bounds"
+rule = "EVERY served module is hash-pinned AND size-pinned (verified per load, both digests named in a mismatch); reads are BOUNDED (max-module-bytes + 1 — the Oversized refusal wins before hashing); a hash-drifted or size-drifted module never serves bytes"
+checked_by = "tests/loader_tables.rs (tamper/oversize batteries) + tests/loader_engine.rs (the drifted entry refuses before evaluation) + src/loader.rs verify_source rows"
+
+[[invariants]]
+id = "loader-cache-identity"
+rule = "the module cache is keyed by (vendor key, sha256 pin) — content-pinned: a pin drift changes the identity (no stale byte stream for the same key can serve); a warm cache serves only its verified original bytes; budget walls are typed loud refusals (byte wall first), never silent eviction, and subsume-ruled at parse"
+checked_by = "src/loader.rs cache rows + tests/loader_capability.rs (warm-serve-after-tamper + budget-wall pins) + tests/loader_tables.rs (hit-does-not-grow)"
+
+[[invariants]]
+id = "capability-loader-composition"
+rule = "loading (WHERE bytes come from) and capability (WHAT bytes may do) are independent enforcement planes: NO capability grant/deny/ask changes ANY loading decision and NO loader listing grants ANY capability (the manifest grammar has no capability fields — smuggling is a loud parse error); the directus:ops import gate stays capability-only; each plane keeps its own refusal vocabulary"
+checked_by = "tests/loader_capability.rs (the composed matrix: load-not-privilege, grant-not-reachability, row-only grants, fs-widening + ask independence, deny-rows-not-loader-coupling, vocabulary separation) + tests/loader_engine.rs (the ops gate rides the capability plane)"
+
 # ── the event bridge + failure matrix (typed, application defers) ────────────
 [event_bridge]
 filter_semantics = "sequential in registration order, payload replacement, Result<Value>/void return contract (fork emitter.ts:34-60; register/filter.ts copy boundary)"
@@ -120,5 +149,5 @@ pot_note = "the power_of_ten scanner's forbid(unsafe) false-positive class appli
 
 # ── version planning (unpublished crate) ─────────────────────────────────────
 [version_planning]
-crate = "directus-ext-host 0.1.0 — the W1 skeleton + the W2 capability/permission seam (unpublished; this table is the in-repo version record, no changelog per the wave order)"
-next = "W3: the flows-engine bridge executor adapter (BoundBridgeExecutor over directus_flows::ops, riding the typed seam ApprovedBridgeCall) and the event-bridge JS-handler dispatch loop behind `host` — then the rquickjs exec-op wave (Q7=B, separate crate/line)"
+crate = "directus-ext-host 0.1.0 — the W1 skeleton + the W2 capability/permission seam + the W3 loader isolation (unpublished; this table is the in-repo version record, no changelog per the wave order)"
+next = "the flows-engine bridge executor adapter (BoundBridgeExecutor over directus_flows::ops, riding the typed seam ApprovedBridgeCall) and the event-bridge JS-handler dispatch loop behind `host` — then the rquickjs exec-op wave (Q7=B, separate crate/line)"

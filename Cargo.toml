@@ -189,6 +189,14 @@ pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["h
 # axum 0.8.9 (=1.6.0); pinned explicitly so the mcp crate declares the types
 # it uses by name.
 http = "=1.6.0"
+# ── M4 extension host: the module-loader manifest (W3) ────────────
+# SHA-256 for the hash-pinned module allow-list (ext-host.loader.v1). Pinned
+# on the 0.10 line so rides the digest 0.10 tree ALREADY in the lock
+# (argon2 0.5.3's transitive digest =0.10.7) — sha2 0.10.9 depends on exactly
+# digest 0.10.7: zero new dependency trees, one unified RustCrypto digest.
+# crates.io 2026-12-15: 0.10.9 stable, NOT yanked (1.4B downloads; the
+# 0.11.3 line would fork digest to 0.11 and duplicate the tree — rejected).
+sha2 = "=0.10.9"
 
 # ── theDAF-internal thesix member → the pinned theSix source ──────
 # The six-tier cache authority on the theDAF 0.3.4 line is still resolved

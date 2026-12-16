@@ -11,6 +11,14 @@
 //!   `directus:ops` bridge module: imported ONLY through a granted
 //!   `ops:bridge` capability ([`crate::capability::Capability::OpsBridge`],
 //!   allow-state); every other `directus:*` namespace stays rejected.
+//!   W3 (loader isolation): relative specifiers resolve to manifest KEYS
+//!   ([`crate::loader::import_key`] — referrer-relative join, re-validated
+//!   fail-closed) and LOADING serves ONLY manifest-pinned sources
+//!   ([`crate::loader::LoaderTables::serve`]): the loader loads NOTHING by
+//!   default; every byte is hash-verified against
+//!   `ext-host.loader.v1` pins; the content-pinned [`crate::loader::ModuleCache`]
+//!   re-asserts the pin per identity. A capability grant never loosens a
+//!   loading decision (the two planes compose, never override).
 //! * The parity ops (`op_sdk_log`, `op_sdk_sleep`, `op_sdk_request`) — the
 //!   ONLY JS-reachable surface of `directus:api`. Every op RE-ASSERTS the
 //!   sandbox scope Rust-side via [`crate::parity::ParityApi`] (the fail-
@@ -46,7 +54,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use deno_core::error::CoreError;
 use deno_core::url::Url;
@@ -62,6 +70,7 @@ use crate::bridge::{
     ApprovedBridgeCall, BridgeError, BridgeRequest, OPS_MODULE_SPECIFIER, OpsBridge,
 };
 use crate::capability::CapabilitySet;
+use crate::loader::{LoaderError, LoaderTables, ModuleCache, SourceReader, import_key};
 use crate::parity::{ParityApi, ParityError, RequestTransport};
 use crate::scope::{ResourceCaps, SandboxScope};
 
@@ -327,25 +336,59 @@ deno_core::extension!(
     docs = "The directus:api sandbox ops — log/sleep/request ONLY (the fork parity surface); plus op_bridge_call, which is NOT a directus:api export — it rides the directus:ops bridge module (W2) and re-asserts capability/allow-list/payload gates Rust-side."
 );
 
-/// The vendored-source map: absolute vendor URL string → module source. The
-/// extension host supplies one per manifest (the fork's compiled entrypoint
-/// sources land here from the load layer).
-pub type VendoredSources = std::collections::HashMap<String, String>;
-
 /// The vendor-only module loader — the import trust boundary. Every resolve
 /// is a `crate::policy::resolve` classification; every load is exact-source
-/// (parity module inline, vendored from the map) — missing vendored sources
-/// are typed errors, never silent fallbacks. W2: `directus:ops` resolves
-/// ONLY on a granted `ops:bridge` capability (allow state; ask is not a
-/// deterministic grant for module resolution) — a capability-carrying
-/// namespace gate ABOVE the pure vendor-only policy.
+/// (parity module inline, vendored through the manifest tables). W2:
+/// `directus:ops` resolves ONLY on a granted `ops:bridge` capability (allow
+/// state; ask is not a deterministic grant for module resolution) — a
+/// capability-carrying namespace gate ABOVE the pure vendor-only policy.
+/// W3 (loader isolation): vendored resolutions are manifest KEYS
+/// ([`crate::loader::import_key`]) that MUST be allow-listed (default-deny:
+/// `LoaderError::NotAllowListed` refuses the resolution itself), and loads
+/// serve ONLY hash-verified manifest pins through
+/// [`LoaderTables::serve`]/[`ModuleCache`] with the injected
+/// [`SourceReader`] (bounded reads, typed loud failures).
 struct VendorModuleLoader {
-    sources: Arc<VendoredSources>,
     capabilities: Arc<CapabilitySet>,
+    tables: Arc<LoaderTables>,
+    cache: Arc<Mutex<ModuleCache>>,
+    reader: Arc<dyn SourceReader>,
 }
 
 impl VendorModuleLoader {
-    fn source_for(&self, specifier: &Url) -> Result<String, JsErrorBox> {
+    /// The vendored key an import resolves to — the referrer-relative join
+    /// with the allow-list assertion. Fail closed: unlisted keys refuse at
+    /// the resolve trust boundary, with the typed not-allow-listed text.
+    fn vendor_key(&self, referrer: &str, specifier: &str) -> Result<String, LoaderError> {
+        let referrer_key = referrer.strip_prefix(VENDOR_BASE).unwrap_or(referrer);
+        let key = import_key(referrer_key, specifier)?;
+        if self.tables.lookup(&key).is_none() {
+            return Err(LoaderError::NotAllowListed {
+                specifier: key.clone(),
+                referrer: referrer_key.to_string(),
+            });
+        }
+        Ok(key)
+    }
+
+    /// The allow-list assertion for a KNOWN in-namespace key (the default
+    /// deny: only manifest rows resolve, entries included).
+    fn vendor_key_by_name(&self, key: &str) -> Result<Url, LoaderError> {
+        if self.tables.lookup(key).is_none() {
+            return Err(LoaderError::NotAllowListed {
+                specifier: key.to_string(),
+                referrer: key.to_string(),
+            });
+        }
+        Self::key_url(key)
+    }
+
+    /// The loading seam: parity + ops modules inline (the host's own
+    /// built-ins — outside the manifest by construction: their specifiers
+    /// carry `:`, which the [`crate::loader::ModulePath`] grammar makes
+    /// unreachable as a manifest key), vendored manifest modules through
+    /// the tables/cache pipeline (bounded read, size+hash pins, cache).
+    fn source_for(&self, specifier: &Url) -> Result<String, LoaderError> {
         if specifier.as_str() == crate::parity::MODULE_SPECIFIER {
             return Ok(PARITY_MODULE_JS.to_string());
         }
@@ -353,40 +396,46 @@ impl VendorModuleLoader {
             return Ok(OPS_MODULE_JS.to_string());
         }
         if specifier.scheme() == "vendor" {
+            let key = specifier
+                .as_str()
+                .strip_prefix(VENDOR_BASE)
+                .ok_or_else(|| LoaderError::ProtocolRefused {
+                    specifier: specifier.as_str().to_string(),
+                    detail: "the vendor URL is outside the host namespace".to_string(),
+                })?;
             return self
-                .sources
-                .get(specifier.as_str())
-                .cloned()
-                .ok_or_else(|| {
-                    JsErrorBox::new(
-                        "Error",
-                        format!("vendored source not loaded: {}", specifier.as_str()),
-                    )
-                });
+                .tables
+                .serve(&self.cache, key, self.reader.as_ref())
+                .map(|verified| verified.source);
         }
-        Err(JsErrorBox::new(
-            "Error",
-            format!("no source route for {}", specifier.as_str()),
-        ))
+        Err(LoaderError::ProtocolRefused {
+            specifier: specifier.as_str().to_string(),
+            detail: "the loader serves only host built-ins (directus:*) and manifest-pinned \
+                     vendor modules (no remote protocol exists)"
+                .to_string(),
+        })
     }
 
-    /// Map a policy resolution to a `url::Url` (the module map's space).
-    fn to_url(resolution: &crate::policy::Resolution) -> Result<Url, JsErrorBox> {
-        match resolution {
-            crate::policy::Resolution::ParityModule => {
-                Ok(Url::parse(crate::parity::MODULE_SPECIFIER)
-                    .expect("the fixed parity specifier parses"))
-            }
-            crate::policy::Resolution::Relative { specifier } => Ok(Url::parse(&format!(
-                "{VENDOR_BASE}{specifier}"
-            ))
-            .map_err(|error| {
-                JsErrorBox::new(
-                    "Error",
-                    format!("vendored path {specifier:?} unresolvable: {error}"),
-                )
-            })?),
-        }
+    /// Map a manifest key to its vendor URL (URL-roundtrip-stable: the
+    /// [`crate::loader::ModulePath`] grammar refuses every byte the URL
+    /// parser would re-encode, so `parse(as_str())` is byte-identical).
+    fn key_url(key: &str) -> Result<Url, LoaderError> {
+        Url::parse(&format!("{VENDOR_BASE}{key}")).map_err(|error| LoaderError::PathEscape {
+            path: key.to_string(),
+            detail: format!("the manifest key does not join a vendor URL: {error}"),
+        })
+    }
+
+    /// Map the parity resolution to its `url::Url` (the module map's space:
+    /// the W3 resolve destructures Relative itself — the parity module is
+    /// the only resolution that reaches here).
+    fn parity_url() -> Result<Url, JsErrorBox> {
+        Url::parse(crate::parity::MODULE_SPECIFIER).map_err(|error| {
+            JsErrorBox::new(
+                "Error",
+                format!("the fixed parity specifier unparseable: {error}"),
+            )
+        })
     }
 }
 
@@ -396,15 +445,27 @@ impl ModuleLoader for VendorModuleLoader {
     /// vendor-only policy, and it is itself capability-gated (an
     /// `ops:bridge` GRANT — ask is refused here: module resolution must be
     /// deterministic, never prompt-inducing).
+    /// W3: relative specifiers resolve to manifest keys and the loader
+    /// default-deny applies (nothing not allow-listed resolves at all).
     fn resolve(
         &self,
         specifier: &str,
         referrer: &str,
         kind: ResolutionKind,
     ) -> ModuleResolveResponse {
-        // Dynamic imports ride the SAME vendor-only decision — there is no
-        // permissive lane to fall into.
         let _ = kind;
+        // Dynamic imports ride the SAME vendor-only decision — there is no
+        // permissive lane to fall into. The MAIN-module boot re-resolves a
+        // full vendor URL (referrer `.`): identity pass-through (the key is
+        // still allow-list-checked — the default-deny applies to entries).
+        if let Some(key) = specifier.strip_prefix(VENDOR_BASE) {
+            match self.vendor_key_by_name(key) {
+                Ok(url) => return Ok(url),
+                Err(loader_error) => {
+                    return Err(JsErrorBox::new("Error", loader_error.to_string()));
+                }
+            }
+        }
         if specifier == OPS_MODULE_SPECIFIER {
             if self
                 .capabilities
@@ -425,7 +486,11 @@ impl ModuleLoader for VendorModuleLoader {
             ));
         }
         match crate::policy::resolve(specifier, referrer) {
-            Ok(resolution) => Self::to_url(&resolution),
+            Ok(crate::policy::Resolution::ParityModule) => Self::parity_url(),
+            Ok(crate::policy::Resolution::Relative { specifier }) => self
+                .vendor_key(referrer, &specifier)
+                .and_then(|key| self.vendor_key_by_name(&key))
+                .map_err(|loader| JsErrorBox::new("Error", loader.to_string())),
             Err(policy) => Err(JsErrorBox::new(
                 "Error",
                 format!(
@@ -436,21 +501,26 @@ impl ModuleLoader for VendorModuleLoader {
         }
     }
 
-    /// Exact-source loads only: parity module inline, vendored from the map.
+    /// Exact-source loads only: parity + ops modules inline (host-owned
+    /// built-ins), vendored manifest modules through the tables/cache (the
+    /// loader isolation pipeline: bounded read → size+hash pins → cache).
     fn load(
         &self,
         module_specifier: &deno_core::ModuleSpecifier,
         _maybe_referrer: Option<&ModuleLoadReferrer>,
         _options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
-        let response = self.source_for(module_specifier).map(|code| {
-            ModuleSource::new(
-                ModuleType::JavaScript,
-                ModuleSourceCode::String(code.into()),
-                module_specifier,
-                None,
-            )
-        });
+        let response = self
+            .source_for(module_specifier)
+            .map_err(|loader| JsErrorBox::new("Error", loader.to_string()))
+            .map(|code| {
+                ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(code.into()),
+                    module_specifier,
+                    None,
+                )
+            });
         ModuleLoadResponse::Sync(response)
     }
 }
@@ -469,15 +539,23 @@ pub enum HostError {
         /// What failed in the vendor URL grammar.
         reason: String,
     },
+    /// A loader-isolation refusal while serving the entry or a pinned.
+    /// import (default-deny, protocol, size, hash — the typed W3 classes).
+    #[error("extension module load refused: {0}")]
+    Loader(#[from] LoaderError),
 }
 
 /// One extension-host runtime: a `JsRuntime` whose OpState carries the
 /// sandbox scope, resource caps and the transport slot; the module loader
-/// enforces the vendor-only policy. NOT Send by construction (deno_core is
-// `!Send`); callers own their tokio context (the engine-loop wave owns
-/// that wiring — evaluate() is the boot seam).
+/// enforces the vendor-only policy AND the loader isolation manifest (W3:
+/// nothing loads that is not a hash-pinned allow-list row). NOT Send by
+/// construction (deno_core is `!Send`); callers own their tokio context
+/// (the engine-loop wave owns that wiring — evaluate() is the boot seam).
 pub struct HostRuntime {
     runtime: deno_core::JsRuntime,
+    tables: Arc<LoaderTables>,
+    cache: Arc<Mutex<ModuleCache>>,
+    reader: Arc<dyn SourceReader>,
 }
 
 impl HostRuntime {
@@ -486,7 +564,9 @@ impl HostRuntime {
     /// posture). `capabilities` = the deployment's capability set for the
     /// extension (deny-all when no policy rows exist — the W2 default);
     /// `bridge` = the optional ops:bridge executor (NONE = the loud
-    /// unbound posture — the flows adapter is the W3 seam).
+    /// unbound posture); `tables`/`reader` = the W3 loader isolation
+    /// manifest (canonicalized tables + bounded byte source — NOTHING
+    /// loads that the manifest does not pin, the entry included).
     ///
     /// # Errors
     /// `deno_core::CoreError` on V8 isolate initialization failure.
@@ -496,12 +576,16 @@ impl HostRuntime {
         capabilities: CapabilitySet,
         transport: Option<Arc<dyn RequestTransport>>,
         bridge: Option<Arc<dyn BridgeExecutor>>,
-        sources: Arc<VendoredSources>,
+        tables: Arc<LoaderTables>,
+        reader: Arc<dyn SourceReader>,
     ) -> Result<Self, CoreError> {
+        let cache = Arc::new(Mutex::new(ModuleCache::new(tables.cache_budgets())));
         let runtime = JsRuntime::new(RuntimeOptions {
             module_loader: Some(Rc::new(VendorModuleLoader {
-                sources,
                 capabilities: Arc::new(capabilities.clone()),
+                tables: tables.clone(),
+                cache: cache.clone(),
+                reader: reader.clone(),
             })),
             extensions: vec![directus_api_sandbox::init()],
             ..Default::default()
@@ -514,7 +598,12 @@ impl HostRuntime {
             state.borrow_mut().put(TransportSlot { transport });
             state.borrow_mut().put(BridgeSlot { executor: bridge });
         }
-        Ok(Self { runtime })
+        Ok(Self {
+            runtime,
+            tables,
+            cache,
+            reader,
+        })
     }
 
     /// The vendor URL for a named entrypoint (typed grammar failures).
@@ -525,20 +614,21 @@ impl HostRuntime {
         })
     }
 
-    /// Load + evaluate an extension entrypoint (vendored source injected via
-    /// the loader by URL; imports re-resolve through the vendor-only policy).
+    /// Load + evaluate a manifest allow-listed entrypoint: the entry
+    /// source comes FROM the loader itself (hash/size-verified against its
+    /// manifest pin — the W3 posture: nothing loads that is not pinned);
+    /// its imports re-resolve through the vendor-only policy + the
+    /// manifest allow-list.
     ///
     /// # Errors
-    /// [`HostError`] — vendor URL grammar and core-load/eval failures.
-    pub async fn evaluate_entrypoint(
-        &mut self,
-        name: &str,
-        entry_source: String,
-    ) -> Result<(), HostError> {
+    /// [`HostError`] — loader refusals (not-allow-listed/protocol/size/
+    /// hash), vendor URL grammar, and core-load/eval failures.
+    pub async fn evaluate_entrypoint(&mut self, name: &str) -> Result<(), HostError> {
+        let verified = self.tables.serve(&self.cache, name, self.reader.as_ref())?;
         let url = Self::vendor_url(name)?;
         let module_id = self
             .runtime
-            .load_main_es_module_from_code(&url, entry_source)
+            .load_main_es_module_from_code(&url, verified.source)
             .await?;
         let evaluation = self.runtime.mod_evaluate(module_id);
         self.runtime.run_event_loop(Default::default()).await?;
@@ -555,5 +645,14 @@ impl HostRuntime {
     /// without a policy view is a boot bug: deny-all is injected loudly).
     pub fn capabilities_are_loaded(&self) -> bool {
         self.runtime.op_state().borrow().has::<CapabilitySet>()
+    }
+
+    /// Read-only loader tripwire: the cache's live (entries, bytes) counts
+    /// — the W3 isolation surface is observable (nothing hidden).
+    pub fn loader_cache_stats(&self) -> (u64, u64) {
+        self.cache
+            .lock()
+            .map(|cache| cache.stats())
+            .unwrap_or((0, 0))
     }
 }

@@ -632,3 +632,54 @@ oracle. Exact methodology of the pg/mysql rungs.
   rust-mssq-matrix.json, mssql-feas spike, mssq-bootstrap/mssq-dev logs).
   Ports: fork :8066, engine :8067 (port-map extension per the cockroach
   convention).
+
+## Session DENO-W3-loader-isolation (2026-12-15/16, agent: DENO-W3, worktree /tmp/opencode/dr-ext-host3)
+
+- **Done**: the extension-host's loader-isolation seam (W3 of the train,
+  built ON the W2 branch `ext-host/w2-capabilities` — the train's base):
+  `src/loader.rs` (pure, compiles ALWAYS — no `host` feature): the
+  `ext-host.loader.v1` module-loader manifest + `MANIFEST_SPEC.md`
+  (include_str!-pinned closed loop), DETERMINISTIC fail-closed parse
+  (limits/cache REQUIRED, no default budgets; unknown keys, undeclared
+  roots, duplicate keys, traversal/absolute/backslash/colon/percent/NUL/
+  URL-unsafe path shapes, budget contradictions all LOUD typed refusals);
+  the loader loads NOTHING by default — ONLY manifest-pinned modules
+  (hash+size verified per load, bounded reads at max+1, symlink-escape
+  re-assert on the canonical path); content-pinned module cache
+  ((key, pin) identity — a pin drift changes the identity; warm caches
+  serve only verified bytes; subsume-ruled budgets, loud typed walls);
+  the engine's `VendorModuleLoader` now resolves imports through
+  `import_key` (referrer-relative, re-asserting the W1 policy) and serves
+  vendored material ONLY through `LoaderTables::serve` (entry included;
+  the W1 in-memory source map is gone); typed `HostError::Loader`.
+- **Composition (the cross-check)**: `tests/loader_capability.rs` — the
+  loader NEVER consults capabilities; capabilities NEVER consult the
+  loader (the manifest grammar has no capability fields — smuggling is a
+  loud UnknownKey); matrix rows: load-not-privilege, grant-not-network-
+  reachability, row-only grants, fs-widening/ask independence,
+  deny-rows-not-loader-coupling, vocabulary separation. Engine battery
+  (`tests/loader_engine.rs`, host): pinned entry evaluates + both
+  identities cached; unlisted entry/imports refuse typed; hash-drift
+  refuses pre-evaluation; remote import smokes at the W1 boundary;
+  `directus:ops` import gate rides the CAPABILITY plane (not the
+  manifest) — with the grant it resolves and the call refuses on the
+  unbound executor seam.
+- **Numbers**: sha2 pinned =0.10.9 (crates.io 2026-12-15, rides the
+  digest 0.10.7 lock line — zero new trees); ext-host batteries: 133
+  tests with host on (68 lib + 7 engine + 10 tables + 7 capability
+  composition + 12 contract + the W1/W2 suites unchanged); full `cargo
+  xtask ci` green in-worktree + `--fast` + host-feature clippy 0
+  warnings.
+- **Train note**: W2 was UNLANDED at slot time (no merge on main, branch
+  unpushed) but the seam EXISTED on the branch (0b4bb40 — the mission's
+  proceed clause) → built the train on it. To give the W3 PR a clean
+  base, W2's branch was pushed AS-IS (exact 0b4bb40, no work on it) per
+  the branch-push/PR train order — flagging that push here.
+- **Next**: the flows-engine BoundBridgeExecutor adapter (the W2
+  "next" row rides forward: ApprovedBridgeCall → directus_flows::ops),
+  the event-bridge JS dispatch loop behind `host`, then the rquickjs
+  exec-op wave (Q7=B).
+- **Risks**: the prebuilt-V8 artifact path is the machine-heavy host
+  compile (bounded -j and default-off, per CONTRACT [engine]); sibling
+  lanes pay zero engine cost by default. W2 landing may rebase the train
+  (W3's branch carries W2's commit as its base).

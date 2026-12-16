@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! `directus-ext-host` — the M4 extension host (deno_core-embedded sandbox
-//! class), W1 skeleton. Version planning: **0.1.0** (unpublished crate; 0.1.0
-//! = this skeleton wave — scope/policy/parity/event/platform seams com-
-//! pilable always, engine glue behind the default-off `host` feature). No
+//! class), W1 skeleton + W2 capability seam + W3 loader isolation. Version
+//! planning: **0.1.0** (unpublished crate; the pure-logic seams compile
+//! ALWAYS, engine glue behind the default-off `host` feature). No
 //! in-repo changelog is kept; this heading is the version-planning record.
 //!
 //! What W2 lands (the capability/permission seam):
@@ -63,8 +63,25 @@
 //!   (writes ride directus-store `DataAccess` only — the no-direct-DB
 //!   invariant holds by construction).
 //! * `engine` (behind `host`) — the deno_core glue: module loader backed by
-//!   [`policy`], OpState carrying [`scope::SandboxScope`] +
-//!   [`scope::ResourceCaps`], parity ops re-asserting scope Rust-side.
+//!   [`policy`] + the W3 manifest loader, OpState carrying
+//!   [`scope::SandboxScope`] + [`scope::ResourceCaps`], parity ops re-asserting
+//!   scope Rust-side.
+//!
+//! What W3 lands (the loader-isolation seam):
+//! * [`loader`] — the sandboxed module loader's allow-list manifest
+//!   (`ext-host.loader.v1`; spec committed at
+//!   `crates/ext-host/MANIFEST_SPEC.md`): loads NOTHING by default —
+//!   every served module is an explicit, SHA-256-pinned row; path
+//!   traversal/protocol smuggling (`file://` with a remote authority, remote
+//!   schemes, percent/NUL/backslash/colon shapes) and oversized/hash-drifted
+//!   modules are typed, loud refusals ([`loader::LoaderError`]); bounded
+//!   reads + bounded content-pinned module cache ([`loader::CacheBudget`]);
+//!   the pure tables compile ALWAYS (no `host` needed).
+//! * the engine's module loader now serves ONLY manifest-pinned extension
+//!   sources (the entry module included) — the W1 in-memory source map is
+//!   gone; capability × loader composition is cross-checked
+//!   (tests/loader_capability.rs: a grant never loosens a loading decision,
+//!   a listing never grants a capability).
 //!
 //! ## Loud-degradation posture (AGENTS §5)
 //!
@@ -83,6 +100,7 @@ pub mod bridge;
 pub mod capability;
 pub mod contract;
 pub mod event;
+pub mod loader;
 pub mod parity;
 pub mod platform;
 pub mod policy;
