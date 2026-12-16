@@ -10,13 +10,22 @@
 //! introspected pk spells `uuid`), the row read back raw after the insert
 //! (`{data: item}`), all inside one insert-in-scope.
 //!
-//! **No permission-row gate** — fork-verbatim: the items `createOne` runs
-//! `assertCollectionActive('create')` ONLY (fork `services/items.ts:123`); the
-//! permission-service override adds just the entitlement check (out of this
-//! rung's scope, the `ResourceRestrictedError` custom-rules license gate) and
-//! the cache clears (`clearCaches`; the registry invalidate mirrors
-//! `clearSystemCache`). Every accountability — admin, granted principal,
-//! anonymous — writes through the same picked insert.
+//! **No admin blanket** — fork-verbatim: the fork's `PermissionsService.createOne`
+//! adds only the entitlement check (out of this rung's scope, the
+//! `ResourceRestrictedError` custom-rules license gate) and then rides
+//! `super.createOne` (`ItemsService`), whose non-admin authorization is the
+//! **`processPayload` gate** (fork `permissions/modules/process-payload.ts`):
+//! `fetchPermissions('create', [table])` non-empty or
+//! `createCollectionForbiddenError`, then the fields-allowlist
+//! (`fieldsAllowed` ⊇ payload keys or `createFieldsForbiddenError`). Pinned
+//! live against the fork (:8070 capture, `goldens/grc/apply-path-captures.json`):
+//! any non-admin without an explicit create row on the system table gets the
+//! 403 `You don't have permission to access collection "directus_permissions"
+//! or it does not exist. Queried in root.` envelope. The post-create read
+//! backs ride the fork's `readOne`/`readMany` (the controller catches a
+//! `ForbiddenError` and renders **204 no-payload**, read-gated: the live
+//! 204 capture), so the read back is denial-translated under the same
+//! `fetchPermissions('read')` posture.
 //!
 //! The GRC pack row shapes this rung writes verbatim (frozen pack snapshot
 //! `policies[].policy` and `policies[].permissions[]`):
@@ -29,14 +38,31 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use directus_core::error::DirectusError;
+use directus_core::error::{DirectusError, FailedValidationExt};
 use directus_db::{Sql, SqlDialect};
 use directus_permissions::Accountability;
+use directus_permissions::field_map::{
+    create_collection_forbidden_error, create_fields_forbidden_error,
+};
 use directus_schema::RegistrySchema;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 use crate::items;
 use crate::items::error_response;
+
+/// The fork's `GENERATE_SPECIAL` markers
+/// (packages/constants/src/fields.ts:115) — fields that auto-generate ride
+/// `isFieldNullable`'s true arms.
+const GENERATE_SPECIAL: &[&str] = &[
+    "uuid",
+    "date-created",
+    "date-updated",
+    "role-created",
+    "role-updated",
+    "user-created",
+    "user-updated",
+];
 use crate::translate::translate_db_error;
 
 /// `POST /permissions` — object bodies create one, array bodies create many
@@ -44,8 +70,15 @@ use crate::translate::translate_db_error;
 pub async fn create(
     State(state): State<AppState>,
     accountability: items::Accountable,
-    Json(body): Json<Value>, // body-consuming extractor stays last (axum rule)
+    raw: axum::body::Bytes, // body-consuming extractor stays last (axum rule)
 ) -> Response {
+    let body = match crate::body::strict_json_body(&raw) {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(&crate::ladder::resolve_valve("POST /permissions", error));
+        }
+    };
+
     handle(&state, "directus_permissions", &body, accountability.0)
         .await
         .unwrap_or_else(|error| {
@@ -57,8 +90,15 @@ pub async fn create(
 pub async fn create_policy(
     State(state): State<AppState>,
     accountability: items::Accountable,
-    Json(body): Json<Value>,
+    raw: axum::body::Bytes,
 ) -> Response {
+    let body = match crate::body::strict_json_body(&raw) {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(&crate::ladder::resolve_valve("POST /policies", error));
+        }
+    };
+
     handle(&state, "directus_policies", &body, accountability.0)
         .await
         .unwrap_or_else(|error| {
@@ -75,6 +115,14 @@ async fn handle(
 ) -> Result<Response, DirectusError> {
     let (registry_schema, _) = state.schema.schema();
 
+    // The fork's post-create read back is read-gated (`readOne`/`readMany` →
+    // the items read path); the controller catches the ForbiddenError and
+    // renders 204 with NO payload (live capture:
+    // permissions-service-204-confirmed). When the accountability carries no
+    // read rows on the system table, the whole response downgrades to 204 —
+    // for the batch path too (fork readMany catch).
+    let read_back = !accountability.admin && !read_granted(state, table, &accountability).await?;
+
     // Fork ItemsService.createOne gates through `validateAccess(action:
     // 'create', collection)` — the same `processAst` gate the items route
     // runs, against the system table itself.
@@ -85,11 +133,20 @@ async fn handle(
             keys.push(create_row(state, &registry_schema, table, payload, &accountability).await?);
         }
 
+        if read_back {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+
         let rows = read_rows(state, table, &keys).await;
         return Ok((StatusCode::OK, Json(serde_json::json!({ "data": rows }))).into_response());
     }
 
     let key = create_row(state, &registry_schema, table, body, &accountability).await?;
+
+    if read_back {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
     let rows = read_rows(state, table, std::slice::from_ref(&key)).await;
 
     // Fork readOne: an empty read renders `data: null` inside the envelope
@@ -100,6 +157,31 @@ async fn handle(
     Ok((StatusCode::OK, Json(serde_json::json!({ "data": record }))).into_response())
 }
 
+/// The `readOne`/`readMany` gate behind the create read-back: the same
+/// collection-existence + non-admin rule-existence check the fork's items
+/// read path runs (`validateCollectionAccess`: at least one policy-visible
+/// read row). [`permissions::validate_access`] is the shared shape.
+async fn read_granted(
+    state: &AppState,
+    table: &str,
+    accountability: &Accountability,
+) -> Result<bool, DirectusError> {
+    validate_access(
+        state,
+        &state.schema.schema().0,
+        accountability,
+        table,
+        "read",
+    )
+    .await
+    .map(|()| true)
+    .or_else(|error| match error {
+        // The fork's readOne Forbidden → the controller's `next()` (204).
+        DirectusError::Forbidden { .. } => Ok(false),
+        error => Err(error),
+    })
+}
+
 /// One `ItemsService.createOne` against the table: pick-and-insert →
 /// read-back key.
 async fn create_row(
@@ -107,7 +189,7 @@ async fn create_row(
     registry_schema: &RegistrySchema,
     table: &str,
     payload: &Value,
-    _accountability: &Accountability,
+    accountability: &Accountability,
 ) -> Result<Value, DirectusError> {
     // Fork createOne opens with `assertCollectionActive('create')` — active
     // fixture system tables ride 'active' by default (no directus_collections
@@ -136,6 +218,99 @@ async fn create_row(
             reason: "No data was provided".to_owned(),
         });
     };
+
+    // The fork's `processPayload` non-admin gate (process-payload.ts — the
+    // create path's authorization): `fetchPolicies` → `fetchPermissions
+    // (action 'create', [table])`; an EMPTY set throws
+    // `createCollectionForbiddenError('', table)` — the live fork capture
+    // bytes. Then the fields-allowlist: every payload key must ride the rows'
+    // `fields` CSVs (a `*` anywhere opens it; the fork's `fields ?? []` maps a
+    // NULL fields row to the empty list — nothing granted).
+    if !accountability.admin {
+        let policies = directus_permissions::policy::fetch_policies(&state.db, accountability)
+            .await
+            .map_err(translate_db_error)?;
+
+        let permissions = directus_permissions::policy::fetch_permissions(
+            &state.db,
+            accountability,
+            &policies,
+            "create",
+            Some(std::slice::from_ref(&table.to_owned())),
+        )
+        .await
+        .map_err(translate_db_error)?;
+
+        if permissions.is_empty() {
+            return Err(create_collection_forbidden_error("", table));
+        }
+
+        let mut fields_allowed: HashSet<&str> = HashSet::new();
+
+        for row in &permissions {
+            if let Some(fields) = &row.fields {
+                for field in fields {
+                    fields_allowed.insert(field.as_str());
+                }
+            }
+        }
+
+        if !fields_allowed.contains("*") {
+            let not_allowed: Vec<String> = object
+                .keys()
+                .filter(|key| !fields_allowed.contains(key.as_str()))
+                .cloned()
+                .collect();
+
+            if !not_allowed.is_empty() {
+                return Err(create_fields_forbidden_error("", table, &not_allowed));
+            }
+        }
+    };
+
+    // The fork's processPayload fieldValidationRules (the create-path
+    // slice): every non-`isFieldNullable` field with a NULL default pushes
+    // the `_submitted` + `_nnull` rules (`process-payload.ts`;
+    // `isFieldNullable` = not nullable AND not generated AND without a
+    // `GENERATE_SPECIAL` marker — packages/constants/src/fields.ts:115) and
+    // Joi renders the misses typed — a MISSING key rides `required` / a NULL
+    // value rides `nnull` (`joi-to-error-extensions.ts`). The rules run for
+    // admins too (the gate sits OUTSIDE processPayload's admin branch —
+    // live: admin `POST /policies {}` → 400 `Validation failed for field
+    // "name". Value is required.`, replay row 13). The registry's
+    // `field_order` pins the rule order (the fork's `Object.values`).
+    // NOTE the /permissions `{}` ordering residual: the fork's
+    // PermissionsService entitlement check fires BEFORE processPayload and
+    // renders the restricted-resource 403 for rule-less rows (no license
+    // gate in this rung — documented residual).
+    for field_name in &table_meta.field_order {
+        let Some(field) = table_meta.fields.get(field_name) else {
+            continue;
+        };
+
+        let not_nullable = !field.nullable
+            && !field.generated
+            && !field
+                .special
+                .iter()
+                .any(|name| GENERATE_SPECIAL.contains(&name.as_str()));
+
+        if not_nullable && field.default_value.is_null() {
+            match object.get(field_name) {
+                None => {
+                    return Err(DirectusError::FailedValidation(Box::new(
+                        FailedValidationExt::required(field_name.clone()),
+                    )));
+                }
+                Some(Value::Null) => {
+                    return Err(DirectusError::FailedValidation(Box::new(
+                        FailedValidationExt::nnull(field_name.clone()),
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+    }
 
     let primary = table_meta.primary.clone();
 
@@ -334,7 +509,10 @@ fn key_string(key: Value) -> String {
 }
 
 /// The row shaping shared by both read-backs (fork `processValues('read')`
-/// over the system tables): booleans render true/false, json parses.
+/// over the system tables): booleans render true/false, json parses, and the
+/// `directus_permissions.fields` `cast-csv` system field renders the CSV as
+/// an array (the fork's system-data special — live capture
+/// `permissions-admin-get-read`: `"fields":["*"]`).
 fn shape_row(
     table_meta: &directus_schema::RegistryCollection,
     row: Map<String, Value>,
@@ -364,6 +542,21 @@ fn shape_row(
                 }
             }
             _ => {}
+        }
+
+        // The fork's cast-csv special on `directus_permissions.fields`: the
+        // CSV text renders as an array on every read (null passes through).
+        if table_meta.collection == "directus_permissions"
+            && key == "fields"
+            && let Value::String(fields) = &value
+            && !fields.is_empty()
+        {
+            value = Value::Array(
+                fields
+                    .split(',')
+                    .map(|field| Value::String(field.to_owned()))
+                    .collect::<Vec<Value>>(),
+            );
         }
 
         shaped.insert(key.clone(), value);

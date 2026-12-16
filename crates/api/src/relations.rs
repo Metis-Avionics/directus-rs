@@ -74,8 +74,15 @@ const FK_ACTIONS: &[&str] = &[
 pub async fn create(
     State(state): State<AppState>,
     accountability: items::Accountable,
-    Json(body): Json<Value>, // body-consuming extractor stays last (axum rule)
+    raw: axum::body::Bytes, // body-consuming extractor stays last (axum rule)
 ) -> Response {
+    let body = match crate::body::strict_json_body(&raw) {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(&crate::ladder::resolve_valve("POST /relations", error));
+        }
+    };
+
     handle(&state, &body, &accountability.0)
         .await
         .unwrap_or_else(|error| {

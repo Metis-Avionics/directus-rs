@@ -75,8 +75,15 @@ const ALIAS_TYPES: &[&str] = &["alias", "o2m", "m2m", "m2a", "o2a", "files", "tr
 pub async fn create(
     State(state): State<AppState>,
     accountability: crate::items::Accountable,
-    Json(body): Json<Value>, // body-consuming extractor stays last (axum rule)
+    raw: axum::body::Bytes, // body-consuming extractor stays last (axum rule)
 ) -> Response {
+    let body = match crate::body::strict_json_body(&raw) {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(&crate::ladder::resolve_valve("POST /collections", error));
+        }
+    };
+
     handle(&state, &body, &accountability.0)
         .await
         .unwrap_or_else(|error| {
@@ -770,7 +777,10 @@ pub(crate) fn meta_row_insert(
 
         let mut value = value.clone();
 
-        if key == "special" {
+        // The `cast-csv` system fields: `directus_fields.special` and
+        // `directus_permissions.fields` (the fork's system-data special —
+        // arrays join CSV on the write; strings pass).
+        if key == "special" || (table == "directus_permissions" && key == "fields") {
             value = cast_special_csv(&value);
         }
 
@@ -832,6 +842,7 @@ async fn directus_collection_keys(
 /// collections READ rung's surface — recorded as an engine-coverage row in
 /// the CONTRACT (this rung's parity target is the apply mechanism).
 async fn read_one_collection(state: &AppState, collection: &str) -> Result<Value, DirectusError> {
+    let (registry_schema, _) = state.schema.schema();
     let quoted = state.db.dialect().quote_identifier("directus_collections");
 
     let mut select = Sql::empty();
@@ -846,12 +857,24 @@ async fn read_one_collection(state: &AppState, collection: &str) -> Result<Value
         .await
         .map_err(translate_db_error)?;
 
-    let Some(row) = rows.into_iter().next() else {
-        // Fork readOne: empty results → the plain ForbiddenError.
+    // Fork `CollectionsService.readOne` (`readMany` → `readByQuery`): a
+    // collection only OUTSIDE the schema renders the plain ForbiddenError
+    // (the empty-filter arm); a schema-backed collection with NO meta row
+    // rides the schema fallback and renders `meta: null` (the capture row 1
+    // create response — a schema-only create body answers 200 with
+    // `"meta":null`). The pre-fix rung answered the false FORBIDDEN for the
+    // meta-less create (a 4xx for an authorized operation — the
+    // findings-row defect; fixed with the replay evidence).
+    if registry_schema.collection(collection).is_none() {
         return Err(DirectusError::Forbidden { reason: None });
-    };
+    }
 
-    let meta = shape_meta_row(state, "directus_collections", row);
+    let meta = rows
+        .into_iter()
+        .next()
+        .map(|row| shape_meta_row(state, "directus_collections", row))
+        .unwrap_or(Value::Null);
+
     let record = serde_json::json!({
         "collection": collection,
         "meta": meta,
