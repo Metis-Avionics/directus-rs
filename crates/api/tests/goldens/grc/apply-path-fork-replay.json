@@ -1,0 +1,1581 @@
+{
+ "schema": "grc.apply-path-fork-replay/v1",
+ "probe_base_url": "http://127.0.0.1:8074",
+ "probe_boot": "PORT=8074 DB_CLIENT=sqlite3 DB_FILENAME=/tmp/opencode/dr-grc2-probe.db pnpm cli bootstrap (BEFORE pnpm dev) \u2014 the apply-path-captures.json fork_reference recipe, private instance",
+ "probe_db": "/tmp/opencode/dr-grc2-probe.db",
+ "normalization": "dev-mode extensions.stack stripped ONLY (captures rule; code stays last)",
+ "fork_repo": "/home/mint/directus",
+ "fork_head": "4302fe6eafc81c15edf74f57789a123af2f1d085",
+ "stages": {
+  "1": "admin login (row 0)",
+  "2": "collection creates (rows 1/28)",
+  "3": "body literal families (rows 10/88-92 + live probe families)",
+  "4": "protected prefix + shape rejections (rows 5-15)",
+  "5": "persona grants (rows 30-58)",
+  "6": "adversarial matrix (rows 2-4, 25-27, 46, 49, 59-65)",
+  "7": "escalation ladder on /permissions (rows 38/39, 76-87, 94, 96) + restricted residual",
+  "8": "referential integrity chain + FK orphan (rows 16-28, 42) + batch rollback (rows 73-74)"
+ },
+ "rows": [
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/auth/login",
+   "req_body": {
+    "email": "admin@example.com",
+    "password": "directusrspass"
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"expires\":900000,\"refresh_token\":\"eCKLyu-UAZ0P1YItqwOvTqWZQuXjxwdtO6oJUituOKeNubHyA4CfTnuRBRBLJ-Rm\",\"access_token\":\"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6ImJiMWY3ZGMyLTY3ZDUtNDBiNC04Y2FlLTNjMmFkYzQxMDcwMSIsInJvbGUiOiJjYmY0ZDUxNy04OGE5LTRjMTYtOWRjZi1lMzkxZDk3ZmI1N2EiLCJhcHBfYWNjZXNzIjp0cnVlLCJhZG1pbl9hY2Nlc3MiOnRydWUsImlhdCI6MTc5NzM3NjI1NSwiZXhwIjoxNzk3Mzc3MTU1LCJpc3MiOiJkaXJlY3R1cyJ9.4zQIyBEi24zP8EyVKkE11h-phIOYonbNZ_PhQLDYZq4\"}}",
+   "resp_normalized": {
+    "data": {
+     "expires": 900000,
+     "refresh_token": "eCKLyu-UAZ0P1YItqwOvTqWZQuXjxwdtO6oJUituOKeNubHyA4CfTnuRBRBLJ-Rm",
+     "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6ImJiMWY3ZGMyLTY3ZDUtNDBiNC04Y2FlLTNjMmFkYzQxMDcwMSIsInJvbGUiOiJjYmY0ZDUxNy04OGE5LTRjMTYtOWRjZi1lMzkxZDk3ZmI1N2EiLCJhcHBfYWNjZXNzIjp0cnVlLCJhZG1pbl9hY2Nlc3MiOnRydWUsImlhdCI6MTc5NzM3NjI1NSwiZXhwIjoxNzk3Mzc3MTU1LCJpc3MiOiJkaXJlY3R1cyJ9.4zQIyBEi24zP8EyVKkE11h-phIOYonbNZ_PhQLDYZq4"
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "grc2_authors",
+    "schema": {},
+    "fields": [
+     {
+      "field": "id",
+      "type": "integer",
+      "meta": {
+       "hidden": true,
+       "interface": "input",
+       "readonly": true
+      },
+      "schema": {
+       "is_primary_key": true,
+       "has_auto_increment": true
+      }
+     },
+     {
+      "field": "name",
+      "type": "string",
+      "meta": {
+       "interface": "input"
+      }
+     },
+     {
+      "field": "editor_id",
+      "type": "integer",
+      "meta": {
+       "interface": "input"
+      }
+     }
+    ]
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"collection\":\"grc2_authors\",\"schema\":{\"name\":\"grc2_authors\",\"sql\":\"CREATE TABLE `grc2_authors` (`id` integer not null primary key autoincrement, `name` varchar(255) null, `editor_id` integer null)\"},\"meta\":null}}",
+   "resp_normalized": {
+    "data": {
+     "collection": "grc2_authors",
+     "schema": {
+      "name": "grc2_authors",
+      "sql": "CREATE TABLE `grc2_authors` (`id` integer not null primary key autoincrement, `name` varchar(255) null, `editor_id` integer null)"
+     },
+     "meta": null
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "grc2_articles",
+    "schema": {},
+    "fields": [
+     {
+      "field": "id",
+      "type": "integer",
+      "meta": {
+       "hidden": true
+      },
+      "schema": {
+       "is_primary_key": true,
+       "has_auto_increment": true
+      }
+     },
+     {
+      "field": "title",
+      "type": "string",
+      "meta": {
+       "interface": "input"
+      }
+     },
+     {
+      "field": "author_id",
+      "type": "integer",
+      "meta": {
+       "interface": "input"
+      }
+     }
+    ]
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"collection\":\"grc2_articles\",\"schema\":{\"name\":\"grc2_articles\",\"sql\":\"CREATE TABLE `grc2_articles` (`id` integer not null primary key autoincrement, `title` varchar(255) null, `author_id` integer null)\"},\"meta\":null}}",
+   "resp_normalized": {
+    "data": {
+     "collection": "grc2_articles",
+     "schema": {
+      "name": "grc2_articles",
+      "sql": "CREATE TABLE `grc2_articles` (`id` integer not null primary key autoincrement, `title` varchar(255) null, `author_id` integer null)"
+     },
+     "meta": null
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": null,
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected token 'n', \\\"null\\\" is not valid JSON.\",\"extensions\":{\"reason\":\"Unexpected token 'n', \\\"null\\\" is not valid JSON\",\"stack\":\"DirectusError: Invalid payload. Unexpected token 'n', \\\"null\\\" is not valid JSON.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected token 'n', \"null\" is not valid JSON.",
+      "extensions": {
+       "reason": "Unexpected token 'n', \"null\" is not valid JSON",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": true,
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected token 't', \\\"true\\\" is not valid JSON.\",\"extensions\":{\"reason\":\"Unexpected token 't', \\\"true\\\" is not valid JSON\",\"stack\":\"DirectusError: Invalid payload. Unexpected token 't', \\\"true\\\" is not valid JSON.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected token 't', \"true\" is not valid JSON.",
+      "extensions": {
+       "reason": "Unexpected token 't', \"true\" is not valid JSON",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": 5,
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected token '5', \\\"5\\\" is not valid JSON.\",\"extensions\":{\"reason\":\"Unexpected token '5', \\\"5\\\" is not valid JSON\",\"stack\":\"DirectusError: Invalid payload. Unexpected token '5', \\\"5\\\" is not valid JSON.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected token '5', \"5\" is not valid JSON.",
+      "extensions": {
+       "reason": "Unexpected token '5', \"5\" is not valid JSON",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": "str",
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected token '\\\"', \\\"\\\"str\\\"\\\" is not valid JSON.\",\"extensions\":{\"reason\":\"Unexpected token '\\\"', \\\"\\\"str\\\"\\\" is not valid JSON\",\"stack\":\"DirectusError: Invalid payload. Unexpected token '\\\"', \\\"\\\"str\\\"\\\" is not valid JSON.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected token '\"', \"\"str\"\" is not valid JSON.",
+      "extensions": {
+       "reason": "Unexpected token '\"', \"\"str\"\" is not valid JSON",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": "  ",
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected end of JSON input.\",\"extensions\":{\"reason\":\"Unexpected end of JSON input\",\"stack\":\"DirectusError: Invalid payload. Unexpected end of JSON input.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected end of JSON input.",
+      "extensions": {
+       "reason": "Unexpected end of JSON input",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": "{\"a\":",
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected end of JSON input.\",\"extensions\":{\"reason\":\"Unexpected end of JSON input\",\"stack\":\"DirectusError: Invalid payload. Unexpected end of JSON input.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected end of JSON input.",
+      "extensions": {
+       "reason": "Unexpected end of JSON input",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": "{\"a\" 1",
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Expected ':' after property name in JSON at position 5 (line 1 column 6).\",\"extensions\":{\"reason\":\"Expected ':' after property name in JSON at position 5 (line 1 column 6)\",\"stack\":\"DirectusError: Invalid payload. Expected ':' after property name in JSON at position 5 (line 1 column 6).\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Expected ':' after property name in JSON at position 5 (line 1 column 6).",
+      "extensions": {
+       "reason": "Expected ':' after property name in JSON at position 5 (line 1 column 6)",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": "5 6",
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected token '5', \\\"5 6\\\" is not valid JSON.\",\"extensions\":{\"reason\":\"Unexpected token '5', \\\"5 6\\\" is not valid JSON\",\"stack\":\"DirectusError: Invalid payload. Unexpected token '5', \\\"5 6\\\" is not valid JSON.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected token '5', \"5 6\" is not valid JSON.",
+      "extensions": {
+       "reason": "Unexpected token '5', \"5 6\" is not valid JSON",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": null,
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected token 'n', \\\"null\\\" is not valid JSON.\",\"extensions\":{\"reason\":\"Unexpected token 'n', \\\"null\\\" is not valid JSON\",\"stack\":\"DirectusError: Invalid payload. Unexpected token 'n', \\\"null\\\" is not valid JSON.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected token 'n', \"null\" is not valid JSON.",
+      "extensions": {
+       "reason": "Unexpected token 'n', \"null\" is not valid JSON",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": "",
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"custom_permission_rules_enabled is a restricted resource.\",\"extensions\":{\"category\":\"custom_permission_rules_enabled\",\"stack\":\"DirectusError: custom_permission_rules_enabled is a restricted resource.\\n    at PermissionsService.createOne (/home/mint/directus/api/src/services/permissions.ts:70:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/permissions.ts:32:30)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"RESOURCE_RESTRICTED\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "custom_permission_rules_enabled is a restricted resource.",
+      "extensions": {
+       "category": "custom_permission_rules_enabled",
+       "code": "RESOURCE_RESTRICTED"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/policies",
+   "req_body": "",
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Validation failed for field \\\"name\\\". Value is required.\",\"extensions\":{\"field\":\"name\",\"path\":[],\"type\":\"required\",\"stack\":\"DirectusError: Validation failed for field \\\"name\\\". Value is required.\\n    at <anonymous> (/home/mint/directus/api/src/permissions/modules/process-payload/process-payload.ts:121:20)\\n    at Array.map (<anonymous>)\\n    at <anonymous> (/home/mint/directus/api/src/permissions/modules/process-payload/process-payload.ts:120:20)\\n    at Array.map (<anonymous>)\\n    at processPayload (/home/mint/directus/api/src/permissions/modules/process-payload/process-payload.ts:119:6)\\n    at <anonymous> (/home/mint/directus/api/src/services/items.ts:178:13)\",\"code\":\"FAILED_VALIDATION\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Validation failed for field \"name\". Value is required.",
+      "extensions": {
+       "field": "name",
+       "path": [],
+       "type": "required",
+       "code": "FAILED_VALIDATION"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": null,
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected token 'n', \\\"null\\\" is not valid JSON.\",\"extensions\":{\"reason\":\"Unexpected token 'n', \\\"null\\\" is not valid JSON\",\"stack\":\"DirectusError: Invalid payload. Unexpected token 'n', \\\"null\\\" is not valid JSON.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected token 'n', \"null\" is not valid JSON.",
+      "extensions": {
+       "reason": "Unexpected token 'n', \"null\" is not valid JSON",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "directus_evil",
+    "schema": {}
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. \\\"collection\\\" can't start with \\\"directus_\\\".\",\"extensions\":{\"reason\":\"\\\"collection\\\" can't start with \\\"directus_\\\"\",\"stack\":\"DirectusError: Invalid payload. \\\"collection\\\" can't start with \\\"directus_\\\".\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:82:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. \"collection\" can't start with \"directus_\".",
+      "extensions": {
+       "reason": "\"collection\" can't start with \"directus_\"",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "grc2/evil",
+    "schema": {}
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. \\\"collection\\\" can't contain \\\"/\\\".\",\"extensions\":{\"reason\":\"\\\"collection\\\" can't contain \\\"/\\\"\",\"stack\":\"DirectusError: Invalid payload. \\\"collection\\\" can't contain \\\"/\\\".\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:86:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. \"collection\" can't contain \"/\".",
+      "extensions": {
+       "reason": "\"collection\" can't contain \"/\"",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": " grc2_pad ",
+    "schema": {}
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. \\\"collection\\\" can't start or end with whitespace.\",\"extensions\":{\"reason\":\"\\\"collection\\\" can't start or end with whitespace\",\"stack\":\"DirectusError: Invalid payload. \\\"collection\\\" can't start or end with whitespace.\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:78:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. \"collection\" can't start or end with whitespace.",
+      "extensions": {
+       "reason": "\"collection\" can't start or end with whitespace",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "   ",
+    "schema": {}
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. \\\"collection\\\" must be a non-empty string.\",\"extensions\":{\"reason\":\"\\\"collection\\\" must be a non-empty string\",\"stack\":\"DirectusError: Invalid payload. \\\"collection\\\" must be a non-empty string.\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:73:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. \"collection\" must be a non-empty string.",
+      "extensions": {
+       "reason": "\"collection\" must be a non-empty string",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "schema": {}
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. \\\"collection\\\" is required.\",\"extensions\":{\"reason\":\"\\\"collection\\\" is required\",\"stack\":\"DirectusError: Invalid payload. \\\"collection\\\" is required.\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:70:41)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. \"collection\" is required.",
+      "extensions": {
+       "reason": "\"collection\" is required",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "grc2_nosm"
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. \\\"schema\\\" or \\\"meta\\\" is required.\",\"extensions\":{\"reason\":\"\\\"schema\\\" or \\\"meta\\\" is required\",\"stack\":\"DirectusError: Invalid payload. \\\"schema\\\" or \\\"meta\\\" is required.\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:90:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. \"schema\" or \"meta\" is required.",
+      "extensions": {
+       "reason": "\"schema\" or \"meta\" is required",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": 42,
+    "schema": {}
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. \\\"collection\\\" must be a non-empty string.\",\"extensions\":{\"reason\":\"\\\"collection\\\" must be a non-empty string\",\"stack\":\"DirectusError: Invalid payload. \\\"collection\\\" must be a non-empty string.\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:73:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. \"collection\" must be a non-empty string.",
+      "extensions": {
+       "reason": "\"collection\" must be a non-empty string",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "grc2_authors",
+    "schema": {}
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Collection \\\"grc2_authors\\\" already exists.\",\"extensions\":{\"reason\":\"Collection \\\"grc2_authors\\\" already exists\",\"stack\":\"DirectusError: Invalid payload. Collection \\\"grc2_authors\\\" already exists.\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:109:11)\\n    at async <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:26)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Collection \"grc2_authors\" already exists.",
+      "extensions": {
+       "reason": "Collection \"grc2_authors\" already exists",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/roles",
+   "req_body": {
+    "name": "role-plain-probe",
+    "icon": "person"
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":\"98d242b2-43d1-4b8f-8c76-978f1ca54f42\",\"name\":\"role-plain-probe\",\"icon\":\"person\",\"description\":null,\"parent\":null,\"children\":[],\"policies\":[],\"users\":[]}}",
+   "resp_normalized": {
+    "data": {
+     "id": "98d242b2-43d1-4b8f-8c76-978f1ca54f42",
+     "name": "role-plain-probe",
+     "icon": "person",
+     "description": null,
+     "parent": null,
+     "children": [],
+     "policies": [],
+     "users": []
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/roles",
+   "req_body": {
+    "name": "role-service-probe",
+    "icon": "person"
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":\"b914b31a-860b-488e-ae5c-8102669f1bdb\",\"name\":\"role-service-probe\",\"icon\":\"person\",\"description\":null,\"parent\":null,\"children\":[],\"policies\":[],\"users\":[]}}",
+   "resp_normalized": {
+    "data": {
+     "id": "b914b31a-860b-488e-ae5c-8102669f1bdb",
+     "name": "role-service-probe",
+     "icon": "person",
+     "description": null,
+     "parent": null,
+     "children": [],
+     "policies": [],
+     "users": []
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/policies",
+   "req_body": {
+    "name": "policy-plain-probe",
+    "admin_access": false,
+    "app_access": true
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":\"11321a02-ed72-4908-a9f5-2a75c082c795\",\"name\":\"policy-plain-probe\",\"icon\":\"badge\",\"description\":null,\"ip_access\":null,\"enforce_tfa\":false,\"admin_access\":false,\"app_access\":true,\"permissions\":[],\"users\":[],\"roles\":[]}}",
+   "resp_normalized": {
+    "data": {
+     "id": "11321a02-ed72-4908-a9f5-2a75c082c795",
+     "name": "policy-plain-probe",
+     "icon": "badge",
+     "description": null,
+     "ip_access": null,
+     "enforce_tfa": false,
+     "admin_access": false,
+     "app_access": true,
+     "permissions": [],
+     "users": [],
+     "roles": []
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/policies",
+   "req_body": {
+    "name": "policy-service-probe",
+    "admin_access": false,
+    "app_access": true
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":\"a11efb3d-f2ab-4eda-9ba3-7323a720ed76\",\"name\":\"policy-service-probe\",\"icon\":\"badge\",\"description\":null,\"ip_access\":null,\"enforce_tfa\":false,\"admin_access\":false,\"app_access\":true,\"permissions\":[],\"users\":[],\"roles\":[]}}",
+   "resp_normalized": {
+    "data": {
+     "id": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+     "name": "policy-service-probe",
+     "icon": "badge",
+     "description": null,
+     "ip_access": null,
+     "enforce_tfa": false,
+     "admin_access": false,
+     "app_access": true,
+     "permissions": [],
+     "users": [],
+     "roles": []
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/access",
+   "req_body": {
+    "role": "98d242b2-43d1-4b8f-8c76-978f1ca54f42",
+    "policy": "11321a02-ed72-4908-a9f5-2a75c082c795"
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":\"797d218a-6799-4a40-a2bc-07cddebfa902\",\"role\":\"98d242b2-43d1-4b8f-8c76-978f1ca54f42\",\"user\":null,\"policy\":\"11321a02-ed72-4908-a9f5-2a75c082c795\",\"sort\":null}}",
+   "resp_normalized": {
+    "data": {
+     "id": "797d218a-6799-4a40-a2bc-07cddebfa902",
+     "role": "98d242b2-43d1-4b8f-8c76-978f1ca54f42",
+     "user": null,
+     "policy": "11321a02-ed72-4908-a9f5-2a75c082c795",
+     "sort": null
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/access",
+   "req_body": {
+    "role": "b914b31a-860b-488e-ae5c-8102669f1bdb",
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76"
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":\"d5377184-676d-4140-a01a-f9a70cd3aef8\",\"role\":\"b914b31a-860b-488e-ae5c-8102669f1bdb\",\"user\":null,\"policy\":\"a11efb3d-f2ab-4eda-9ba3-7323a720ed76\",\"sort\":null}}",
+   "resp_normalized": {
+    "data": {
+     "id": "d5377184-676d-4140-a01a-f9a70cd3aef8",
+     "role": "b914b31a-860b-488e-ae5c-8102669f1bdb",
+     "user": null,
+     "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+     "sort": null
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/users",
+   "req_body": {
+    "email": "plain-probe@directus-rs-dev.com",
+    "password": "grc2-pass-1234",
+    "role": "98d242b2-43d1-4b8f-8c76-978f1ca54f42",
+    "status": "active",
+    "token": "grc2-replay-plain-token"
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":\"f944bb6d-9830-4d20-adb1-8934da4eae11\",\"first_name\":null,\"last_name\":null,\"email\":\"plain-probe@directus-rs-dev.com\",\"password\":\"**********\",\"location\":null,\"title\":null,\"description\":null,\"tags\":null,\"avatar\":null,\"language\":null,\"tfa_secret\":null,\"status\":\"active\",\"role\":\"98d242b2-43d1-4b8f-8c76-978f1ca54f42\",\"token\":\"**********\",\"last_access\":null,\"last_page\":null,\"provider\":\"default\",\"external_identifier\":null,\"auth_data\":null,\"email_notifications\":true,\"appearance\":null,\"theme_dark\":null,\"theme_light\":null,\"theme_light_overrides\":null,\"theme_dark_overrides\":null,\"text_direction\":\"auto\",\"policies\":[]}}",
+   "resp_normalized": {
+    "data": {
+     "id": "f944bb6d-9830-4d20-adb1-8934da4eae11",
+     "first_name": null,
+     "last_name": null,
+     "email": "plain-probe@directus-rs-dev.com",
+     "password": "**********",
+     "location": null,
+     "title": null,
+     "description": null,
+     "tags": null,
+     "avatar": null,
+     "language": null,
+     "tfa_secret": null,
+     "status": "active",
+     "role": "98d242b2-43d1-4b8f-8c76-978f1ca54f42",
+     "token": "**********",
+     "last_access": null,
+     "last_page": null,
+     "provider": "default",
+     "external_identifier": null,
+     "auth_data": null,
+     "email_notifications": true,
+     "appearance": null,
+     "theme_dark": null,
+     "theme_light": null,
+     "theme_light_overrides": null,
+     "theme_dark_overrides": null,
+     "text_direction": "auto",
+     "policies": []
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/users",
+   "req_body": {
+    "email": "service-probe@directus-rs-dev.com",
+    "password": "grc2-pass-1234",
+    "role": "b914b31a-860b-488e-ae5c-8102669f1bdb",
+    "status": "active",
+    "token": "grc2-replay-service-token"
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":\"7c2dbd63-10b6-48ba-840a-e904950af27e\",\"first_name\":null,\"last_name\":null,\"email\":\"service-probe@directus-rs-dev.com\",\"password\":\"**********\",\"location\":null,\"title\":null,\"description\":null,\"tags\":null,\"avatar\":null,\"language\":null,\"tfa_secret\":null,\"status\":\"active\",\"role\":\"b914b31a-860b-488e-ae5c-8102669f1bdb\",\"token\":\"**********\",\"last_access\":null,\"last_page\":null,\"provider\":\"default\",\"external_identifier\":null,\"auth_data\":null,\"email_notifications\":true,\"appearance\":null,\"theme_dark\":null,\"theme_light\":null,\"theme_light_overrides\":null,\"theme_dark_overrides\":null,\"text_direction\":\"auto\",\"policies\":[]}}",
+   "resp_normalized": {
+    "data": {
+     "id": "7c2dbd63-10b6-48ba-840a-e904950af27e",
+     "first_name": null,
+     "last_name": null,
+     "email": "service-probe@directus-rs-dev.com",
+     "password": "**********",
+     "location": null,
+     "title": null,
+     "description": null,
+     "tags": null,
+     "avatar": null,
+     "language": null,
+     "tfa_secret": null,
+     "status": "active",
+     "role": "b914b31a-860b-488e-ae5c-8102669f1bdb",
+     "token": "**********",
+     "last_access": null,
+     "last_page": null,
+     "provider": "default",
+     "external_identifier": null,
+     "auth_data": null,
+     "email_notifications": true,
+     "appearance": null,
+     "theme_dark": null,
+     "theme_light": null,
+     "theme_light_overrides": null,
+     "theme_dark_overrides": null,
+     "text_direction": "auto",
+     "policies": []
+    }
+   }
+  },
+  {
+   "persona": "plain",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "grc2_plain_try",
+    "schema": {}
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:67:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access this.",
+      "extensions": {
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "bad-token",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "grc2_badtok",
+    "schema": {}
+   },
+   "status": 401,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid user credentials.\",\"extensions\":{\"stack\":\"DirectusError: Invalid user credentials.\\n    at getAccountabilityForToken (/home/mint/directus/api/src/utils/get-accountability-for-token.ts:73:11)\\n    at async handler (/home/mint/directus/api/src/middleware/authenticate.ts:49:24)\",\"code\":\"INVALID_CREDENTIALS\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid user credentials.",
+      "extensions": {
+       "code": "INVALID_CREDENTIALS"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "anonymous",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": {
+    "collection": "grc2_anon_try",
+    "schema": {}
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:67:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:31:51)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access this.",
+      "extensions": {
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "plain",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_authors",
+    "field": "name",
+    "related_collection": "grc2_authors"
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at RelationsService.createOne (/home/mint/directus/api/src/services/relations.ts:193:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/relations.ts:90:17)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access this.",
+      "extensions": {
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "anonymous",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_authors",
+    "field": "author_id",
+    "related_collection": "grc2_authors"
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at RelationsService.createOne (/home/mint/directus/api/src/services/relations.ts:193:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/relations.ts:90:17)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access this.",
+      "extensions": {
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "bad-token",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_authors",
+    "field": "author_id",
+    "related_collection": "grc2_authors"
+   },
+   "status": 401,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid user credentials.\",\"extensions\":{\"stack\":\"DirectusError: Invalid user credentials.\\n    at getAccountabilityForToken (/home/mint/directus/api/src/utils/get-accountability-for-token.ts:73:11)\\n    at async handler (/home/mint/directus/api/src/middleware/authenticate.ts:49:24)\",\"code\":\"INVALID_CREDENTIALS\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid user credentials.",
+      "extensions": {
+       "code": "INVALID_CREDENTIALS"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "plain",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "grc2_authors",
+    "action": "create",
+    "fields": "*",
+    "permissions": null,
+    "validation": null
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\\n    at createCollectionForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:6:9)\\n    at processPayload (/home/mint/directus/api/src/permissions/modules/process-payload/process-payload.ts:44:10)\\n    at async <anonymous> (/home/mint/directus/api/src/services/items.ts:178:7)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access collection \"directus_permissions\" or it does not exist. Queried in root.",
+      "extensions": {
+       "reason": "You don't have permission to access collection \"directus_permissions\" or it does not exist. Queried in root.",
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "plain",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": null,
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Unexpected token 'n', \\\"null\\\" is not valid JSON.\",\"extensions\":{\"reason\":\"Unexpected token 'n', \\\"null\\\" is not valid JSON\",\"stack\":\"DirectusError: Invalid payload. Unexpected token 'n', \\\"null\\\" is not valid JSON.\\n    at <anonymous> (/home/mint/directus/api/src/app.ts:250:17)\\n    at /home/mint/directus/node_modules/.pnpm/body-parser@1.20.9_supports-color@10.2.2/node_modules/body-parser/lib/read.js:148:7\\n    at AsyncResource.runInAsyncScope (node:async_hooks:226:14)\\n    at invokeCallback (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:238:16)\\n    at done (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:227:7)\\n    at IncomingMessage.onEnd (/home/mint/directus/node_modules/.pnpm/raw-body@2.5.3/node_modules/raw-body/index.js:287:7)\\n    at IncomingMessage.emit (node:events:514:20)\\n    at endReadableNT (node:internal/streams/readable:2147:12)\\n    at process.processTicksAndRejections (node:internal/process/task_queues:90:21)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Unexpected token 'n', \"null\" is not valid JSON.",
+      "extensions": {
+       "reason": "Unexpected token 'n', \"null\" is not valid JSON",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "anonymous",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "grc2_authors",
+    "action": "create",
+    "fields": "*",
+    "permissions": null,
+    "validation": null
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\\n    at createCollectionForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:6:9)\\n    at processPayload (/home/mint/directus/api/src/permissions/modules/process-payload/process-payload.ts:44:10)\\n    at async <anonymous> (/home/mint/directus/api/src/services/items.ts:178:7)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access collection \"directus_permissions\" or it does not exist. Queried in root.",
+      "extensions": {
+       "reason": "You don't have permission to access collection \"directus_permissions\" or it does not exist. Queried in root.",
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "bad-token",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "grc2_authors",
+    "action": "create",
+    "fields": "*",
+    "permissions": null,
+    "validation": null
+   },
+   "status": 401,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid user credentials.\",\"extensions\":{\"stack\":\"DirectusError: Invalid user credentials.\\n    at getAccountabilityForToken (/home/mint/directus/api/src/utils/get-accountability-for-token.ts:73:11)\\n    at async handler (/home/mint/directus/api/src/middleware/authenticate.ts:49:24)\",\"code\":\"INVALID_CREDENTIALS\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid user credentials.",
+      "extensions": {
+       "code": "INVALID_CREDENTIALS"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "plain",
+   "method": "POST",
+   "path": "/policies",
+   "req_body": {
+    "name": "policy-minted-by-nonadmin",
+    "description": "escalation probe",
+    "ip_access": null,
+    "admin_access": true
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access collection \\\"directus_policies\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access collection \\\"directus_policies\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access collection \\\"directus_policies\\\" or it does not exist. Queried in root.\\n    at createCollectionForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:6:9)\\n    at processPayload (/home/mint/directus/api/src/permissions/modules/process-payload/process-payload.ts:44:10)\\n    at async <anonymous> (/home/mint/directus/api/src/services/items.ts:178:7)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access collection \"directus_policies\" or it does not exist. Queried in root.",
+      "extensions": {
+       "reason": "You don't have permission to access collection \"directus_policies\" or it does not exist. Queried in root.",
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "anonymous",
+   "method": "POST",
+   "path": "/policies",
+   "req_body": {
+    "name": "policy-minted-by-nonadmin",
+    "description": "escalation probe",
+    "ip_access": null,
+    "admin_access": true
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access collection \\\"directus_policies\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access collection \\\"directus_policies\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access collection \\\"directus_policies\\\" or it does not exist. Queried in root.\\n    at createCollectionForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:6:9)\\n    at processPayload (/home/mint/directus/api/src/permissions/modules/process-payload/process-payload.ts:44:10)\\n    at async <anonymous> (/home/mint/directus/api/src/services/items.ts:178:7)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access collection \"directus_policies\" or it does not exist. Queried in root.",
+      "extensions": {
+       "reason": "You don't have permission to access collection \"directus_policies\" or it does not exist. Queried in root.",
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "service",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "grc2_authors",
+    "action": "create",
+    "fields": "*",
+    "permissions": null,
+    "validation": null
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\",\"extensions\":{\"reason\":\"You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\",\"stack\":\"DirectusError: You don't have permission to access collection \\\"directus_permissions\\\" or it does not exist. Queried in root.\\n    at createCollectionForbiddenError (/home/mint/directus/api/src/permissions/modules/process-ast/utils/validate-path/create-error.ts:6:9)\\n    at processPayload (/home/mint/directus/api/src/permissions/modules/process-payload/process-payload.ts:44:10)\\n    at async <anonymous> (/home/mint/directus/api/src/services/items.ts:178:7)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access collection \"directus_permissions\" or it does not exist. Queried in root.",
+      "extensions": {
+       "reason": "You don't have permission to access collection \"directus_permissions\" or it does not exist. Queried in root.",
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "directus_permissions",
+    "action": "create",
+    "fields": "*",
+    "permissions": null,
+    "validation": null
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":1,\"collection\":\"directus_permissions\",\"action\":\"create\",\"permissions\":null,\"validation\":null,\"presets\":null,\"fields\":[\"*\"],\"policy\":\"a11efb3d-f2ab-4eda-9ba3-7323a720ed76\"}}",
+   "resp_normalized": {
+    "data": {
+     "id": 1,
+     "collection": "directus_permissions",
+     "action": "create",
+     "permissions": null,
+     "validation": null,
+     "presets": null,
+     "fields": [
+      "*"
+     ],
+     "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76"
+    }
+   }
+  },
+  {
+   "persona": "service",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "grc2_authors",
+    "action": "read",
+    "fields": "*",
+    "permissions": null,
+    "validation": null
+   },
+   "status": 204,
+   "resp_body": "",
+   "resp_normalized": ""
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "directus_permissions",
+    "action": "read",
+    "fields": "*",
+    "permissions": null,
+    "validation": null
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":3,\"collection\":\"directus_permissions\",\"action\":\"read\",\"permissions\":null,\"validation\":null,\"presets\":null,\"fields\":[\"*\"],\"policy\":\"a11efb3d-f2ab-4eda-9ba3-7323a720ed76\"}}",
+   "resp_normalized": {
+    "data": {
+     "id": 3,
+     "collection": "directus_permissions",
+     "action": "read",
+     "permissions": null,
+     "validation": null,
+     "presets": null,
+     "fields": [
+      "*"
+     ],
+     "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76"
+    }
+   }
+  },
+  {
+   "persona": "service",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "grc2_authors",
+    "action": "delete",
+    "fields": "*",
+    "permissions": null,
+    "validation": null
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":4,\"collection\":\"grc2_authors\",\"action\":\"delete\",\"permissions\":null,\"validation\":null,\"presets\":null,\"fields\":[\"*\"],\"policy\":\"a11efb3d-f2ab-4eda-9ba3-7323a720ed76\"}}",
+   "retry_with_fresh_token": 403,
+   "resp_normalized": {
+    "data": {
+     "id": 4,
+     "collection": "grc2_authors",
+     "action": "delete",
+     "permissions": null,
+     "validation": null,
+     "presets": null,
+     "fields": [
+      "*"
+     ],
+     "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76"
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": {
+    "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+    "collection": "directus_permissions",
+    "action": "create",
+    "fields": "*",
+    "permissions": {
+     "name": {
+      "_eq": "x"
+     }
+    },
+    "validation": null
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"custom_permission_rules_enabled is a restricted resource.\",\"extensions\":{\"category\":\"custom_permission_rules_enabled\",\"stack\":\"DirectusError: custom_permission_rules_enabled is a restricted resource.\\n    at PermissionsService.createOne (/home/mint/directus/api/src/services/permissions.ts:70:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/permissions.ts:32:30)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"RESOURCE_RESTRICTED\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "custom_permission_rules_enabled is a restricted resource.",
+      "extensions": {
+       "category": "custom_permission_rules_enabled",
+       "code": "RESOURCE_RESTRICTED"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "service",
+   "method": "POST",
+   "path": "/permissions",
+   "req_body": [
+    {
+     "policy": "a11efb3d-f2ab-4eda-9ba3-7323a720ed76",
+     "collection": "grc2_authors",
+     "action": "read",
+     "fields": "*",
+     "permissions": {
+      "x": {
+       "_eq": 1
+      }
+     },
+     "validation": null
+    }
+   ],
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"custom_permission_rules_enabled is a restricted resource.\",\"extensions\":{\"category\":\"custom_permission_rules_enabled\",\"stack\":\"DirectusError: custom_permission_rules_enabled is a restricted resource.\\n    at PermissionsService.createOne (/home/mint/directus/api/src/services/permissions.ts:70:10)\\n    at <anonymous> (/home/mint/directus/api/src/services/items.ts:467:38)\",\"code\":\"RESOURCE_RESTRICTED\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "custom_permission_rules_enabled is a restricted resource.",
+      "extensions": {
+       "category": "custom_permission_rules_enabled",
+       "code": "RESOURCE_RESTRICTED"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_articles",
+    "field": "author_id",
+    "related_collection": "grc2_authors",
+    "schema": {
+     "on_delete": "CASCADE"
+    }
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"collection\":\"grc2_articles\",\"field\":\"author_id\",\"related_collection\":\"grc2_authors\",\"schema\":{\"table\":\"grc2_articles\",\"column\":\"author_id\",\"foreign_key_table\":\"grc2_authors\",\"foreign_key_column\":\"id\",\"on_update\":\"NO ACTION\",\"on_delete\":\"CASCADE\",\"constraint_name\":null},\"meta\":{\"id\":1,\"many_collection\":\"grc2_articles\",\"many_field\":\"author_id\",\"one_collection\":\"grc2_authors\",\"one_field\":null,\"one_collection_field\":null,\"one_allowed_collections\":null,\"junction_field\":null,\"sort_field\":null,\"one_deselect_action\":\"nullify\"}}}",
+   "resp_normalized": {
+    "data": {
+     "collection": "grc2_articles",
+     "field": "author_id",
+     "related_collection": "grc2_authors",
+     "schema": {
+      "table": "grc2_articles",
+      "column": "author_id",
+      "foreign_key_table": "grc2_authors",
+      "foreign_key_column": "id",
+      "on_update": "NO ACTION",
+      "on_delete": "CASCADE",
+      "constraint_name": null
+     },
+     "meta": {
+      "id": 1,
+      "many_collection": "grc2_articles",
+      "many_field": "author_id",
+      "one_collection": "grc2_authors",
+      "one_field": null,
+      "one_collection_field": null,
+      "one_allowed_collections": null,
+      "junction_field": null,
+      "sort_field": null,
+      "one_deselect_action": "nullify"
+     }
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "ghost",
+    "field": "x",
+    "related_collection": "grc2_authors"
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Collection \\\"ghost\\\" doesn't exist.\",\"extensions\":{\"reason\":\"Collection \\\"ghost\\\" doesn't exist\",\"stack\":\"DirectusError: Invalid payload. Collection \\\"ghost\\\" doesn't exist.\\n    at RelationsService.createOne (/home/mint/directus/api/src/services/relations.ts:207:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/relations.ts:90:17)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Collection \"ghost\" doesn't exist.",
+      "extensions": {
+       "reason": "Collection \"ghost\" doesn't exist",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_articles",
+    "field": "ghost",
+    "related_collection": "grc2_authors"
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Field \\\"ghost\\\" doesn't exist in collection \\\"grc2_articles\\\".\",\"extensions\":{\"reason\":\"Field \\\"ghost\\\" doesn't exist in collection \\\"grc2_articles\\\"\",\"stack\":\"DirectusError: Invalid payload. Field \\\"ghost\\\" doesn't exist in collection \\\"grc2_articles\\\".\\n    at RelationsService.createOne (/home/mint/directus/api/src/services/relations.ts:213:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/relations.ts:90:17)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Field \"ghost\" doesn't exist in collection \"grc2_articles\".",
+      "extensions": {
+       "reason": "Field \"ghost\" doesn't exist in collection \"grc2_articles\"",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_articles",
+    "field": "id",
+    "related_collection": "grc2_authors"
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Field \\\"id\\\" in collection \\\"grc2_articles\\\" is a primary key.\",\"extensions\":{\"reason\":\"Field \\\"id\\\" in collection \\\"grc2_articles\\\" is a primary key\",\"stack\":\"DirectusError: Invalid payload. Field \\\"id\\\" in collection \\\"grc2_articles\\\" is a primary key.\\n    at RelationsService.createOne (/home/mint/directus/api/src/services/relations.ts:220:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/relations.ts:90:17)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Field \"id\" in collection \"grc2_articles\" is a primary key.",
+      "extensions": {
+       "reason": "Field \"id\" in collection \"grc2_articles\" is a primary key",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_articles",
+    "field": "author_id",
+    "related_collection": "ghost"
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Collection \\\"ghost\\\" doesn't exist.\",\"extensions\":{\"reason\":\"Collection \\\"ghost\\\" doesn't exist\",\"stack\":\"DirectusError: Invalid payload. Collection \\\"ghost\\\" doesn't exist.\\n    at RelationsService.createOne (/home/mint/directus/api/src/services/relations.ts:226:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/relations.ts:90:17)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Collection \"ghost\" doesn't exist.",
+      "extensions": {
+       "reason": "Collection \"ghost\" doesn't exist",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_articles",
+    "field": "author_id",
+    "related_collection": "grc2_authors",
+    "schema": {
+     "on_delete": "CASCADE"
+    }
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. Field \\\"author_id\\\" in collection \\\"grc2_articles\\\" already has an associated relationship.\",\"extensions\":{\"reason\":\"Field \\\"author_id\\\" in collection \\\"grc2_articles\\\" already has an associated relationship\",\"stack\":\"DirectusError: Invalid payload. Field \\\"author_id\\\" in collection \\\"grc2_articles\\\" already has an associated relationship.\\n    at RelationsService.createOne (/home/mint/directus/api/src/services/relations.ts:235:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/relations.ts:90:17)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. Field \"author_id\" in collection \"grc2_articles\" already has an associated relationship.",
+      "extensions": {
+       "reason": "Field \"author_id\" in collection \"grc2_articles\" already has an associated relationship",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "service",
+   "method": "POST",
+   "path": "/relations",
+   "req_body": {
+    "collection": "grc2_authors",
+    "field": "name",
+    "related_collection": "grc2_authors"
+   },
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at RelationsService.createOne (/home/mint/directus/api/src/services/relations.ts:193:10)\\n    at <anonymous> (/home/mint/directus/api/src/controllers/relations.ts:90:17)\\n    at <anonymous> (/home/mint/directus/api/src/utils/async-handler.ts:4:18)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:149:13)\\n    at Route.dispatch (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/route.js:119:3)\\n    at Layer.handle [as handle_request] (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/layer.js:95:5)\\n    at /home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:284:15\\n    at router.process_params (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:346:12)\\n    at next (/home/mint/directus/node_modules/.pnpm/express@4.22.3_supports-color@10.2.2/node_modules/express/lib/router/index.js:280:10)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access this.",
+      "extensions": {
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/items/grc2_authors",
+   "req_body": {
+    "name": "ada"
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":1,\"name\":\"ada\",\"editor_id\":null}}",
+   "resp_normalized": {
+    "data": {
+     "id": 1,
+     "name": "ada",
+     "editor_id": null
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/items/grc2_articles",
+   "req_body": {
+    "title": "real",
+    "author_id": 1
+   },
+   "status": 200,
+   "resp_body": "{\"data\":{\"id\":1,\"title\":\"real\",\"author_id\":1}}",
+   "resp_normalized": {
+    "data": {
+     "id": 1,
+     "title": "real",
+     "author_id": 1
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/items/grc2_articles",
+   "req_body": {
+    "title": "orphan",
+    "author_id": 98765
+   },
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid foreign key.\",\"extensions\":{\"collection\":null,\"field\":null,\"value\":null,\"stack\":\"DirectusError: Invalid foreign key.\\n    at extractError (/home/mint/directus/api/src/database/errors/dialects/sqlite.ts:38:10)\\n    at translateDatabaseError (/home/mint/directus/api/src/database/errors/translate.ts:33:19)\\n    at <anonymous> (/home/mint/directus/api/src/services/items.ts:273:27)\",\"code\":\"INVALID_FOREIGN_KEY\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid foreign key.",
+      "extensions": {
+       "collection": null,
+       "field": null,
+       "value": null,
+       "code": "INVALID_FOREIGN_KEY"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": [
+    {
+     "collection": "grc2_batch_a",
+     "schema": {}
+    },
+    {
+     "collection": "grc2_batch_b",
+     "schema": {}
+    }
+   ],
+   "status": 200,
+   "resp_body": "{\"data\":[{\"collection\":\"grc2_batch_a\",\"schema\":{\"name\":\"grc2_batch_a\",\"sql\":\"CREATE TABLE `grc2_batch_a` (`id` integer not null primary key autoincrement)\"},\"meta\":null},{\"collection\":\"grc2_batch_b\",\"schema\":{\"name\":\"grc2_batch_b\",\"sql\":\"CREATE TABLE `grc2_batch_b` (`id` integer not null primary key autoincrement)\"},\"meta\":null}]}",
+   "resp_normalized": {
+    "data": [
+     {
+      "collection": "grc2_batch_a",
+      "schema": {
+       "name": "grc2_batch_a",
+       "sql": "CREATE TABLE `grc2_batch_a` (`id` integer not null primary key autoincrement)"
+      },
+      "meta": null
+     },
+     {
+      "collection": "grc2_batch_b",
+      "schema": {
+       "name": "grc2_batch_b",
+       "sql": "CREATE TABLE `grc2_batch_b` (`id` integer not null primary key autoincrement)"
+      },
+      "meta": null
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "POST",
+   "path": "/collections",
+   "req_body": [
+    {
+     "collection": "grc2_batch_c",
+     "schema": {}
+    },
+    {
+     "collection": "directus_rollback_probe",
+     "schema": {}
+    }
+   ],
+   "status": 400,
+   "resp_body": "{\"errors\":[{\"message\":\"Invalid payload. \\\"collection\\\" can't start with \\\"directus_\\\".\",\"extensions\":{\"reason\":\"\\\"collection\\\" can't start with \\\"directus_\\\"\",\"stack\":\"DirectusError: Invalid payload. \\\"collection\\\" can't start with \\\"directus_\\\".\\n    at CollectionsService.createOne (/home/mint/directus/api/src/services/collections.ts:82:10)\\n    at <anonymous> (/home/mint/directus/api/src/services/collections.ts:295:33)\",\"code\":\"INVALID_PAYLOAD\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "Invalid payload. \"collection\" can't start with \"directus_\".",
+      "extensions": {
+       "reason": "\"collection\" can't start with \"directus_\"",
+       "code": "INVALID_PAYLOAD"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "GET",
+   "path": "/collections/grc2_batch_a",
+   "req_body": null,
+   "status": 200,
+   "resp_body": "{\"data\":{\"collection\":\"grc2_batch_a\",\"schema\":{\"name\":\"grc2_batch_a\",\"sql\":\"CREATE TABLE `grc2_batch_a` (`id` integer not null primary key autoincrement)\"},\"meta\":null}}",
+   "resp_normalized": {
+    "data": {
+     "collection": "grc2_batch_a",
+     "schema": {
+      "name": "grc2_batch_a",
+      "sql": "CREATE TABLE `grc2_batch_a` (`id` integer not null primary key autoincrement)"
+     },
+     "meta": null
+    }
+   }
+  },
+  {
+   "persona": "admin",
+   "method": "GET",
+   "path": "/collections/grc2_batch_c",
+   "req_body": null,
+   "status": 403,
+   "resp_body": "{\"errors\":[{\"message\":\"You don't have permission to access this.\",\"extensions\":{\"stack\":\"DirectusError: You don't have permission to access this.\\n    at CollectionsService.readOne (/home/mint/directus/api/src/services/collections.ts:424:34)\\n    at async <anonymous> (/home/mint/directus/api/src/controllers/collections.ts:80:22)\",\"code\":\"FORBIDDEN\"}}]}",
+   "resp_normalized": {
+    "errors": [
+     {
+      "message": "You don't have permission to access this.",
+      "extensions": {
+       "code": "FORBIDDEN"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

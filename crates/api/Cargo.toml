@@ -70,6 +70,8 @@ hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 directus-xtest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+# the CONTRACT-apply-path machine-check parses the contract file (the
+# workspace pin rides [workspace.dependencies])
 toml = { workspace = true }
 
 [[bench]]

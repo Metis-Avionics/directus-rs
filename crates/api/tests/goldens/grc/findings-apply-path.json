@@ -1,0 +1,129 @@
+{
+ "schema": "mitred.findings/v1",
+ "generated_at": "2026-12-16T00:25:00Z",
+ "tool": "aggregate",
+ "scan_kind": "active",
+ "target_ref": "http://127.0.0.1:8074",
+ "scan_meta": {
+  "contributing_files": "apply-path-captures.json, apply-path-fork-replay.json, apply-path-vitest-oracle.json",
+  "provenance": "GRC-2 apply-path control wave — the write-path (schema-apply POSTs) control battery (crates/api/tests/grc2_apply_path.rs) with the live fork replay on the private :8074 boot (the fork_reference recipe of apply-path-captures.json; fork head 4302fe6eafc81c15edf74f57789a123af2f1d085) and the fork's own vitest envelope specs. Every defect row carries the captured/live byte evidence in request_excerpt. 10 rows: 7 fixed in-wave, 3 documented residuals.",
+  "contract": ".scanning/findings-schema.json",
+  "battery": "cargo test -p directus_api --test grc2_apply_path (10/10 + contract machine-check green, 2026-12-16)"
+ },
+ "observations": [
+  {
+   "id": "grc2-create-gate-read-action-403-parity",
+   "title": "Apply-path create gate ran the read action — non-entitled principals wrote permission rows answered 200 (the worked precedent)",
+   "tool_id": "grc2-create-gate",
+   "severity": "high",
+   "confidence": "high",
+   "cwe_id": "CWE-862",
+   "capec_id": "CAPEC-1",
+   "attack_ids": [
+    "T1068"
+   ],
+   "request_excerpt": "POST /permissions {policy, collection, action:create} as read-only persona → fork 403 `You don't have permission to access collection \"directus_permissions\" or it does not exist. Queried in root.` (captures rows 59-87); pre-fix rung answered 200 with the inserted row",
+   "remediation_ref": "FIXED in this wave (crates/api/src/permissions.rs): the non-admin create_row gate rides the fork's processPayload create class — fetchPolicies → fetchPermissions(action 'create') → empty ⇒ createCollectionForbiddenError, then the fields-allowlist ⇒ createFieldsForbiddenError (process-payload.ts:47-64, byte-exact ports in crates/permissions/src/field_map.rs). Regression gate: grc2_apply_path.rs CO-G (every non-entitled principal × every schema-apply create route answers 4xx, never 200). Live evidence: apply-path-fork-replay.json rows 37-49 (the 403→204→200 ladder)."
+  },
+  {
+   "id": "grc2-body-null-literal-accept",
+   "title": "Body gate accepted the JSON null literal the reference strict gate rejects",
+   "tool_id": "grc2-body-gate",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-20",
+   "attack_ids": [],
+   "request_excerpt": "POST /collections body `null` → fork 400 `Invalid payload. Unexpected token 'n', \"null\" is not valid JSON.` (live probe, :8074 replay row 3); the gate passed null to the service (the earlier capture's null = the no-body/GET misread)",
+   "remediation_ref": "FIXED (crates/api/src/body.rs): the strict-mode pass set is object/array only; the first-non-whitespace char outside {/[ fabricates the token bytes (body-parser@2.4.0 lib/types/json.js:75-131). Unit-pinned (null_literal_is_rejected_like_the_fork) and battery-pinned (CO-H)."
+  },
+  {
+   "id": "grc2-body-quote-escaping-divergence",
+   "title": "Fabricated strict-error bytes escaped the quoted body where the fork embeds raw quotes",
+   "tool_id": "grc2-body-gate",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-20",
+   "attack_ids": [],
+   "request_excerpt": "POST /collections body `\"str\"` → fork 400 `Invalid payload. Unexpected token '\"', \"\"str\"\" is not valid JSON.` (live probe); the gate rendered `\\\"str\\\"` (escaped JSON) in the message",
+   "remediation_ref": "FIXED (crates/api/src/body.rs): the reason interpolates the raw body text verbatim (createStrictSyntaxError's replacement template). Unit-pinned."
+  },
+  {
+   "id": "grc2-body-ws-and-structural-families",
+   "title": "Whitespace-only bodies rode a fabricated NUL-token message; structural EOFs fabricated a first-char token",
+   "tool_id": "grc2-body-gate",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-754",
+   "attack_ids": [],
+   "request_excerpt": "POST /collections body `  ` → fork 400 `Invalid payload. Unexpected end of JSON input.` (live rows 6-7); body `[1,2` → fork 400 `Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5).` (live row 13); the gate fabricated first-char bytes for both",
+   "remediation_ref": "FIXED for the live-pinned families (body.rs): whitespace-only and value-EOF failures ride the EOF bytes; the `{`/`[`-led structural failures pass the positioned message through the same envelope. RESIDUAL rows: the serde/V8 error-TEXT mapping (documented in body.rs + the CONTRACT note — envelope, class, status, position shape verified live; text upstream-verbatim for the strict/EOF families only)."
+  },
+  {
+   "id": "grc2-policies-required-presence-missing",
+   "title": "POST /policies with an empty or name-less body created a name-less policy row (200) where the fork validates the column",
+   "tool_id": "grc2-required-presence",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-20",
+   "attack_ids": [],
+   "request_excerpt": "POST /policies `{}` (admin) → fork 400 `Validation failed for field \"name\". Value is required.` with extensions {field, path, type:'required', code:FAILED_VALIDATION} (live replay row 13); the rung answered 200 with a stored name-less policy (an access-control object with a NULL identity)",
+   "remediation_ref": "FIXED (crates/api/src/permissions.rs create_row): the processPayload fieldValidationRules presence slice — every isFieldNullable-false, non-generated, non-GENERATE_SPECIAL column with a NULL default requires submission (missing ⇒ required / null ⇒ nnull, fork process-payload.ts:66-113 + joi-to-error-extensions.ts; the FailedValidation envelope port lives in crates/core/src/error.rs). Battery: CO-I + CO-F's required-column bytes."
+  },
+  {
+   "id": "grc2-schema-only-create-false-forbidden",
+   "title": "Schema-only collection create answered false FORBIDDEN (the create read-back required a meta row)",
+   "tool_id": "grc2-create-readback",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-754",
+   "attack_ids": [],
+   "request_excerpt": "POST /collections {collection, schema:{}, fields:[…]} (admin, NO meta) → the fork answers 200 with `{\"meta\":null}` (capture row 1); the rung's meta-row-absent read-back branch rendered the plain FORBIDDEN (a 4xx for an authorized operation)",
+   "remediation_ref": "FIXED (crates/api/src/collections.rs read_one_collection): the fork's readOne rides readByQuery — schema-backed collections render their meta row or `meta: null`; the plain ForbiddenError renders only for a collection outside the schema. Battery: CO-B/CO-C/CO-D create proofs."
+  },
+  {
+   "id": "grc2-sqlite-fk-violation-served-503",
+   "title": "An FK violation on the items create lane served 503 ServiceUnavailable where the fork renders 400 InvalidForeignKey",
+   "tool_id": "grc2-error-translation",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-754",
+   "capec_id": "CAPEC-240",
+   "attack_ids": [],
+   "request_excerpt": "POST /items/grc2_articles {title:'orphan', author_id:98765} → fork 400 `Invalid foreign key.` code INVALID_FOREIGN_KEY (capture row 42, live row 59); the query engine's db_error seam rendered ServiceUnavailable with the raw engine reason",
+   "remediation_ref": "FIXED (crates/query/src/lower.rs db_error): the constraint families (foreign-key/unique/not-null) translate onto the fork's typed 400 error classes at the shared seam — the apply rung's translate_db_error delegates there and keeps the fork's unhandled-exception 500 for the unmapped residue (crates/api/src/translate.rs). Battery: CO-D's FK probe."
+  },
+  {
+   "id": "grc2-restricted-resource-entitlement-gate-residual",
+   "title": "The entitlement gate (custom_permission_rules_enabled) renders fork 403s this rung deliberately does not render",
+   "tool_id": "grc2-residual",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-862",
+   "attack_ids": [],
+   "request_excerpt": "POST /permissions row with non-null permissions/validation/presets or fields != '*' → fork 403 `custom_permission_rules_enabled is a restricted resource.` code RESOURCE_RESTRICTED (captures rows 39/87, live rows 12/48); the rung (no entitlement substrate) answers the gate classes it owns",
+   "remediation_ref": "RESIDUAL ACCEPTED (product decision, documented): no licence/entitlement lane exists in this rung; the byte-faithful fork rows are pinned in apply-path-fork-replay.json (12/48) and the control map's residual register (the findings row keeps the live byte for the milestone that lands the entitlement seam). The ResourceRestrictedError class exists in the taxonomy for the rungs that render it."
+  },
+  {
+   "id": "grc2-process-payload-filter-rules-residual",
+   "title": "processPayload's validation FILTER rules and presets application stay unported (the presence slice is the landed subset)",
+   "tool_id": "grc2-residual",
+   "severity": "info",
+   "confidence": "high",
+   "cwe_id": "CWE-20",
+   "attack_ids": [],
+   "request_excerpt": "POST /policies with a field-rule payload → fork `Validation failed for field … <filter message>` (FailedValidationError family, fork process-payload.ts:66-113's validatePayload slice); the rung renders the presence slice only (missing/NULL required columns)",
+   "remediation_ref": "RESIDUAL DOCUMENTED: the filter-rule/presets slice (parseFilter + fetchDynamicVariableData + validatePayload) is its own wave-sized port; the CO-I presence bytes are the landed, live-verified subset. The scope decision rides the CONTRACT-apply-path residuals register."
+  },
+  {
+   "id": "grc2-body-positioned-text-mapping-residual",
+   "title": "serde/V8 positioned parse-error texts differ inside the same envelope/class/status (documented residual)",
+   "tool_id": "grc2-residual",
+   "severity": "info",
+   "confidence": "high",
+   "cwe_id": "CWE-754",
+   "attack_ids": [],
+   "request_excerpt": "POST /collections body `{\"a\" 1` → fork `Expected ':' after property name in JSON at position 5 (line 1 column 6).` (live row 9); the rung renders serde's positioned text `expected ':' at line 1 column 6` inside the same 400 INVALID_PAYLOAD envelope",
+   "remediation_ref": "RESIDUAL DOCUMENTED (body.rs + CONTRACT): the live-verified families (strict fabrications, EOF, whitespace, positioned class) are byte-exact; V8's positioned TEXT mapping is the next body-adapter slice. The control surface (envelope, class, status, position shape) is pinned in CO-H."
+  }
+ ]
+}
