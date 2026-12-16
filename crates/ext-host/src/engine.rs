@@ -35,16 +35,32 @@
 //!   the PURE gate ([`crate::bridge::OpsBridge::approve`] — registry
 //!   allow-list of exactly the 17 flows ops, grant + per-op rows, typed
 //!   payloads) runs in the op, then the approved call hands to the bound
-//!   executor. Unbound = typed loud rejection (the flows-engine adapter
-//!   is the W3 seam; like [`RequestTransport`], the engine ships no
-//!   executor of its own).
+//!   executor. Unbound = typed loud rejection (the engine ships no
+//!   executor of its own — like [`RequestTransport`]); W4 binds the
+//!   production executor: [`crate::bound_executor::BoundBridgeExecutor`]
+//!   over the real flows engine, with the W2 gates re-asserted at the
+//!   engine boundary (the both-sides check).
 //! * [`HostRuntime`] — one `JsRuntime` carrying its [`SandboxScope`] +
-//!   [`ResourceCaps`] + [`CapabilitySet`] + bridge/transport slots in
-//!   OpState; the module loader enforces the vendor-only policy.
+//!   [`ResourceCaps`] + [`CapabilitySet`] + bridge/transport/action slots
+//!   in OpState; the module loader enforces the vendor-only policy.
+//! * The event-bridge JS dispatch loop (W4): `directus:events`
+//!   (`filter`/`action` — the fork's register shapes, TypeError texts
+//!   byte-exact) registers handlers as v8 function handles; the loop
+//!   ([`crate::event::FilterChannel`] contract over [`HostRuntime`]) invokes them IN
+//!   REGISTRATION ORDER with the fork's emitters semantics (payload
+//!   crossing the copy boundary as the only argument; `undefined` keeps,
+//!   any return replaces; per-handler budget = the fork's
+//!   `EXTENSIONS_SANDBOX_TIMEOUT`; the zero-listener fast path). Actions
+//!   ride the durable lane (the injected [`ActionDispatcher`]
+//!   slot — Q4=A): unbound = typed loud `LaneUnavailable`.
 //!
-//! The event bridge's JS-dispatch loop (filters IN, actions OUT) remains
-//! the W3 seam: [`crate::event::FilterChannel`] is engine-independent pure
-//! logic (W1-tested); the engine glue here owns no event loop this wave.
+//! PLANAR POSTURE (the W3 composition carries over): the dispatch loop is
+//! capability-PLANE INDEPENDENT — a deny/ask/absent grant never changes a
+//! dispatch; capabilities govern the HANDLER's own crosses (any
+//! `directus:ops` call from inside a handler rides the W2 bridge gates per
+//! call — the both-sides capability check). The LOADER plane bounds
+//! registration by construction: only a manifest-admitted module ever
+//! evaluates, so only an admitted module can ever register.
 //!
 //! `sleep` rides tokio time (fork parity: node timers-promises); `request`
 //! rides the injected [`RequestTransport`] (fork parity: the shared axios
@@ -52,12 +68,12 @@
 //! does not ship an HTTP client of its own.
 
 use std::cell::RefCell;
-use std::fmt;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use deno_core::error::CoreError;
 use deno_core::url::Url;
+use deno_core::v8;
 use deno_core::{
     JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader,
     ModuleResolveResponse, ModuleSource, ModuleSourceCode, ModuleType, OpState, ResolutionKind,
@@ -66,10 +82,12 @@ use deno_core::{
 use deno_error::JsErrorBox;
 use tokio::time::Duration;
 
-use crate::bridge::{
-    ApprovedBridgeCall, BridgeError, BridgeRequest, OPS_MODULE_SPECIFIER, OpsBridge,
-};
+use crate::bridge::{BridgeError, BridgeRequest, OPS_MODULE_SPECIFIER, OpsBridge};
 use crate::capability::CapabilitySet;
+use crate::event::{
+    ActionDispatchError, ActionDispatcher, DedupeReceipt, DispatchBudget, FilterDispatchError,
+    FilterDispatchErrorKind, HandlerId, HandlerKind, HandlerMap, HandlerReturn,
+};
 use crate::loader::{LoaderError, LoaderTables, ModuleCache, SourceReader, import_key};
 use crate::parity::{ParityApi, ParityError, RequestTransport};
 use crate::scope::{ResourceCaps, SandboxScope};
@@ -110,6 +128,36 @@ const ops = Deno.core.ops;
 
 export function call(opId, options, data) {
   return ops.op_bridge_call({ op: opId, options, data });
+}
+"#;
+
+/// The events module specifier — the directus:events registration surface
+/// (W4): `filter(event, handler)` + `action(event, handler)`, the fork's
+/// `register/filter.ts` + `register/action.ts` shapes. A HOST BUILT-IN
+/// (inline source, outside the loader manifest by construction: the
+/// specifier carries `:`, which the [`crate::loader::ModulePath`] grammar
+/// makes unreachable as a manifest key). Registration carries NO
+/// capability plane: the fork's register surface grants every loaded
+/// module the listener registration, and the W3 composition rule holds —
+/// capabilities govern EFFECTS (the handler's own crosses), never
+/// registration or dispatch.
+pub const EVENTS_MODULE_SPECIFIER: &str = "directus:events";
+
+/// The directus:events module's SOURCE: exactly two exports; every gate
+/// re-asserts Rust-side in the op (the ops are the authority).
+const EVENTS_MODULE_JS: &str = r#"
+// <events> — directus:events (the event-bridge registration surface, W4).
+// The fork register shapes: register/filter.ts + register/action.ts
+// (copy boundary: only the payload crosses; the meta/context stay
+// Rust-side). The Rust op re-asserts the fork's exact TypeError texts.
+const ops = Deno.core.ops;
+
+export function filter(event, handler) {
+  return ops.op_event_register("filter", event, handler);
+}
+
+export function action(event, handler) {
+  return ops.op_event_register("action", event, handler);
 }
 "#;
 
@@ -226,22 +274,11 @@ async fn op_sdk_request(
     Ok(outcome.to_js())
 }
 
-/// The ops:bridge execution seam — the host-gated, ENGINE-side hand-off.
-/// The PURE gate ([`crate::bridge::OpsBridge`]) lives in `bridge.rs`
-/// (compiles always); what lives here is the async execution across into
-/// the flows engine's registry: the approved call executes against a bound
-/// executor; NONE bound = typed loud rejection (the flows adapter is the
-/// W3 seam — like [`RequestTransport`], the engine ships no executor of
-/// its own). `#[async_trait(?Send)]`: the futures are local (V8 world).
-#[async_trait::async_trait(?Send)]
-pub trait BridgeExecutor: fmt::Debug {
-    /// Execute one approved bridge call.
-    ///
-    /// # Errors
-    /// A loud reason string on engine-side failure (the pure gate has
-    /// already run; this is execution only).
-    async fn execute_bridge(&self, call: ApprovedBridgeCall) -> Result<serde_json::Value, String>;
-}
+/// The ops:bridge execution seam — the host-gated, ENGINE-side hand-off
+/// trait now LIVES in the pure module ([`crate::bridge::BridgeExecutor`],
+/// compiles always — the flows adapter is not a V8 build) and is
+/// re-exported here for the W2 API path stability.
+pub use crate::bridge::BridgeExecutor;
 
 /// Read the capability set out of the op state (fail-closed: a missing set
 /// is a boot bug surfaced loudly — policy denial of everything, never a
@@ -257,6 +294,60 @@ fn capabilities_of(state: &OpState) -> Result<CapabilitySet, JsErrorBox> {
 #[derive(Clone)]
 struct BridgeSlot {
     executor: Option<Arc<dyn BridgeExecutor>>,
+}
+
+/// The event-dispatch state (W4): the registered handlers
+/// ([`HandlerMap`] — the fork's dense numberGenerator ids) plus the JS
+/// function handles the registration op captured (`Global::new` per
+/// handler; the ONLY route a sandbox function crosses back into Rust).
+/// Single-owner (the v1-thin concurrency shape, `loom_model.rs`): one
+/// dispatcher owns the runtime that owns this state.
+#[derive(Default)]
+struct EventDispatchSlot {
+    handlers: HandlerMap,
+    functions: std::collections::BTreeMap<u32, v8::Global<v8::Function>>,
+}
+
+impl EventDispatchSlot {
+    /// Register a handler; the fork's TypeError texts re-assert here
+    /// (register/filter.ts + register/action.ts — 'Filter event has to be
+    /// of type string' rides the `#[string]` arg marker of the op; the
+    /// function check is this op's).
+    fn register(&mut self, kind: HandlerKind, event: &str) -> HandlerId {
+        self.handlers.register(event, kind)
+    }
+
+    /// Bind a JS function handle to a minted id (post-registration).
+    fn bind_function(&mut self, id: HandlerId, function: v8::Global<v8::Function>) {
+        self.functions.insert(id.index(), function);
+    }
+
+    /// The `(id, function)` pairs matching the event, registration order
+    /// (exact tier, then wildcards) — the dispatch loop's walk.
+    fn resolve_for_dispatch(
+        &mut self,
+        event: &str,
+        kind: &HandlerKind,
+    ) -> Vec<(HandlerId, v8::Global<v8::Function>)> {
+        self.handlers
+            .resolve(event, kind)
+            .into_iter()
+            .filter_map(|id| {
+                self.functions
+                    .get(&id.index())
+                    .cloned()
+                    .map(|function| (id, function))
+            })
+            .collect()
+    }
+}
+
+/// The action slot: the injected durable [`ActionDispatcher`] (the
+/// `flow.ext-action` sealed-envelope lane, Q4=A). NONE bound = typed loud
+/// `LaneUnavailable` (the durable posture never swallows a dispatch).
+#[derive(Clone, Default)]
+struct ActionSlot {
+    dispatcher: Option<Arc<dyn ActionDispatcher>>,
 }
 
 /// `directus:ops.call(opId, options, data)` — the ONLY surface of the
@@ -300,7 +391,8 @@ async fn op_bridge_call(
         })
         .map_err(|error| bridge_js_error(&error))?;
 
-    // The async hand-off.
+    // The async hand-off. Unbound stays a typed loud rejection — but the
+    // message now names the W4 binding (the flows adapter is production).
     let executor = {
         let state = op_state.borrow();
         state
@@ -309,7 +401,7 @@ async fn op_bridge_call(
             .ok_or_else(|| {
                 JsErrorBox::new(
                     "Error",
-                    "no ops:bridge executor bound in this host (v1 seam — the flows adapter lands with W3)",
+                    "no ops:bridge executor bound in this host (the flows-engine adapter is the W4 binding — crate::bound_executor::BoundBridgeExecutor)",
                 )
             })?
     };
@@ -330,10 +422,117 @@ fn bridge_js_error(error: &BridgeError) -> JsErrorBox {
     }
 }
 
+/// `directus:events.filter(event, handler)` /
+/// `directus:events.action(event, handler)` — the ONLY surface of the
+/// events module (W4). The fork's register shapes re-assert Rust-side
+/// (register/filter.ts + register/action.ts): the event must be a string
+/// ('Filter event has to be of type string' / the action noun, byte-exact
+/// `TypeError`s) and the handler must be a function ('Filter handler has
+/// to be of type function' / the action noun). The minted dense id
+/// returns to JS — the fork's numberGenerator() handle protocol. NO
+/// capability plane: every loader-admitted module may register listeners
+/// (the fork's register surface); capabilities govern the handler's own
+/// crosses, never registration (W3's composition carries over).
+#[op2(fast)]
+fn op_event_register(
+    op_state: Rc<RefCell<OpState>>,
+    scope: &mut v8::PinScope,
+    #[string] kind: &str,
+    event: v8::Local<v8::Value>,
+    handler: v8::Local<v8::Value>,
+) -> Result<u32, JsErrorBox> {
+    let (handler_kind, fork_noun, fork_text) = match kind {
+        "filter" => (
+            HandlerKind::Filter,
+            "Filter",
+            "Filter handler has to be of type function",
+        ),
+        "action" => (
+            HandlerKind::Action,
+            "Action",
+            "Action handler has to be of type function",
+        ),
+        other => {
+            return Err(JsErrorBox::new(
+                "TypeError",
+                format!(
+                    "unknown event-handler kind {other:?}: filter/action are the registered kinds"
+                ),
+            ));
+        }
+    };
+    // The EVENT typecheck: the fork's byte-exact TypeError text.
+    if !event.is_string() {
+        let _ = fork_noun;
+        return Err(JsErrorBox::new(
+            "TypeError",
+            format!("{fork_noun} event has to be of type string"),
+        ));
+    }
+    let event = event.to_rust_string_lossy(scope);
+    // The HANDLER typecheck: the other byte-exact TypeError text.
+    if !handler.is_function() {
+        return Err(JsErrorBox::new("TypeError", fork_text));
+    }
+    let handler = handler.cast::<v8::Function>();
+    let handler_global = v8::Global::new(scope, handler);
+    let mut state = op_state.borrow_mut();
+    let slot = state.try_borrow_mut::<EventDispatchSlot>().ok_or_else(|| {
+        JsErrorBox::new(
+            "Error",
+            "event dispatch state missing from op state (boot bug)",
+        )
+    })?;
+    let id = slot.register(handler_kind, &event);
+    slot.bind_function(id, handler_global);
+    Ok(id.index())
+}
+
+/// Map a serialized JS outcome to the fork's payload-replacement return
+/// contract: `undefined` keeps the payload, anything else replaces it.
+fn handler_return<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    returned: &v8::Global<v8::Value>,
+) -> Result<HandlerReturn, String> {
+    let local = v8::Local::new(scope, returned);
+    if local.is_undefined() {
+        return Ok(HandlerReturn::KeepPayload);
+    }
+    serde_v8_to_json(scope, local)
+        .map(HandlerReturn::Replace)
+        .map_err(|reason| format!("the handler result is not a serializable value: {reason}"))
+}
+
+/// The uniform serde_v8 bridge (JS→JSON for the copy boundary).
+fn serde_v8_to_json<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<serde_json::Value, String> {
+    deno_core::serde_v8::from_v8::<serde_json::Value>(scope, value)
+        .map_err(|error| error.to_string())
+}
+
+/// The uniform serde_v8 bridge (JSON→JS for the copy boundary; the
+/// Global escapes the scope — V8 globals live on the isolate, not the
+/// scope borrow).
+fn json_to_global<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: &serde_json::Value,
+) -> Result<v8::Global<v8::Value>, String> {
+    let local = deno_core::serde_v8::to_v8(scope, value).map_err(|error| error.to_string())?;
+    Ok(v8::Global::new(scope, local))
+}
+
 deno_core::extension!(
     directus_api_sandbox,
-    ops = [op_sdk_log, op_sdk_sleep, op_sdk_request, op_bridge_call],
-    docs = "The directus:api sandbox ops — log/sleep/request ONLY (the fork parity surface); plus op_bridge_call, which is NOT a directus:api export — it rides the directus:ops bridge module (W2) and re-asserts capability/allow-list/payload gates Rust-side."
+    ops = [
+        op_sdk_log,
+        op_sdk_sleep,
+        op_sdk_request,
+        op_bridge_call,
+        op_event_register
+    ],
+    docs = "The directus:api sandbox ops — log/sleep/request ONLY (the fork parity surface); plus op_bridge_call, which is NOT a directus:api export — it rides the directus:ops bridge module (W2) and re-asserts capability/allow-list/payload gates Rust-side; plus op_event_register, which rides the directus:events module (W4) and re-asserts the fork's register TypeError texts."
 );
 
 /// The vendor-only module loader — the import trust boundary. Every resolve
@@ -394,6 +593,9 @@ impl VendorModuleLoader {
         }
         if specifier.as_str() == OPS_MODULE_SPECIFIER {
             return Ok(OPS_MODULE_JS.to_string());
+        }
+        if specifier.as_str() == EVENTS_MODULE_SPECIFIER {
+            return Ok(EVENTS_MODULE_JS.to_string());
         }
         if specifier.scheme() == "vendor" {
             let key = specifier
@@ -485,6 +687,22 @@ impl ModuleLoader for VendorModuleLoader {
                 ),
             ));
         }
+        if specifier == EVENTS_MODULE_SPECIFIER {
+            // The events module resolves CAPABILITY-FREE (W4): the fork's
+            // register surface grants every loaded module listener
+            // registration — capabilities govern the handler's own
+            // crosses, never registration/dispatch (the W3 composition
+            // rule carries over: one plane never overrides the other).
+            // The LOADER plane still bounds the module that imports it:
+            // only a manifest-admitted module ever evaluates, so only an
+            // admitted module can ever register.
+            return Url::parse(EVENTS_MODULE_SPECIFIER).map_err(|error| {
+                JsErrorBox::new(
+                    "Error",
+                    format!("the fixed events specifier unparseable: {error}"),
+                )
+            });
+        }
         match crate::policy::resolve(specifier, referrer) {
             Ok(crate::policy::Resolution::ParityModule) => Self::parity_url(),
             Ok(crate::policy::Resolution::Relative { specifier }) => self
@@ -548,7 +766,9 @@ pub enum HostError {
 /// One extension-host runtime: a `JsRuntime` whose OpState carries the
 /// sandbox scope, resource caps and the transport slot; the module loader
 /// enforces the vendor-only policy AND the loader isolation manifest (W3:
-/// nothing loads that is not a hash-pinned allow-list row). NOT Send by
+/// nothing loads that is not a hash-pinned allow-list row). W4 adds the
+/// event-bridge machinery: the event-dispatch state (the JS handler
+/// handles + the [`HandlerMap`]) and the durable action slot. NOT Send by
 /// construction (deno_core is `!Send`); callers own their tokio context
 /// (the engine-loop wave owns that wiring — evaluate() is the boot seam).
 pub struct HostRuntime {
@@ -558,13 +778,44 @@ pub struct HostRuntime {
     reader: Arc<dyn SourceReader>,
 }
 
+/// The injected cross-plane seams (W4 slot group): what the runtime
+/// EXECUTES with, each NONE-bound = its typed loud refusal at call time.
+///
+/// * `transport` — the [`RequestTransport`] the parity `sdk.request` op
+///   runs on (fork parity: the shared axios instance);
+/// * `bridge` — the [`BridgeExecutor`] the ops:bridge calls execute on
+///   (the W4 production binding: [`crate::bound_executor::BoundBridgeExecutor`]
+///   over the real flows engine);
+/// * `actions` — the durable [`ActionDispatcher`] the action lane submits
+///   through (Q4=A sealed envelopes over `flow.ext-action`).
+#[derive(Default)]
+pub struct HostBindings {
+    /// The `sdk.request` transport (NONE = the loud unbound posture).
+    pub transport: Option<Arc<dyn RequestTransport>>,
+    /// The ops:bridge executor (NONE = the loud unbound posture).
+    pub bridge: Option<Arc<dyn BridgeExecutor>>,
+    /// The durable action lane (NONE = typed loud `LaneUnavailable`).
+    pub actions: Option<Arc<dyn ActionDispatcher>>,
+}
+
+impl HostBindings {
+    /// The all-unbound posture (every seam refuses loud at call time).
+    pub fn unbound() -> Self {
+        Self::default()
+    }
+}
+
 impl HostRuntime {
     /// Boot a runtime. State injection is a separate borrow AFTER creation;
     /// the ops re-assert scope AND capability at every call (fail-closed
     /// posture). `capabilities` = the deployment's capability set for the
     /// extension (deny-all when no policy rows exist — the W2 default);
-    /// `bridge` = the optional ops:bridge executor (NONE = the loud
-    /// unbound posture); `tables`/`reader` = the W3 loader isolation
+    /// `bindings` = the three injected cross-plane seams (typed slot
+    /// group): `transport` (the request runner — NONE = the loud unbound
+    /// posture), `bridge` (the ops:bridge executor — the W4 production
+    /// binding is [`crate::bound_executor::BoundBridgeExecutor`]) and
+    /// `actions` (the durable Q4=A lane — NONE = typed loud
+    /// `LaneUnavailable`); `tables`/`reader` = the W3 loader isolation
     /// manifest (canonicalized tables + bounded byte source — NOTHING
     /// loads that the manifest does not pin, the entry included).
     ///
@@ -574,8 +825,7 @@ impl HostRuntime {
         scope: SandboxScope,
         caps: ResourceCaps,
         capabilities: CapabilitySet,
-        transport: Option<Arc<dyn RequestTransport>>,
-        bridge: Option<Arc<dyn BridgeExecutor>>,
+        bindings: HostBindings,
         tables: Arc<LoaderTables>,
         reader: Arc<dyn SourceReader>,
     ) -> Result<Self, CoreError> {
@@ -595,8 +845,16 @@ impl HostRuntime {
             state.borrow_mut().put(scope);
             state.borrow_mut().put(caps);
             state.borrow_mut().put(capabilities);
-            state.borrow_mut().put(TransportSlot { transport });
-            state.borrow_mut().put(BridgeSlot { executor: bridge });
+            state.borrow_mut().put(TransportSlot {
+                transport: bindings.transport,
+            });
+            state.borrow_mut().put(BridgeSlot {
+                executor: bindings.bridge,
+            });
+            state.borrow_mut().put(ActionSlot {
+                dispatcher: bindings.actions,
+            });
+            state.borrow_mut().put(EventDispatchSlot::default());
         }
         Ok(Self {
             runtime,
@@ -654,5 +912,175 @@ impl HostRuntime {
             .lock()
             .map(|cache| cache.stats())
             .unwrap_or((0, 0))
+    }
+
+    /// Read-only event tripwire: the registered handler count (the W4
+    /// registration surface is observable — loud, nothing hidden).
+    pub fn registered_handlers(&self) -> usize {
+        self.runtime
+            .op_state()
+            .borrow()
+            .try_borrow::<EventDispatchSlot>()
+            .map(|slot| slot.handlers.len())
+            .unwrap_or(0)
+    }
+
+    /// One registered handler invocation — the fork's `callReference`
+    /// shape (call-reference.ts: the per-handler budget wraps the
+    /// invocation; only the payload crosses the copy boundary; the result
+    /// rides `undefined`-keep / value-replace). A promise return resolves
+    /// through the event loop; the WHOLE invocation rides the single
+    /// deadline (the fork's `timeout: EXTENSIONS_SANDBOX_TIMEOUT`).
+    async fn invoke_handler(
+        &mut self,
+        _handler: HandlerId,
+        function: &v8::Global<v8::Function>,
+        payload: serde_json::Value,
+        budget: DispatchBudget,
+    ) -> Result<HandlerReturn, FilterDispatchErrorKind> {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(budget.per_handler_timeout_ms);
+        // (a) The payload crosses the copy boundary (serialize → Global).
+        let payload_global = {
+            deno_core::scope!(scope, self.runtime);
+            json_to_global(scope, &payload).map_err(|_| FilterDispatchErrorKind::HostUnavailable)?
+        };
+        // (b) The invocation under the deadline. The call future is
+        // PROMISE-AWARE (deno_core: "the future will resolve only once
+        // the event loop resolves the underlying promise") and
+        // self-contained — the loop-drive companion wraps it: the fork's
+        // `await listener(...)` with the `EXTENSIONS_SANDBOX_TIMEOUT`
+        // budget. A never-settling promise rides the loop until the
+        // deadline (the loop itself resolves when nothing is pending —
+        // that dangling-promise class then surfaces AS the timeout, the
+        // fork's sandbox-kill posture).
+        let call_fut = self.runtime.call_with_args(function, &[payload_global]);
+        let returned = match tokio::time::timeout_at(
+            deadline,
+            self.runtime
+                .with_event_loop_promise(call_fut, Default::default()),
+        )
+        .await
+        {
+            Err(_elapsed) => return Err(FilterDispatchErrorKind::HandlerTimeout),
+            // The loop resolved while a promise sat pending: the fork's
+            // sandboxed call rides to its `timeout:` deadline anyway.
+            Ok(Err(core)) if core.to_string().contains("still pending") => {
+                tokio::time::sleep_until(deadline).await;
+                return Err(FilterDispatchErrorKind::HandlerTimeout);
+            }
+            Ok(Err(_core)) => return Err(FilterDispatchErrorKind::HandlerErrored),
+            Ok(Ok(returned)) => returned,
+        };
+        // (c) Serialize out — `undefined` keeps, everything else replaces
+        // (the fork's emitter.ts:42-45 return contract). The call future
+        // settled with the promise's RESOLVED value (promise returns ride
+        // to settlement inside the loop-drive), so the global is the
+        // plain return value here.
+        deno_core::scope!(scope, self.runtime);
+        handler_return(scope, &returned).map_err(|_| FilterDispatchErrorKind::HandlerErrored)
+    }
+
+    /// Read the dispatch state's matching `(id, function)` pairs out of
+    /// the op state (fail-closed: a missing slot is a boot bug surfaced
+    /// loudly as `HostUnavailable`).
+    fn resolve_dispatch_targets(
+        &mut self,
+        event: &str,
+        kind: &HandlerKind,
+    ) -> Result<Vec<(HandlerId, v8::Global<v8::Function>)>, FilterDispatchErrorKind> {
+        let state = self.runtime.op_state();
+        let mut state = state.borrow_mut();
+        let Some(slot) = state.try_borrow_mut::<EventDispatchSlot>() else {
+            tracing::error!("event dispatch state missing from op state (boot bug)");
+            return Err(FilterDispatchErrorKind::HostUnavailable);
+        };
+        Ok(slot.resolve_for_dispatch(event, kind))
+    }
+
+    /// The engine-hosted dispatch loop (W4): the W1 `FilterChannel`
+    /// CONTRACT ([`crate::event::FilterChannel`] — engine-independent pure
+    /// logic, W1-tested) executed for real against the JS handlers. The
+    /// loop is ASYNC (the handlers are JS promises — the fork's
+    /// `await listener(...)` chain); the contract's semantics carry
+    /// exactly: every matching handler invokes IN REGISTRATION ORDER
+    /// against the CURRENT payload; `undefined` keeps, any other return
+    /// replaces the payload for the rest of the chain and is the final
+    /// result; the first failing handler aborts the chain with the typed
+    /// error; zero matching handlers is the zero-cost skip.
+    /// CAPABILITY-PLANE INDEPENDENT by construction (W3 composition
+    /// carries over): a deny row never changes a dispatch — capabilities
+    /// govern the HANDLER's own crosses (its `directus:ops` calls ride
+    /// the W2 bridge gates per call).
+    ///
+    /// # Errors
+    /// [`FilterDispatchError`] — the typed, loud dispatch failure
+    /// (timeout / handler error / host unavailable), naming the handler.
+    pub async fn dispatch_filter(
+        &mut self,
+        event: &str,
+        payload: serde_json::Value,
+        budget: DispatchBudget,
+    ) -> Result<serde_json::Value, FilterDispatchError> {
+        let targets = self
+            .resolve_dispatch_targets(event, &HandlerKind::Filter)
+            .map_err(|kind| FilterDispatchError {
+                event: event.to_string(),
+                handler: None,
+                kind,
+            })?;
+        if targets.is_empty() {
+            // The fork's zero-cost fast path (emitter listenerCount == 0).
+            return Ok(payload);
+        }
+        let mut current = payload;
+        for (id, function) in targets {
+            match self
+                .invoke_handler(id, &function, current.clone(), budget)
+                .await
+            {
+                Ok(HandlerReturn::KeepPayload) => {}
+                Ok(HandlerReturn::Replace(value)) => current = value,
+                Err(kind) => {
+                    return Err(FilterDispatchError {
+                        event: event.to_string(),
+                        handler: Some(id),
+                        kind,
+                    });
+                }
+            }
+        }
+        Ok(current)
+    }
+
+    /// Durable action dispatch (W4): the fork's `emitAction` is
+    /// fire-and-forget; the doctrine (Q4=A) upgrades it to an
+    /// at-least-once sealed-envelope submission over the injected
+    /// [`ActionDispatcher`] — unbound = typed loud `LaneUnavailable`,
+    /// the durable posture never swallows a dispatch.
+    ///
+    /// # Errors
+    /// [`ActionDispatchError`] — the typed durable-lane failures.
+    pub fn dispatch_action(
+        &self,
+        event: &str,
+        payload: &serde_json::Value,
+        created_unix_seconds: u64,
+    ) -> Result<DedupeReceipt, ActionDispatchError> {
+        let state = self.runtime.op_state();
+        let state = state.borrow();
+        let Some(slot) = state.try_borrow::<ActionSlot>() else {
+            // A missing action slot is a boot bug surfaced AS the loud
+            // unavailable posture (never swallowed, never a fake receipt).
+            return Err(ActionDispatchError::LaneUnavailable {
+                event: event.to_string(),
+            });
+        };
+        let Some(dispatcher) = slot.dispatcher.as_ref() else {
+            return Err(ActionDispatchError::LaneUnavailable {
+                event: event.to_string(),
+            });
+        };
+        dispatcher.dispatch_action(event, payload, created_unix_seconds)
     }
 }

@@ -165,9 +165,11 @@ fn the_invariant_rows_are_declared() {
     assert_eq!(
         ids,
         vec![
+            "bridge-executor-both-sides",
             "capability-default-deny",
             "capability-loader-composition",
             "durable-actions",
+            "event-dispatch-planes",
             "event-ordering",
             "exact-pins",
             "loader-cache-identity",
@@ -181,7 +183,7 @@ fn the_invariant_rows_are_declared() {
             "sdk-surface-parity",
             "vendor-only-resolver",
         ],
-        "the sixteen invariants: the W1 skeleton wave eight + the W2 capability seam three + the W3 loader-isolation five"
+        "the seventeen invariants: the W1 skeleton wave eight + the W2 capability seam three + the W3 loader-isolation five + the W4 bridge-adapter two"
     );
 }
 

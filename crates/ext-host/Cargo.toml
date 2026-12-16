@@ -72,6 +72,10 @@ loom-tests = ["dep:loom"]
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
+# The W4 battery's runtime (the adapter + the engine event loop are async):
+# tokio is ALREADY in the graph unconditionally (directus-flows, `time`) —
+# this row only adds the executor feature for test binaries.
+tokio = { workspace = true, features = ["rt"] }
 
 # The bridge-hop bench (criterion, harness-free — see benches/bridge_hop.rs;
 # measures the pure approve hop: grant check + 17-op allow-list + typed

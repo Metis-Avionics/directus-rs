@@ -683,3 +683,65 @@ oracle. Exact methodology of the pg/mysql rungs.
   compile (bounded -j and default-off, per CONTRACT [engine]); sibling
   lanes pay zero engine cost by default. W2 landing may rebase the train
   (W3's branch carries W2's commit as its base).
+
+## Session DENO-W4-bridge-engine (2026-12-16, agent: DENO-W4, worktree /tmp/opencode/dr-ext-host4)
+
+- **Done**: per CONTRACT [version_planning].next — the flows-engine bridge
+  adapter + the event-bridge JS dispatch loop. (1) `crates/ext-host/src/bound_executor.rs`
+  (NEW, compiles ALWAYS — the flows crate is not a V8 build):
+  `BoundBridgeExecutor` binds `BridgeExecutor` over the REAL flows engine
+  (`dyn FlowEngine`, the fork-parity 17-op registry, `exec` real through
+  rquickjs) riding the typed seam `ApprovedBridgeCall`; the both-sides
+  check RE-asserts the full W2 gate order at the engine boundary per call;
+  the call's data seeds the fork's keyed data ($trigger/$last/$accountability/$env),
+  the ENGINE templates the options (flows.ts:590 — fork-parity templating
+  rode `apply_options_data` through `execute_operation_with_options`),
+  resolve returns the op's own result (flows.ts:612), reject surfaces its
+  bytes loud, `unknown` = loud registry-drift, `NotImplemented` valves
+  ride OUT (AGENTS §5). The `BridgeExecutor` trait moved to the PURE
+  module (`bridge.rs`) and re-exports from `engine` for path stability.
+  (2) The engine event machinery (behind `host`): `directus:events`
+  (`filter`/`action`) with the fork register shapes' byte-exact
+  TypeErrors ('{Filter|Action} event has to be of type string' /
+  '{Filter|Action} handler has to be of type function' — register/*.ts);
+  handlers register as v8 function handles (OpState `EventDispatchSlot`
+  over the W1 `HandlerMap`); the ASYNC dispatch loop (the W1
+  `FilterChannel` contract executed for real) — sequential registration
+  order (exact then wildcard tier), only the payload crosses the copy
+  boundary, undefined-keep/value-replace, promise handlers ride
+  `call_with_args` + `with_event_loop_promise` (the promise-aware call
+  future; a never-settling promise rides to the deadline then
+  HandlerTimeout — the fork's sandbox-kill posture), per-handler budget
+  (DispatchBudget = EXTENSIONS_SANDBOX_TIMEOUT 1000ms), typed failures
+  naming the handler, the zero-listener fast path; actions ride the
+  DURABLE lane (the injected `ActionDispatcher`, unbound = loud
+  `LaneUnavailable` — Q4=A). `HostRuntime::new` takes a typed slot group
+  (`HostBindings { transport, bridge, actions }` — the
+  too_many_arguments posture stays typed, no allow). (3) The composition
+  matrix extension: the flagship row — a loader-admitted module with an
+  ops grant CALLS A REAL op through the bridge from inside a handler
+  (exec computes, the promise replaces the payload); without the grant
+  the same composition refuses at the W2 import gate and nothing
+  registers/dispatches; deny-all capabilities NEVER change a dispatch
+  (planes stay independent). CONTRACT.toml: [bridge_executor] +
+  [engine.events] sections, the W2 ops_bridge row updated, + invariants
+  `bridge-executor-both-sides` and `event-dispatch-planes` (the pinned
+  vec grew to 17 in tests/contract.rs). Batteries: tests/bridge_executor.rs
+  (14) + tests/engine_events.rs (12, behind `host`) + 8 new
+  src/bound_executor.rs unit rows.
+- **Next** (per [version_planning]): the rquickjs exec-op wave (Q7=B,
+  separate crate/line); then the api-rung wiring — FlowEngine event
+  triggers → the FilterChannel, the failure-matrix application with the
+  GRC port (Q2=C), the substrate worker opening the durable action
+  envelopes. PR note for the orchestrator: the branch is STACKED on
+  `ext-host/w2-capabilities` @ 198d50f (the W2+W3 train head), because
+  origin/main does NOT carry W2/W3 yet — PR #4 (W2→main) is OPEN and
+  CONFLICTING; the merge order is PR #4 first, then this car (base the
+  PR on `ext-host/w2-capabilities` like PR #3 did).
+- **Risks**: the prebuilt-V8 artifact rides the host-featured battery
+  (bounded jobs, default-off — sibling lanes pay zero engine cost); the
+  loop's loop-drive shape (`call_with_args` + `with_event_loop_promise`)
+  is the deno_core 0.414 promise-aware call pattern (their own
+  runtime/tests/misc.rs battery pins the same shape); the shared
+  `/tmp/opencode/ext-host-target` pool was reused (stale >30h, no
+  concurrent user; ~14G free at wave start (the pool reused, no fresh target dir)).

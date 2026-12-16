@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use directus_ext_host::engine::{HostError, HostRuntime};
+use directus_ext_host::engine::{HostBindings, HostError, HostRuntime};
 use directus_ext_host::loader::{DiskSourceReader, LoaderError, LoaderTables, sha256, to_hex};
 use directus_ext_host::policy_file::PolicyFile;
 use directus_ext_host::scope::{ResourceCaps, SandboxScope};
@@ -96,8 +96,7 @@ async fn boot(
         },
         ResourceCaps::default(),
         capabilities,
-        None,
-        None,
+        HostBindings::unbound(),
         tables,
         Arc::new(DiskSourceReader),
     )?;

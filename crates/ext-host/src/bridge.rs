@@ -24,6 +24,7 @@
 //! the host-gated engine executor).
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde_json::Value;
 
@@ -719,8 +720,25 @@ impl OpsBridge {
     }
 }
 
+/// The ops:bridge execution seam — the host-gated, ENGINE-side hand-off.
+/// The PURE gate ([`OpsBridge`]) lives above it; what an executor does is
+/// the async execution across into the flows engine's registry. Unbound =
+/// typed loud rejection at the op (the engine ships no executor of its
+/// own); the flows-engine adapter ([`crate::bound_executor::BoundBridgeExecutor`],
+/// W4) is the production binding. `#[async_trait(?Send)]`: the futures are
+/// local (the V8 world).
+#[async_trait::async_trait(?Send)]
+pub trait BridgeExecutor: fmt::Debug {
+    /// Execute one approved bridge call.
+    ///
+    /// # Errors
+    /// A loud reason string on engine-side failure (the pure gate has
+    /// already run; this is execution only).
+    async fn execute_bridge(&self, call: ApprovedBridgeCall) -> Result<serde_json::Value, String>;
+}
+
 /// The JSON kind of a value, for loud refusal texts.
-fn kind_of(value: &Value) -> &'static str {
+pub(crate) fn kind_of(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
