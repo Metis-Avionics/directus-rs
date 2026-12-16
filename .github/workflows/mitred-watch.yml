@@ -39,6 +39,22 @@
 #   once (locked), then `mitred ingest-findings` + `mitred report
 #   attack-surface` — the fail-closed consumers the emitter contract names.
 #
+# SIBLING MATERIALIZATION (the E1 lesson, run 49627460347): mitred's
+#   committed Cargo.lock carries the daf-six/daf-core/thesix PATH-dep triangle
+#   (optional, feature-off, but resolution loads every referenced manifest), so
+#   a `--locked` build dies unless the runner materializes the same sibling
+#   states mitred's OWN ci.yml materializes: theDAF as the relative sibling of
+#   the mitred checkout (crates/mitred-graph's
+#   `[dependencies.daf-six] path = "../../../theDAF/crates/daf-six"` resolved
+#   from <workspace>/mitred/ lands at <workspace>/theDAF) and theSix at the
+#   ABSOLUTE path theDAF's workspace manifest commits (/home/mint/theSix).
+#   The sibling pins are read out of the pinned rev's ci.yml itself, so a
+#   reviewed mitred bump carries its siblings with it (mitred bumps them in
+#   ONE commit per its [watching] cadence doctrine) — no drift possible. Each
+#   materialized state is asserted byte-exact (rev-parse == pin, fail-closed);
+#   the committed lockfile's own identity is then enforced by the
+#   `cargo build --locked` that follows.
+#
 # PINS (exact; [scanning] + [watching] hold the cadence duty): nuclei v3.11.1
 #   (sha256 ea63d4ae…), nuclei-templates @ c57c4bb2…, ZAP image
 #   ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1…, zaproxy/action-baseline v0.15.0,
@@ -77,7 +93,7 @@ env:
   NUCLEI_EXCLUDE_WEEKLY: dos,fuzz
   # The pinned mitred consumer (living.toml [watching]; reviewed bump cadence).
   MITRED_REPO: Metis-Avionics/mitred
-  MITRED_COMMIT: "12044db0408fb2187afdee6106cde30ed469e3d7760959665a25798ebeaf9f52"
+  MITRED_COMMIT: "52149c69f003eacf49559de57ae7048a2fee09da633fda4b63e489eb21ef3e87"
 
 jobs:
   # ───────────────────────────────────────────────────────────────────────────
@@ -119,6 +135,59 @@ jobs:
             exit 1
           fi
           echo "mitred pinned checkout: $resolved — $(git -C mitred log -1 --format=%s)"
+
+      # The pinned-sibling path-dep triangle (E1 closure, run 49627460347): a
+      # `--locked` resolve LOADS every manifest the committed Cargo.lock
+      # references — including the optional (feature-off) daf-six/thesix path
+      # deps — so the build dies unless the runner materializes the SAME
+      # sibling states mitred's own ci.yml materializes at its pinned rev. The
+      # pins are read from that ci.yml AT the checkout (a mitred bump thus
+      # carries its siblings — no second pin set to drift); each checkout is
+      # asserted byte-exact. The geometry mirrors mitred ci.yml 1:1 except theDAF's
+      # landing: mitred sits one level BELOW this workspace, so
+      # `../../../theDAF` resolves to <workspace>/theDAF (mitred ci.yml, where
+      # mitred IS the workspace root, uses <workspace>/../theDAF instead).
+      - name: Materialize the pinned-sibling path-dep triangle (theDAF + theSix — mitred ci.yml doctrine)
+        run: |
+          set -euo pipefail
+          ci="$(git -C mitred show "$MITRED_COMMIT:.github/workflows/ci.yml")"
+          DAF_SIBLING_COMMIT="$(printf '%s\n' "$ci" | sed -nE 's/^[[:space:]]*DAF_SIBLING_COMMIT:[[:space:]]*"?([0-9a-f]+)"?.*/\1/p')"
+          SIX_SIBLING_COMMIT="$(printf '%s\n' "$ci" | sed -nE 's/^[[:space:]]*SIX_SIBLING_COMMIT:[[:space:]]*"?([0-9a-f]+)"?.*/\1/p')"
+          if ! printf '%s' "$DAF_SIBLING_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::failed to parse DAF_SIBLING_COMMIT from mitred ci.yml @ $MITRED_COMMIT (got '$DAF_SIBLING_COMMIT') — the sibling-pin contract moved; replicate mitred's own materialization here" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$SIX_SIBLING_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::failed to parse SIX_SIBLING_COMMIT from mitred ci.yml @ $MITRED_COMMIT (got '$SIX_SIBLING_COMMIT') — the sibling-pin contract moved; replicate mitred's own materialization here" >&2
+            exit 1
+          fi
+          # theDAF @ the pinned rev as the relative sibling of the mitred
+          # checkout (theDAF is a sha1 repo — plain git init is correct here).
+          mkdir -p theDAF
+          git -C theDAF init -q
+          git -C theDAF remote add origin "https://github.com/Metis-Avionics/theDAF.git"
+          git -C theDAF fetch -q origin "+refs/heads/*:refs/remotes/origin/*"
+          git -C theDAF checkout -q --detach "$DAF_SIBLING_COMMIT"
+          if [ "$(git -C theDAF rev-parse HEAD)" != "$DAF_SIBLING_COMMIT" ]; then
+            echo "::error::theDAF pin mismatch: resolved $(git -C theDAF rev-parse HEAD) != pin $DAF_SIBLING_COMMIT — mitred's ci.yml pins a sibling this fetch cannot materialize" >&2
+            exit 1
+          fi
+          echo "theDAF pinned sibling: $DAF_SIBLING_COMMIT — $(git -C theDAF log -1 --format=%s)"
+          # theSix @ the pinned rev at the ABSOLUTE path theDAF's workspace
+          # manifest commits (/home/mint/theSix — machine-shaped by design;
+          # the runner creates it with sudo and owns it for the fetch).
+          sudo mkdir -p /home/mint
+          sudo chown -R "$(id -u):$(id -g)" /home/mint
+          mkdir -p /home/mint/theSix
+          git -C /home/mint/theSix init -q
+          git -C /home/mint/theSix remote add origin "https://github.com/Metis-Avionics/theSix.git"
+          git -C /home/mint/theSix fetch -q origin "+refs/heads/*:refs/remotes/origin/*"
+          git -C /home/mint/theSix checkout -q --detach "$SIX_SIBLING_COMMIT"
+          if [ "$(git -C /home/mint/theSix rev-parse HEAD)" != "$SIX_SIBLING_COMMIT" ]; then
+            echo "::error::theSix pin mismatch: resolved $(git -C /home/mint/theSix rev-parse HEAD) != pin $SIX_SIBLING_COMMIT — mitred's ci.yml pins a sibling this fetch cannot materialize" >&2
+            exit 1
+          fi
+          echo "theSix pinned sibling: $SIX_SIBLING_COMMIT — $(git -C /home/mint/theSix log -1 --format=%s)"
 
       - name: Install pinned toolchain (1.99.0)
         uses: dtolnay/rust-toolchain@1.99.0
