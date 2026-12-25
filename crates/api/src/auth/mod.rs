@@ -44,13 +44,60 @@
 //! * session-cookie refresh resolves the token through
 //!   `verifyAccessJWT(SESSION_COOKIE, secret).session` (`auth.ts:89-96`),
 //!   propagating its taxonomy errors (InvalidToken 403 / TokenExpired 401).
-
+//!
+//! Closures (fail-closed, recorded 2026-12-18 — no fork behaviour invented):
+//!
+//! * **OAuth / external providers**: unrouted. Only the local driver mounts;
+//!   `/auth/login/<provider>` and `GET /auth` fall to the fork-shaped
+//!   `ROUTE_NOT_FOUND` fallback. A user whose `provider != 'default'` refuses
+//!   local login with the credentials bytes (status/provider gate).
+//! * **TFA/2FA verify** (defensive rung 2026-12-25): a user with
+//!   `tfa_secret` set must present a valid, unreplayed TOTP `otp`
+//!   or refuses `InvalidOtp` (401). An `enforce_tfa` policy is
+//!   honoured at login/refresh/verify: no enrolment → refuse
+//!   (enrolment surface absent, fail closed), static tokens refuse
+//!   outright, and the `enforce_tfa` claim rides minted tokens.
+//! * **License lock**: unreachable (no license manager yet); the fork
+//!   dev/parity posture is unlocked. Named seam, not a pass-through claim.
+//! * **Refresh token at rest**: `directus_sessions.token` holds the refresh
+//!   token verbatim — that IS the fork oracle shape (cross-boot refresh and
+//!   session-JWT lookup key on it), so hashing it at rest would break parity;
+//!   recorded as a residual: a DB read yields live session tokens until
+//!   expiry/rotation/logout. Passwords are argon2-hashed; access JWTs expire
+//!   (`exp` required numeric at verify — see `crates/auth/src/jwt.rs`);
+//!   refresh tokens expire and rotate on every use.
+//! * **Logout invalidation scope**: logout deletes the session row, so the
+//!   refresh token and any session-claim JWT die immediately. A json/cookie
+//!   mode access JWT carries no `session` claim and stays valid until its
+//!   `exp` (fork-identical); the short `ACCESS_TOKEN_TTL` is the bound.
+//! * **Static tokens** (`directus_users.token`) do not expire — fork
+//!   semantics, kept for parity — but are stored SHA-256-hashed
+//!   (defensive rung; legacy plaintext rows upgrade on first use,
+//!   labelled migration compat in `crates/auth/src/verify.rs`).
+//! * **Weak `SECRET`**: boot refuses empty/short/known-default
+//!   secrets (`AppState::from_env`); login/refresh additionally
+//!   refuse an empty secret with `503` before any credential check.
+//! * **Login throttle** (defensive rung): per-(ip, account) +
+//!   per-ip failure windows checked before Argon2, bounded Argon2
+//!   concurrency, and NO attacker-triggerable account suspension
+//!   (divergence from fork parity, recorded in CONFORMANCE.md).
+//!
+//! Authenticated scanning rides this login path (landed 2026-12-18, lane C):
+//! `xtask/src/tasks/scan_target.rs` seeds the login-path extension, generates
+//! the admin scan persona's password per boot (argon2 hash only), boots with
+//! a per-boot random `SECRET`, `POST /auth/login`s over loopback, asserts an
+//! authenticated probe before publishing the token, sets scan-boot-only
+//! `ACCESS_TOKEN_TTL = hold + 900s` (static-header tools cannot rotate
+//! mid-stage), publishes the refresh token for between-stage rotation, and
+//! logs out at teardown. The known-fixture-token path it replaced is retired;
+//! record: docs/SECURITY_SCANNING.md §3 + `.zap/README.md`.
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use directus_auth::jwt::{is_directus_jwt, verify_access_jwt};
@@ -72,6 +119,7 @@ const EMAIL_TLDS: &str = include_str!("email_tlds.txt");
 #[axum::debug_handler]
 pub async fn login(
     State(state): State<AppState>,
+    peer: PeerIp,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -99,7 +147,7 @@ pub async fn login(
         &state.db,
         &validated.input,
         &validated.options,
-        &login_context(&headers),
+        &login_context(&headers, peer.0.clone()),
         &config,
         &state.login_attempts_limiter,
         now_unix_ms,
@@ -117,6 +165,7 @@ pub async fn login(
 #[axum::debug_handler]
 pub async fn refresh(
     State(state): State<AppState>,
+    peer: PeerIp,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -146,7 +195,7 @@ pub async fn refresh(
             session: matches!(mode, LoginMode::Session),
             otp: None,
         },
-        &login_context(&headers),
+        &login_context(&headers, peer.0.clone()),
         &config,
         now_unix_ms,
     )
@@ -168,6 +217,7 @@ pub async fn refresh(
 #[axum::debug_handler]
 pub async fn logout(
     State(state): State<AppState>,
+    peer: PeerIp,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -191,7 +241,7 @@ pub async fn logout(
     match logout_local(
         &state.db,
         &refresh_token,
-        &login_context(&headers),
+        &login_context(&headers, peer.0.clone()),
         now_unix_ms,
     )
     .await
@@ -206,12 +256,14 @@ pub async fn logout(
                     &state.config.refresh_token_cookie_name,
                     config.refresh_token_ttl_ms,
                     now_unix_ms,
+                    state.config.refresh_cookie_secure,
                 )
                 .with_cleared_cookie_if_present(
                     &headers,
                     &state.config.session_cookie_name,
                     config.session_cookie_ttl_ms,
                     now_unix_ms,
+                    state.config.session_cookie_secure,
                 )
         }
         Err(error) => error_response(&error),
@@ -583,6 +635,7 @@ fn render_login_payload(
                 &outcome.refresh_token,
                 config.refresh_token_ttl_ms,
                 now_unix_ms,
+                state.config.refresh_cookie_secure,
             )
         }
         // fork 110-112: session → Set-Cookie session(JWT) + body {expires}
@@ -594,6 +647,7 @@ fn render_login_payload(
                 &outcome.access_token,
                 config.session_cookie_ttl_ms,
                 now_unix_ms,
+                state.config.session_cookie_secure,
             )
         }
     }
@@ -638,6 +692,7 @@ fn render_refresh_payload(
                 &outcome.refresh_token,
                 config.refresh_token_ttl_ms,
                 now_unix_ms,
+                state.config.refresh_cookie_secure,
             )
         }
         // fork 145-147: session → Set-Cookie session(JWT) + body {expires}
@@ -649,6 +704,7 @@ fn render_refresh_payload(
                 &outcome.access_token,
                 config.session_cookie_ttl_ms,
                 now_unix_ms,
+                state.config.session_cookie_secure,
             )
         }
     }
@@ -659,6 +715,10 @@ fn render_refresh_payload(
 /// Read a cookie value from the `Cookie` header (the fork's `req.cookies`
 /// for the single-name lookups the auth routes perform; first match wins).
 pub fn cookie_value<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
+    // Harden6b: duplicate cookie names carrying DIFFERENT values are
+    // ambiguous credentials (cookie-tossing shape) — refuse (None)
+    // rather than first-wins. Identical duplicates are harmless.
+    let mut found: Option<&str> = None;
     for value in headers.get_all(header::COOKIE) {
         let Ok(value) = value.to_str() else {
             continue;
@@ -669,20 +729,35 @@ pub fn cookie_value<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
             if let Some(eq) = pair.find('=') {
                 let (candidate, rest) = pair.split_at(eq);
                 if candidate.trim() == name {
-                    return Some(rest.strip_prefix('=').unwrap_or(rest));
+                    let value = rest.strip_prefix('=').unwrap_or(rest);
+                    match found {
+                        None => found = Some(value),
+                        Some(previous) if previous == value => {}
+                        Some(_) => return None,
+                    }
                 }
             }
         }
     }
-    None
+    found
 }
 
 /// The captured express cookie header shape (module docs): `name=value;
 /// Max-Age=<sec>; Path=/; Expires=<RFC1123(now + maxAge)>; HttpOnly;
 /// SameSite=Lax`.
-fn set_cookie_header(name: &str, value: &str, max_age_ms: i64, now_unix_ms: i64) -> String {
+fn set_cookie_header(
+    name: &str,
+    value: &str,
+    max_age_ms: i64,
+    now_unix_ms: i64,
+    secure: bool,
+) -> String {
+    // Harden6b S6: `Secure` rides the env knobs
+    // (REFRESH_TOKEN_COOKIE_SECURE / SESSION_COOKIE_SECURE); default
+    // off keeps fork byte parity on plain-HTTP dev.
+    let secure = if secure { "; Secure" } else { "" };
     format!(
-        "{name}={value}; Max-Age={}; Path=/; Expires={}; HttpOnly; SameSite=Lax",
+        "{name}={value}; Max-Age={}; Path=/; Expires={}; HttpOnly; SameSite=Lax{secure}",
         max_age_ms / 1_000,
         rfc1123(now_unix_ms + max_age_ms),
     )
@@ -695,6 +770,7 @@ trait CookieResponse {
         value: &str,
         max_age_ms: i64,
         now_unix_ms: i64,
+        secure: bool,
     ) -> Response;
     fn with_cleared_cookie_if_present(
         self,
@@ -702,6 +778,7 @@ trait CookieResponse {
         name: &str,
         max_age_ms: i64,
         now_unix_ms: i64,
+        secure: bool,
     ) -> Response;
 }
 
@@ -712,11 +789,16 @@ impl CookieResponse for Response {
         value: &str,
         max_age_ms: i64,
         now_unix_ms: i64,
+        secure: bool,
     ) -> Response {
         let mut response = self;
-        if let Ok(header_value) =
-            header::HeaderValue::from_str(&set_cookie_header(name, value, max_age_ms, now_unix_ms))
-        {
+        if let Ok(header_value) = header::HeaderValue::from_str(&set_cookie_header(
+            name,
+            value,
+            max_age_ms,
+            now_unix_ms,
+            secure,
+        )) {
             response
                 .headers_mut()
                 .append(header::SET_COOKIE, header_value);
@@ -733,11 +815,12 @@ impl CookieResponse for Response {
         name: &str,
         max_age_ms: i64,
         now_unix_ms: i64,
+        secure: bool,
     ) -> Response {
         if cookie_value(headers, name).is_none() {
             return self;
         }
-        self.with_cookie_header(name, "", max_age_ms, now_unix_ms)
+        self.with_cookie_header(name, "", max_age_ms, now_unix_ms, secure)
     }
 }
 
@@ -790,12 +873,31 @@ fn rfc1123(unix_ms: i64) -> String {
 
 // ── request context ──────────────────────────────────────────────────────────
 
+/// The peer ip extractor: the socket peer only, never a forwarded
+/// header (no trusted-proxy config in this rung; dogfood 2026-12-18).
+/// Unknown peer (in-process dispatch without connect info) = `None`.
+pub struct PeerIp(pub Option<String>);
+
+impl FromRequestParts<AppState> for PeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(PeerIp(
+            parts
+                .extensions
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .map(|info| info.0.ip().to_string()),
+        ))
+    }
+}
+
 /// The route's accountability context (`local.ts:69-77`): ip via
-/// `getIPFromReq`, `user-agent` truncated to 1024 chars, `origin` verbatim.
-/// The ip stays the fixture-capture posture constant (see the `server.rs`
-/// auth_layer — the proxy rung feeds real IPs; the fork's local runs resolve
-/// 127.0.0.1, matching the reference DB rows).
-fn login_context(headers: &HeaderMap) -> LoginContext {
+/// `getIPFromReq` (the socket peer — see [`PeerIp`]), `user-agent`
+/// truncated to 1024 chars, `origin` verbatim.
+fn login_context(headers: &HeaderMap, ip: Option<String>) -> LoginContext {
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -807,7 +909,7 @@ fn login_context(headers: &HeaderMap) -> LoginContext {
         .map(str::to_owned);
 
     LoginContext {
-        ip: Some("127.0.0.1".into()),
+        ip,
         user_agent,
         origin,
     }
@@ -828,7 +930,8 @@ fn unix_millis_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
+        // Pre-epoch clock fails closed for expiry comparisons (never 0).
+        .unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -962,12 +1065,45 @@ mod tests {
             "TOKEN123",
             604_800_000,
             1_797_942_292_000 - 604_800_000, // now + 7d == the captured Expires
+            false,
         );
         assert_eq!(
             header,
             format!(
                 "directus_refresh_token=TOKEN123; Max-Age=604800; Path=/; Expires={now}; HttpOnly; SameSite=Lax"
             )
+        );
+    }
+
+    /// Harden6b: duplicate session-cookie names with differing values
+    /// refuse; identical duplicates resolve.
+    #[test]
+    fn harden6b_duplicate_cookie_names_refuse_when_values_differ() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "directus_session_token=aaa; directus_session_token=bbb"
+                .parse()
+                .expect("header"),
+        );
+        assert_eq!(cookie_value(&headers, "directus_session_token"), None);
+        let mut same = HeaderMap::new();
+        same.insert(
+            header::COOKIE,
+            "directus_session_token=aaa; directus_session_token=aaa"
+                .parse()
+                .expect("header"),
+        );
+        assert_eq!(cookie_value(&same, "directus_session_token"), Some("aaa"));
+    }
+
+    /// Harden6b S6: the Secure knob appends exactly `; Secure`.
+    #[test]
+    fn harden6b_secure_cookie_appends_secure_flag() {
+        let header = set_cookie_header("directus_session_token", "T", 1_000, 0, true);
+        assert!(
+            header.ends_with("; HttpOnly; SameSite=Lax; Secure"),
+            "{header}"
         );
     }
 

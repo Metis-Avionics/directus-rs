@@ -30,6 +30,7 @@ tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
+image = { workspace = true }
 
 [features]
 # Heavier integration tests (shadow selftest drives the router in-process).

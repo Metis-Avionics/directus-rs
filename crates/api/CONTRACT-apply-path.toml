@@ -144,17 +144,17 @@ token = "grc2-bogus-token"
 [[residuals]]
 id = "restricted-resource-entitlement-gate"
 finding = "grc2-restricted-resource-entitlement-gate-residual"
-note = "the fork's licence gate (custom_permission_rules_enabled → RESOURCE_RESTRICTED 403) is upstream-only: no entitlement substrate in this rung; the live fork bytes are pinned (replay rows 12/48) for the milestone that lands the entitlement seam"
+note = "the fork's licence gate (custom_permission_rules_enabled → RESOURCE_RESTRICTED 403) is upstream-only: no entitlement substrate in this rung; recorded triggers non-null permissions (replay 48/49, captures 87), fields != '*' (captures 39), empty body (replay 12); current divergence pinned hermetically by residual_entitlement_gate_divergence_pinned (2026-12-18); settling needs an entitlement config seam decision, not an unconditional port (which would break CO-F/CO-J staging)"
 
 [[residuals]]
 id = "body-positioned-text-mapping"
 finding = "grc2-body-positioned-text-mapping-residual"
-note = "the serde/V8 positioned parse-error TEXTS differ within the same envelope/class/status; the strict, EOF, whitespace and empty families are byte-exact (live rows 3-14)"
+note = "narrowed 2026-12-18: the two recorded positioned families (expected-colon replay row 9; array-element/list-EOF `[1,2`) are byte-mapped to V8 text in body.rs and pinned in CO-H; unrecorded families (object-EOF, comma-or-brace, trailing, escapes) keep serde text in the same envelope until live fork captures settle them (fork checkout absent in this environment)"
 
 [[residuals]]
 id = "process-payload-presets-and-filter-rules"
 finding = "grc2-process-payload-filter-rules-residual"
-note = "processPayload's presets application and the field `validation` FILTER rules (the FailedValidationError filter family) stay unported — the presence slice (CO-I) is the landed byte-exact subset"
+note = "processPayload's presets application and the field `validation` FILTER rules stay unported — presence slice (CO-I) is the landed subset; hermetic reproduction pinned by residual_process_payload_validation_filter_not_applied_pinned (2026-12-18: validation {name:{_eq:ada}} row, POST {name:eve} answers 200 stored); fork filter bytes unrecorded, presets absent from PermissionRow and fixture DDL; settling needs live fork captures then the parseFilter/validatePayload port"
 
 [findings]
 register = "crates/api/tests/goldens/grc/findings-apply-path.json"
