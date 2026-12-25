@@ -8,7 +8,7 @@ usage:
 
 Reads every findings-*.json in --findings-dir (each MUST itself conform to the
 schema — revalidated here, loud failure otherwise), concatenates observations
-in the deterministic tool order [nuclei, zap, sqlmap] per the schema's
+in the deterministic tool order [nuclei, zap, sqlmap, native] per the schema's
 aggregate mapping, emits findings-all.json, and appends a markdown severity
 table. When NO artifact is present the output is still emitted (empty
 observations) and the summary says so LOUDLY — a missing scan is never a
@@ -23,7 +23,7 @@ import json
 import sys
 from pathlib import Path
 
-TOOL_ORDER = ["nuclei", "zap", "sqlmap"]
+TOOL_ORDER = ["nuclei", "zap", "sqlmap", "native"]
 SEVERITY_ORDER = ["critical", "high", "medium", "low", "info", "unknown"]
 
 
@@ -55,6 +55,16 @@ def main() -> int:
         tool = document.get("tool")
         if tool == "aggregate":
             continue  # never re-aggregate
+        if tool not in TOOL_ORDER:
+            # Fail closed: an unknown producer is never silently
+            # dropped from the aggregate (that would fabricate a
+            # clean merged artifact).
+            print(
+                f"aggregate_findings: {path}: unknown tool {tool!r} "
+                f"(allowed: {', '.join(TOOL_ORDER + ['aggregate'])})",
+                file=sys.stderr,
+            )
+            return 1
         artifacts[tool] = (path, document)
 
     observations = []

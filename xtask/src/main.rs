@@ -17,9 +17,11 @@
 //!    rustdoc warning fails the gate instead of rotting the published page.
 //! 5. `deny` — cargo deny check (dependency health; deny.toml is a live
 //!    contract, AGENTS.md §1)
-//! 6. `loom-compile` — cargo check -p directus-xtest --features loom-tests
-//!    --all-targets. Compile-only by default: the uniform loom discipline is a
-//!    compile gate unless `--loom`.
+//! 6. `loom` — EXECUTES every loom model in the workspace (unhappy-path
+//!    audit 2026-12-19: compile-only was a gap, an unexecuted model proves
+//!    nothing): xtest shadow-report merge, ext-host dispatch registration,
+//!    flows movable-ownership posture. `--loom` is accepted for
+//!    compatibility and is now redundant (the models run in the gate).
 //! 7. `contract` — cargo test -p directus-xtest --test contract, the
 //!    machine-checked rules about the harness itself, read from living.toml
 //!    (include_str! / toml, theSix style)
@@ -41,8 +43,8 @@
 //! declaration, machine-checked against the hook scripts and ci.yml in the
 //! tests below.
 //!
-//! `--loom` extends the full scope to ALSO run the loom model tests (full
-//! scheduling enumeration). `soak` is a separate duration-bounded subcommand,
+//! `--loom` is a compatibility no-op: the loom models execute in slot 6 of
+//! every full gate. `soak` is a separate duration-bounded subcommand,
 //! default OFF in ci (machine load is shared; see docs/CONFORMANCE.md §6).
 
 mod lint_rayon;
@@ -64,8 +66,8 @@ enum Task {
     Test,
     /// cargo deny check — dependency health gate.
     Deny,
-    /// loom compile gate (tests compile under the loom-tests feature).
-    LoomCompile,
+    /// loom model execution gate (every workspace loom model runs).
+    Loom,
     /// xtest contract tests: living.toml machine-checked rules.
     Contract,
     /// The rayon-boundary lint (src/lint_rayon.rs): rayon never inside an
@@ -76,7 +78,7 @@ enum Task {
     /// The workspace compile gate — the fast scope's third slot: the build
     /// the full `test` slot runs, verified without executing tests.
     Check,
-    /// The gate: fmt-check → clippy → test → doc → deny → loom-compile → contract → policy.
+    /// The gate: fmt-check → clippy → test → doc → deny → loom → contract → policy.
     Ci,
     /// Strict rustdoc: warnings are errors, all features — the docs.rs
     /// posture lives here, not in a caller's environment.
@@ -112,7 +114,7 @@ impl Task {
                 "test" if named.is_none() => named = Some(Self::Test),
                 "deny" if named.is_none() => named = Some(Self::Deny),
                 "doc" if named.is_none() => named = Some(Self::Doc),
-                "loom-compile" if named.is_none() => named = Some(Self::LoomCompile),
+                "loom" | "loom-compile" if named.is_none() => named = Some(Self::Loom),
                 "contract" if named.is_none() => named = Some(Self::Contract),
                 "lint-rayon" if named.is_none() => named = Some(Self::LintRayon),
                 "policy" if named.is_none() => named = Some(Self::Policy),
@@ -235,17 +237,9 @@ impl Task {
             Self::Test => ("test", &["test", "--workspace"]),
             Self::Doc => ("doc", &["doc", "--no-deps", "--all-features"]),
             Self::Deny => ("deny", &["deny", "check"]),
-            Self::LoomCompile => (
-                "loom-compile",
-                &[
-                    "check",
-                    "-p",
-                    "directus-xtest",
-                    "--features",
-                    "loom-tests",
-                    "--all-targets",
-                ],
-            ),
+            // `loom` is multi-command (one cargo test per model crate);
+            // run() dispatches it to run_loom_tests(), like `policy`.
+            Self::Loom => ("loom", &[]),
             Self::Contract => (
                 "contract",
                 &["test", "-p", "directus-xtest", "--test", "contract"],
@@ -274,7 +268,7 @@ struct Options {
     /// ci: run the compilation prefix (pre-commit lane) instead of the full
     /// nine-step gate.
     fast: bool,
-    /// ci: run the loom model tests in addition to the compile gate.
+    /// ci: compatibility flag; loom models already run in the gate (slot 6).
     loom: bool,
     /// soak: reuse a running reference instead of booting a fresh one.
     keep_alive: bool,
@@ -311,7 +305,7 @@ struct Options {
     generated_by_pending: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom-compile|contract|lint-rayon|policy|pages [--out-pages PATH]|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]|emit-interchange --db PATH [--out PATH] [--base-url URL] [--generated-by STR]>";
+const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom|contract|lint-rayon|policy|pages [--out-pages PATH]|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]|emit-interchange --db PATH [--out PATH] [--base-url URL] [--generated-by STR]>";
 
 impl Options {
     /// The pages artifact destination override (`--out-pages PATH`).
@@ -379,7 +373,7 @@ const GATE_FULL: [(&str, Task); 9] = [
     ("test", Task::Test),
     ("doc", Task::Doc),
     ("deny", Task::Deny),
-    ("loom-compile", Task::LoomCompile),
+    ("loom", Task::Loom),
     ("contract", Task::Contract),
     ("lint-rayon", Task::LintRayon),
     ("policy", Task::Policy),
@@ -489,20 +483,49 @@ fn run_lint_rayon() -> bool {
     false
 }
 
-/// The loom full-scheduling run (behind --loom only).
+/// The loom execution leg (gate slot 6): every loom model in the workspace
+/// RUNS here — xtest shadow-report merge order, ext-host dispatch
+/// registration, flows movable-ownership posture. Before 2026-12-19 this
+/// slot was compile-only for xtest and the ext-host/flows models were not
+/// even compiled by the gate (crate-local CONTRACT rows only): an
+/// unexecuted model is a gap, not coverage. Fail-fast across models.
+const LOOM_MODELS: &[&[&str]] = &[
+    &[
+        "test",
+        "-p",
+        "directus-xtest",
+        "--features",
+        "loom-tests",
+        "--test",
+        "loom",
+    ],
+    &[
+        "test",
+        "-p",
+        "directus-ext-host",
+        "--features",
+        "loom-tests",
+        "--lib",
+        "loom_model",
+    ],
+    &[
+        "test",
+        "-p",
+        "directus-flows",
+        "--features",
+        "loom-tests",
+        "--lib",
+        "loom_model",
+    ],
+];
+
 fn run_loom_tests() -> bool {
-    execute(
-        Task::LoomCompile,
-        &[
-            "test",
-            "-p",
-            "directus-xtest",
-            "--features",
-            "loom-tests",
-            "--test",
-            "loom",
-        ],
-    )
+    for model in LOOM_MODELS {
+        if !execute(Task::Loom, model) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The soak driver — delegates to the xtest binary (duration-bounded).
@@ -541,6 +564,7 @@ fn run(task: Task, options: &Options) -> bool {
     let (name, args) = task.cargo_args();
     if name != "ci" {
         return match task {
+            Task::Loom => run_loom_tests(),
             Task::Policy => run_policy(),
             Task::LintRayon => run_lint_rayon(),
             Task::Soak => run_soak(options),
@@ -576,11 +600,7 @@ fn run(task: Task, options: &Options) -> bool {
         }
     }
     if options.loom {
-        println!("[xtask] --loom: running the full loom model suite (compile gate already passed)");
-        if !run_loom_tests() {
-            eprintln!("[xtask] CI gate FAILED at loom model run");
-            return false;
-        }
+        println!("[xtask] --loom: redundant since 2026-12-19 — loom models execute in gate slot 6");
     }
     println!("[xtask] CI gate green");
     true
@@ -617,7 +637,8 @@ mod tests {
             (&["check"][..], Task::Check),
             (&["test"][..], Task::Test),
             (&["deny"][..], Task::Deny),
-            (&["loom-compile"][..], Task::LoomCompile),
+            (&["loom"][..], Task::Loom),
+            (&["loom-compile"][..], Task::Loom),
             (&["contract"][..], Task::Contract),
             (&["lint-rayon"][..], Task::LintRayon),
             (&["policy"][..], Task::Policy),
@@ -679,7 +700,6 @@ mod tests {
             Task::Clippy,
             Task::Test,
             Task::Deny,
-            Task::LoomCompile,
             Task::Contract,
         ] {
             assert!(!task.cargo_args().1.is_empty(), "{task:?}");
@@ -690,6 +710,7 @@ mod tests {
             "ci keeps its sentinel name"
         );
         for task in [
+            Task::Loom,
             Task::LintRayon,
             Task::Policy,
             Task::Soak,
@@ -718,7 +739,7 @@ mod tests {
                 "test",
                 "doc",
                 "deny",
-                "loom-compile",
+                "loom",
                 "contract",
                 "lint-rayon",
                 "policy"
@@ -734,6 +755,34 @@ mod tests {
             "the rayon boundary is a gate, not a lint option"
         );
         assert_eq!(tasks.last().expect("non-empty"), &Task::Policy);
+    }
+
+    /// The loom leg EXECUTES every workspace loom model (2026-12-19
+    /// unhappy-path audit): three model crates, each a `cargo test` (never
+    /// `cargo check`), each behind the `loom-tests` feature. A model added
+    /// to a crate without a row here is not gate coverage.
+    #[test]
+    fn loom_leg_executes_every_workspace_model() {
+        assert_eq!(LOOM_MODELS.len(), 3);
+        for model in LOOM_MODELS {
+            assert_eq!(
+                model.first(),
+                Some(&"test"),
+                "loom leg runs, not checks: {model:?}"
+            );
+            assert!(model.contains(&"loom-tests"), "{model:?}");
+        }
+        let packages: Vec<&str> = LOOM_MODELS.iter().map(|model| model[2]).collect();
+        assert_eq!(
+            packages,
+            ["directus-xtest", "directus-ext-host", "directus-flows"]
+        );
+        assert!(
+            GATE_FULL
+                .iter()
+                .any(|(name, task)| *name == "loom" && *task == Task::Loom),
+            "loom execution is a named gate slot"
+        );
     }
 
     /// The doc gate's strictness is machine-pinned: the runner owns

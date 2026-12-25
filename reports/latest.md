@@ -1,7 +1,7 @@
 # MITRE attack-surface report — matchgorithm validated use case
 
 - interchange: mitred.interchange.v1 (21 nodes, 19 edges) — directus-schema::interchange emitter — shadow_selftest fixture registry seed (authors/blog_posts/tags/blog_posts_tags junction + policy-admin)
-- findings: mitred.findings.v1 (11 findings, 0 tested-by edges) — mitred-scanners findings ingest — mitred.findings/v1 (tool=aggregate, posture=active, at=2026-12-23T11:34:50Z, target=http://127.0.0.1:8057); observations=11, labelled=11, unlabelled-severity=0, exploit-qualified=10, anchors=1, tested-by kept/dropped=0/2
+- findings: mitred.findings.v1 (11 findings, 0 tested-by edges) — mitred-scanners findings ingest — mitred.findings/v1 (tool=aggregate, posture=active, at=2026-12-16T15:28:38Z, target=http://127.0.0.1:8057); observations=11, labelled=11, unlabelled-severity=0, exploit-qualified=10, anchors=1, tested-by kept/dropped=0/2
 - catalog: 6 techniques / 6 tactics / 2 mitigations / 2 patterns / 2 weaknesses / 6 defenses
 - mapping: assignment cost 12.0000, 0 technique(s) unmapped — matchgorithm mapping (seed 42, stamp 13679457532755275413)
 

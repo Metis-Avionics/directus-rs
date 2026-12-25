@@ -1189,3 +1189,652 @@ this workspace) are skipped conservatively rather than parsed nested.
   state over the pool should use API proofs first.
 - The findings register's `remediation_ref` rows name this wave's commits — merge order changes
   the refs' reach, not the bytes.
+
+## 2026-12-18 — outstanding lane B: findings `native` tool value (schema side)
+
+**done**
+- `.scanning/findings-schema.json`: `tool` enum gains `native` — the documented
+  v1-compatible producer extension for mitred-native (atlas_ids precedent, Leo's
+  outstanding-work directive), with `x-mitred-mapping.native` (native- id prefix,
+  oracle join keys, required `scan_meta.producer` pin, fail-closed consumer rules)
+  and the previously consumer-only `atlas_ids` observation field now in-schema.
+  Byte-identical to the mitred copy; aggregate order [nuclei, zap, sqlmap, native].
+- `scripts/security/aggregate_findings.py`: native in TOOL_ORDER; unknown tool
+  values now rejected loudly instead of silently dropped from the aggregate.
+- Synthetic native fixture added; `scripts/security/selftest.sh` validates it and
+  aggregates it (9 observations) — selftest green, this worktree scope.
+
+**next**
+- Integration of `outstanding/schema-nuclei-2026-12-18` into the finish branches
+  is the coordinator's call; nothing pushed/merged/published from this lane.
+
+**risks**
+- Schema copies in mitred/directus-rs must stay byte-identical; a future edit to
+  one without the other silently forks the contract.
+## ext-host W1–W4 integration (2026-12-18, lane C — session notes integrated)
+
+The ext-host waves landed without a SESSION_NOTES entry (AGENTS §3 gap);
+their record lived in `crates/ext-host/src/lib.rs`, `CONTRACT.toml`,
+`MANIFEST_SPEC.md`, `POLICY_SPEC.md` and commit history. Integrated here;
+where those sources disagreed with the tree, they were corrected in the
+same lane (below), not copied forward.
+
+- **Done (still true)**: W1 vendor-only sandbox boundary (`policy` resolver:
+  exactly `directus:api`/relative/vendored, npm + bare node built-ins
+  typed-rejected; `scope` fail-closed; `parity` SDK exactly
+  log/sleep/request; `event` filter/action bridge; `platform` workers/ai/
+  evidence seams, evidence via directus-store only). W2 capability seam
+  (default-DENY `CapabilitySet`, allow/deny/ask with ask fail-closed
+  headless, `ext-host.policy.v1` fail-closed parser, ops:bridge allow-listed
+  to exactly the 17 flows-registry ops). W3 loader isolation
+  (`ext-host.loader.v1` hash+size-pinned manifest, loads NOTHING by default,
+  traversal/protocol smuggling typed refusals, bounded content-pinned
+  cache; capability × loader are independent planes). W4
+  `BoundBridgeExecutor` over the real flows engine (both-sides gate
+  re-assert, exec real on rquickjs) + the `directus:events` JS dispatch
+  loop behind the default-off `host` feature (deno_core; pure logic always
+  compiles). Machine record: `crates/ext-host/CONTRACT.toml` invariants +
+  `crates/ext-host/tests/` batteries (contract, policy_parse,
+  loader_tables/capability/engine, bridge_allowlist/executor,
+  engine_events, resolver_policy, sdk_scope, event_bridge, workers_lane).
+- **Superseded (marked as such in place, 2026-12-18)**: W1 in-memory source
+  map (gone — manifest-pinned sources only); git+rev daf-messaging/
+  daf-crypto rows + thesix `[patch]` row (registry-pin flip landed
+  2026-12-16, `post_publish_flip`); 0.1.0 version planning (workspace
+  0.1.1); "skeleton" crate name; "rquickjs exec op is a separate wave, not
+  this crate" (exec lives in flows, W4 binds it). Doctrine/brief sources
+  remain external paths (`/home/mint/metis-program/evidence/…`) — cited,
+  not vendored; a foreign clone cannot resolve them (recorded, not fixed).
+- **Next**: api-rung wiring (flow-event triggers → FilterChannel),
+  failure-matrix application with the GRC port (Q2=C; types exist,
+  application does not), substrate worker opening durable action
+  envelopes, `directus:ai` beyond the NoopAgent valve.
+- **Risks**: `host` feature is default-off, so the default gate never
+  compiles the engine glue or `engine_events`/`loader_engine` batteries —
+  engine claims need the named `--features host` runs (same scope-labelling
+  rule as CONFORMANCE §5c.1). V8 prebuilt-archive fetch is the default
+  availability path; `V8_FROM_SOURCE=1` is the offline fallback
+  (CONTRACT [engine.probe]).
+## 2026-12-18 — outstanding lane D (M2/M3 slices + entitlement seam + M5 scope)
+
+**done**
+- M2 slice: `crates/cache::SealedTier` (bounded, sealed-generation: stale ⇒
+  miss+evict+count, never serve; zero capacity disables) +
+  principal-scoped canonical `CacheKey::normalized`; governor kill
+  switches/unpin/per-route cache-generation pins stamped on
+  `RouteDecision`. Closures recorded in docs/MIGRATION_PHASES.md: external
+  governor process, theSix policy source, six daf-six tiers, response-cache
+  wiring into api handlers — none claimed.
+- M3 slice: `Governor::metrics` fallback accounting (M5 evidence source) +
+  pure passthrough fidelity (`filter_hop_by_hop`/`ProxyResponse`).
+  Closures: live proxy forwarding, TLS 1.3/ML-KEM/ML-DSA mTLS (daf-crypto
+  edge API unverified in-tree), request shadowing.
+- GRC entitlement residual narrowed: `custom_permission_rules_enabled`
+  config seam (from_env fail-closed unlicensed; fixtures licensed staging);
+  unlicensed renders recorded RESOURCE_RESTRICTED fork bytes before
+  processPayload, batch pre-checked. Register: 10 rows / 7 fixed / 3
+  residuals, counts unchanged; validation-filter and body positioned-text
+  residuals untouched (no oracle bytes — not guessed).
+- M5 scoped with falsifiable milestones M5.1–M5.5 (entry criteria +
+  proving observation each) in docs/MIGRATION_PHASES.md; metrics slice is
+  the only landed M5 piece.
+
+**next**
+- Wire governor + sealed tier into the api binary (route table, metrics
+  export) — M5.1/M5.2 entry.
+- Licence-verification substrate decision (posture is config today).
+- Capture validation-filter + body positioned-text fork bytes live, then
+  close those residuals.
+
+**risks**
+- Licensed fixture posture can mask entitlement regressions if a battery
+  forgets `fixture_entitled(false)`; the unlicensed battery is the pin.
+- SealedTier is in-process only; do not describe it as daf-six integration.
+## Session adversarial dogfood campaign (2026-12-18, branch finish/tempo-2026-12-18)
+
+**done**
+- Attacked auth/permissions/query/MCP/ext-host boundaries hermetically;
+  11 verified issues fixed with regression gates. Register:
+  `docs/ADVERSARIAL-DOGFOOD-2026-12-18.md` + JSON twin. GRC register remains
+  10/7/3; historical privilege candidate remains Inconclusive, current attack
+  refuted.
+- `lru` RUSTSEC-2026-0253 reachability closed as linked-but-never-constructed,
+  with guardrail test and documented deny ignores.
+- Workspace tests 661 passed / 0 failed / 2 ignored. `cargo xtask ci` reached
+  deny after fmt/clippy/test/doc, then failed fetching advisory DB in sandbox;
+  `cargo deny check --disable-fetch all` passes against local DB.
+
+**next**
+- Reconcile fail-closed divergences against Node fork when reachable; decide
+  coarse `ops:bridge` posture; enforce ext-host resource caps before mounting
+  for untrusted extensions; batch atomicity/refresh race/JWT staleness.
+
+**risks**
+- No live oracle in campaign environment; no fork-parity claim for new fixes.
+- Authenticated scanner surface and ZAP/Nuclei lanes remain CI/Kali proofs.
+## Session ops:bridge recommendation D (2026-12-18, branch outstanding/ops-bridge-d-2026-12-18)
+
+**done**
+- Leo's decision D implemented: deny-by-default sub-scopes per effect
+  class for `ops:bridge`. Op row = reachability only. `request` rides
+  `network:fetch` url+method rows (bare allow now grants no
+  destination, partial rows deny), checked post-template with strict
+  method parse; `mail` recipient/template/fromName/replyTo/rate rows;
+  `trigger` target-flow rows; `notification` recipient rows +
+  permissions pinning (`$full` needs explicit row); `sleep` conjoins
+  `time`; bridge `log` conjoins parity log scope when binder supplies
+  it; valved op rows refuse at policy parse and at the call gate;
+  overlay bare row clears defaults refinement. Additive policy keys
+  under `ext-host.policy.v1` (POLICY_SPEC §3.1, CONTRACT.toml).
+- Branch merges finish/tempo-2026-12-18 (campaign fixes incl. $env
+  seed + request egress composition — not regressed) into
+  outstanding/integration-2026-12-18. Adversarial register updated;
+  GRC register untouched (10/7/3, nothing promoted).
+- Verification (scoped): `cargo test -p directus-ext-host --locked`
+  178 passed / 0 failed (crate scope, incl. new
+  `tests/bridge_subscopes.rs` 12-test abuse battery);
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  clean; `cargo test --workspace --locked --no-fail-fast`
+  686 passed / 0 failed / 2 ignored (workspace scope).
+
+**next**
+- Api rung must bind sandbox log scope into BoundBridgeExecutor and
+  per-redirect-hop fetch re-assertion when a real transport lands;
+  exec budget rows when binder exposes budgets; valved ops get
+  sub-scope rows with their ports, not before.
+
+**risks**
+- No real mail/request/trigger/notification transport bound in-tree:
+  sub-scope enforcement is proven at gate/executor level, live
+  dispatch remains a Kali/CI proof. Mail rate window expiry
+  enforcement proven, long-window behaviour untested.
+
+## Session unhappy-path audit (2026-12-19, branch unhappy-path/directus-rs-2026-12-19)
+
+**done**
+- Audit + gap-fill per Leo's unhappy-path programme; full matrix in
+  `docs/UNHAPPY-PATH-2026-12-19.md`. Headline: loom models were
+  compile-only (xtest) or never executed/compiled by the gate
+  (ext-host, flows) — gate slot 6 renamed `loom` and now EXECUTES all
+  three models (`xtask LOOM_MODELS`, pinned by xtask test); `--loom`
+  is a compatibility no-op, GH CI's second full-gate run removed.
+- New executed bounded-fuzz batteries: JWT (`crates/auth/tests/jwt_fuzz.rs`),
+  glob vs naive oracle (`crates/ext-host/tests/glob_fuzz.rs`),
+  ip_access (`crates/core/tests/ip_fuzz.rs`); `query_props` ungated
+  (qs/filter/sort/deep-bracket now run in the gate; 4 latent clippy
+  lints fixed); in-gate soak floor (500 normalize+diff replays).
+- Defect found+fixed: JWT base64url trailing-bit malleability
+  (non-canonical final-char spellings verified); decoder now requires
+  canonical form. Regression test failed pre-fix, passes post-fix.
+- One pre-existing doc-gate failure at base (private intra-doc link in
+  api permissions.rs) fixed so the gate can go green.
+- Adopt-vs-build: proptest dev-dep added to auth/core (existing
+  workspace pin, no new version); cargo-fuzz/libfuzzer NOT adopted
+  (recorded in the audit doc).
+
+**verification (scoped)**
+- `cargo xtask ci`: fmt/clippy/test/doc green; test slot 707 passed /
+  0 failed / 2 ignored (workspace scope, +21 vs base 686); deny fails
+  only on advisory-DB network fetch in this sandbox,
+  `cargo deny check --disable-fetch all` green; loom (2+1+1),
+  contract (10/10), lint-rayon, policy green individually.
+
+**next**
+- Leo's call: ungate `auth_login`/`shadow_selftest` into the gate
+  (argon2/sqlite cost) — still `loom-tests`-scoped, CONFORMANCE §5c.1.
+- Coverage-guided fuzz remains zero by recorded decision; revisit if a
+  stateful-grammar parser lands.
+
+**risks**
+- Canonical-base64url JWT refusal is a fail-closed divergence from
+  Node jsonwebtoken (fork-minted tokens are canonical; reconcile if
+  the fork ever mints otherwise).
+
+## 2026-12-19 — round five lane A: collections-create collapse fixed (local branch round5/collections-fix-2026-12-19)
+
+- Done: diagnosed (fsync-heavy DELETE/FULL commit + O(tables) full
+  schema re-seal per create + unbounded admission/lock-upgrade 500s),
+  fixed (WAL/NORMAL/busy_timeout, BEGIN IMMEDIATE, one-query +
+  scoped introspection, single-flight coalesced scoped registry
+  refresh, bounded create gate with typed 429, duplicate/meta-only
+  readback correctness), post-fix stress replicated: zero errors to
+  512 creators (was 100% at 64), seeding 4.3→48.4/s. Report:
+  docs/ROUND5-COLLECTIONS-REPORT-2026-12-19.md; pre-registration
+  183a6ae. Round-three 577rps anomaly was a harness arm-name bug
+  (/server/info, not /collections).
+- Next: Leo eyeball on synchronous=NORMAL durability tradeoff +
+  429-shed divergence from fork; full `cargo xtask ci` at merge time;
+  mixed-arm starvation at thousands of collections named, unfixed.
+- Risks: scoped refresh sqlite-only (full-rebuild fallback elsewhere);
+  recovery criterion failed as defined (state growth vs fresh
+  baseline), behaviour recovered — see report.
+
+## Session scaffold dispositions (2026-12-19, branch scaffold/dispositions-2026-12-19)
+
+**done**
+- Toolkit-index scaffold audit dispositioned cache/store/agents on top of
+  ops:bridge D (`bac809d`, which already integrates M2/M3): cache was
+  **already built** in the sibling milestones work (`SealedTier`, M2 slice
+  2026-12-18) — not duplicated here; six daf-six physical tiers remain the
+  recorded closure in crates/cache module docs.
+- store: `PlaceholderDataAccess` kept as the **fail-closed valve** (a
+  minimal-real store without the in-store permission gate would break the
+  DataAccess invariant); `CasRepository` trait-only scaffold closed with
+  `UnavailableCasRepository` valve + test — a digest-trusting in-memory CAS
+  would be poisonable, real CAS must verify digest == hash(bytes) first.
+- agents: `NoopAgent` kept as the **fail-closed valve** (provider/model/
+  credential choice is Leo's M4 decision; a fabricating fake agent would be
+  fail-open for ext-host `directus:ai` callers). Rationale recorded in both
+  crates' module docs.
+
+**next**
+- Platform wave: gated DataAccess + digest-verifying CAS + rig provider
+  binding replace the valves; delete valves in the same commits.
+
+**risks**
+- Valves are honest but the surfaces remain unimplemented; nothing here
+  claims data access, CAS, or AI capability exists.
+
+## Session fail-open sweep (2026-12-19, branch failopen/directus-2026-12-19)
+
+**done**
+- Base: round5 tip `70a29a8` (contains ops:bridge D `bac809d`, unhappy
+  `24f972b`, collections fix) plus cherry-picked scaffold dispositions
+  `e0da9a7` as `bff0c31`. Local only; nothing pushed/merged/published,
+  bundles not regenerated.
+- High: SQLite JSON-text permission filters were dropped in merge
+  (row restrictions silently lost) — parsed or refused loud; non-object
+  permission/`_or` filters and malformed `_between`/`_json` refuse
+  instead of matching-all/dropping. Empty-SECRET JWT primitive now
+  refuses (session-cookie refresh path called it directly). Create
+  validation filters fetched-then-discarded are now enforced, unknown
+  shapes valve-refuse. Hermetic batteries `auth_login`,
+  `shadow_selftest`, `engine_fixture` ungated from `loom-tests` so the
+  normal test slot executes them.
+- Medium/low: `ip_access` type confusion admits nobody; malformed
+  `auth_login_attempts` refuses; Argon2 PHC work factors capped; MCP
+  unknown action spellings refuse before DataAccess; bridge unknown
+  option fields refuse (docs/test already claimed this); zero-policy
+  mail limiters reject; MCP tracked-IP map hard-capped; invalid
+  duration/PORT config refuses boot; pre-epoch clock reads as expired;
+  rollback errors logged; pagination offset saturates.
+- `synchronous=NORMAL` deliberately NOT changed — Leo's named
+  durability tradeoff stands (process-crash durable; OS crash/power
+  loss may roll back last commits).
+
+**next**
+- Typed closures needing Leo/product calls: presets unported;
+  session/refresh cookie `Secure` flag + CORS/security-header layer
+  absent; URL-scope normalization/redirect re-assertion when a
+  transport binds; stateless JWT identity recheck posture;
+  collections-create gate permit-before-admin-check ordering;
+  env-gated dialect replay/cross-boot batteries need external
+  services to execute.
+
+**risks**
+- Validation-filter enforcement is a deliberate fail-closed divergence:
+  unsupported validation shapes now refuse creates (valve) instead of
+  passing silently. Scoped test evidence only; full `cargo xtask ci`
+  not run in this session.
+
+## Session round six lane A (2026-12-19, branch harden6/state-growth-2026-12-19)
+
+**done**
+- State-growth/DDL/WAL lane finished from the preserved diff of a worker
+  that errored on restart drain; fresh same-session pre/post measurement
+  plus replication pair (fresh scan-target fixtures, loopback 8063,
+  debug). Mechanism: sqlite schema-cookie reparse O(tables) per pooled
+  connection per DDL (~140–490 ms at ~6,000 collections vs 0.09 ms
+  warm), multiplied by per-read/write pool checkouts in create, three
+  concurrent registry-refresh checkouts, and a 10-connection pool. WAL
+  refuted as a mechanism (bounded ~4.4 MB, checkpoint reclaims).
+- Fix: single create on one transaction scope (pool scope deleted),
+  registry refresh slices pinned to one deferred read-scope connection
+  (`Db::begin_read_scope`), sqlite pool 10→4, create gate 8→4.
+  `synchronous=NORMAL` untouched. Report:
+  `docs/ROUND6-STATE-GROWTH-REPORT-2026-12-19.md` (criteria vs outcome,
+  both pairs, contention named).
+- Outcome: zero errors all arms/runs; create p95 at ~6,000 0.33×/0.37×
+  pre-fix; mixed reader rps 4.0×/2.75× (reader p95 ratio 0.51×/0.52×,
+  just misses the 0.5 arm — pass is via the rps arm, named).
+- Provenance: owning layers are local (`crates/db|schema|api`); no
+  daf-*/thesix wiring in the touched path — upstream closure recorded,
+  no upstream worktree touched.
+
+**next**
+- Residual create cost ~0.8–1.3 s p50 at ~6,000 collections and creator
+  429 shed: dedicated writer/refresh connection is Leo's design call,
+  measured against the round-six curve if wanted.
+- `directus_fields.collection` index: add only with a measured need
+  (real field-heavy schemas unmeasured).
+- `GET /collections/<name>` 404 in fixture (pre-existing): parity
+  question outside this lane.
+
+**risks**
+- Scoped test evidence only (touched crates + apply-path tests);
+  full `cargo xtask ci` not run in this session, remains merge gate.
+- Measurement under parallel-lane contention (loadavg to 10.9);
+  replication pair reported, absolute numbers are debug-build floor.
+
+## 2026-12-19 — round six lane C: mixed readers/writers (harden6/mixed-load-2026-12-19)
+
+**done**
+- Pre-registered fairness criteria (`a662ddc`) before measurement;
+  mixed ramps (reader/creator/item-writer), arm isolation, state axis.
+- Diagnosis: shed-and-retry auth churn, not DDL/pool/permits (pool
+  10→32 and permits 8→2 measured, reverted). Fix in
+  `crates/api/src/collections.rs`: create-gate queue 1 s → 5 s
+  (bounded, typed 429 past bound; latency tradeoff named) and
+  admin/shape validation before queueing (closes the fail-open
+  sweep's permit-before-admin-check item; arrays admin-only
+  pre-check to preserve batch error precedence).
+- Report: `docs/ROUND6-MIXED-LOAD-REPORT-2026-12-19.md`. Headline
+  64+64 replicated: creator ratio 0.29–0.49 → 0.60–0.65, shed
+  276 → 5–7, reader ratios pass; creator 256/serial 0.41 → 0.95.
+- Provenance: hot path is local crates only; theDAF/theSix not wired
+  into api/db/schema/query/auth path — gap closure stated in report.
+
+**next**
+- Item-writer starvation of readers at 128+128 (no data-plane gate;
+  levers are product/fork-parity calls — see report closures).
+- Seed500 state axis re-measure post-fix; release-profile numbers.
+
+**risks**
+- Machine heavily shared during measurement; verdicts are
+  same-session ratios, absolute rps not comparable to round five.
+- Scoped test evidence only; full `cargo xtask ci` not run.
+
+## 2026-12-19 — hardening round 6 lane B (auth surfaces)
+
+**done**
+- Branch `harden6/auth-surfaces-2026-12-19` from `18560c8`;
+  pre-registration `77ffd84` committed before testing; full record
+  `docs/HARDEN6B-REPORT-2026-12-19.md`.
+- Refresh rotation is CAS-proved in one transaction (concurrent
+  reuse / logout race minted phantom tokens); JWT user recheck per
+  request (suspended/deleted/demoted); permission revocation
+  re-proved at fetch; MCP limiter layer order fixed (was auth-first);
+  duplicate token/mode/cookie ambiguity refuses; bridge recipient
+  grammar strict; mapped-IPv6 ip_access; cookie Secure env knobs +
+  baseline security headers, CORS deny-by-absence.
+- All findings local directus-rs root; no theDAF/theSix patch, no
+  inheritance claim (daf-resilience bucket held under local mutex;
+  theSix cache not wired into permission path — re-run S2 when it is).
+
+**next**
+- Leo calls: cookie Secure default under https PUBLIC_URL; HSTS/CORS
+  allowlist with TLS rung; JWT recheck vs fork parity cost.
+- Full `cargo xtask ci` still owed at merge time (scoped evidence
+  only this lane; api verified API-only features, not console).
+
+**risks**
+- JWT recheck diverges from fork (claims trusted there); one extra
+  user-row query per user-claim JWT request.
+- Mail display names containing commas now refuse at the bridge.
+
+## Session fail-open sweep round two (2026-12-19, same branch)
+
+**done**
+- Resumed the previous worker's uncommitted round-two diff (5 files),
+  assessed it, kept it, and completed it; nothing discarded blindly.
+- High: null/empty-family permission filters inverted instead of
+  dropping — `_nnull:true`/`_nempty:true` (the natural JSON shape) and
+  every `false` variant previously lowered to NO condition
+  (unrestricted). Empty `_or`/`_and` groups, empty field conditions,
+  mixed operator/relation objects, and empty/non-object/multi-operator
+  `_json` conditions refuse or render fully instead of dropping.
+  Sibling relation-path keys no longer accumulate each other's segments.
+- High: search allowlist and relation read no longer treat a
+  null/empty `fields` cell as a wildcard — `None` grants no fields,
+  only explicit `*` is unrestricted, matching
+  `validate_path_permissions`.
+- Validation: `_submitted:false` still requires (fork Joi), `_empty`
+  is `""`-only, `_nempty` refuses absent/null/empty, a valve branch
+  inside `_or` refuses instead of being outvoted, empty `_and` valves.
+- Interaction fixes: text filter cells spelling `null`/empty mean "no
+  filter" (round one refused every read/create for such rows); MCP
+  tracked-IP eviction is batched (oldest eighth) instead of an
+  O(cap) scan per new IP under address rotation.
+- `synchronous=NORMAL` unchanged (Leo's decision).
+
+**next**
+- Same typed closures as round one; fork-parity check owed on the
+  relation-read `fields=None` tightening if a fixture ever seeds it.
+
+**risks**
+- Several refusals are deliberate fail-closed divergences from the
+  fork (empty logical groups, empty `_json` `_in`/`_nin`): stored
+  restrictions that spell nothing now refuse loud instead of widening.
+
+## Session merge reconciliation (2026-12-19, branch merge/final-2026-12-19)
+
+**done**
+- All local lines merged into one tip for a single push (local only,
+  nothing pushed/published): harden6 A state-growth `33467c6`, B auth
+  `61bc49f`, C mixed-load `3756213`, scaffold `e0da9a7` (content already
+  present as cherry-pick `bff0c31`; ancestry merge, single copy),
+  fail-open round two `b58509f`, poc/mitred-watch `452f164` (seed
+  `be2f0c6` + fix, net-zero vs `18560c8`; harden6b ip.rs kept).
+  Everything else (finish, outstanding/*, round5, unhappy, main) was
+  already contained in the harden6 lines.
+- Collections gate reconciled semantically: permits 4 (A, aligned with
+  sqlite pool 4) + queue wait 5 s (C) + validate-before-gate (C) +
+  one transaction scope (A). `synchronous=NORMAL` unchanged; cookie
+  Secure env knobs default off, HSTS deliberately absent (B); no
+  item-writer admission gate (C closure stands).
+- Merge-interaction fixes: dead `admin()` helper in ungated
+  engine_fixture removed; round-two null-filter fixture seeds the
+  access linkage harden6b revalidation requires; bridge refusal
+  assertion follows round-two "not declared" wording; harden6a
+  private intra-doc links in schema meta dropped.
+- Gate evidence (scoped, labelled): fmt-check pass; clippy
+  core/permissions/query/mcp/ext-host/api --all-targets -D warnings
+  pass (workspace clippy passed earlier at `8ee2167` after the
+  dead-code fix); every workspace package tested individually,
+  803 passed / 0 failed / 2 ignored in aggregate (per-package
+  `cargo test -p`, not one `cargo test --workspace` run — disk quota
+  on this host killed workspace linking; sibling warm target dir
+  used); doc, deny --disable-fetch, loom (2+1+1), contract 10/10,
+  lint-rayon, policy pass. Full nine-step `cargo xtask ci` in one
+  run NOT completed (quota + runtime restarts); slots verified
+  individually as above.
+
+**next**
+- Leo: push merge/final-2026-12-19 as the single line; run full
+  `cargo xtask ci` on a host with disk headroom (deny with fetch).
+- Leo calls carried: cookie Secure default under https, HSTS/CORS
+  with TLS rung, item-writer gate vs fork parity, dedicated
+  writer/refresh connection, synchronous=NORMAL durability.
+
+**risks**
+- Per-package test aggregate is not a workspace-slot run; feature
+  unification differences could hide a failure the full gate catches.
+- This worktree's own target/ artifacts were damaged by quota-driven
+  stripping (rlib/rmeta); source untouched, sibling target used.
+
+## 2026-12-25 — Leo repo decisions applied (fix/name-empty-validation-2026-12-25)
+
+**done**
+- Collections: name >63 bytes refuses typed INVALID_PAYLOAD
+  (Postgres identifier floor; fork has no check — recorded
+  divergence); empty-array batch refuses typed (admin 400,
+  non-admin/anon 403) before gate/transaction/invalidate;
+  `invalidate_created(&[])` is a no-op, never a full rebuild.
+  Regression `post_collections_huge_name_and_empty_array_refuse_without_rebuild`
+  failed before (500-char name → 200), passes after; generation
+  unchanged on refusals.
+- SQLite `synchronous=FULL` default (Leo: accept slower writes);
+  NORMAL only via `DIRECTUS_RS_SQLITE_SYNCHRONOUS=NORMAL` opt-in,
+  tradeoff documented at `sqlite_synchronous_from_env`; unknown
+  values refuse boot.
+- Cookie Secure/HSTS/CORS: only behind TLS proxy —
+  `TRUSTED_PROXIES` explicit peer IPs, forwarded-proto believed
+  only from them (spoofed headers ignored, tested); HSTS +
+  forced Secure cookie when TLS-terminated; `CORS_ORIGIN`
+  exact-origin allowlist (`*` refused at boot), deny-by-absence
+  otherwise; plain-HTTP local dev unchanged.
+- Bounded item-writer gate (not fork parity): 2 permits, 2 s
+  in-process queue, typed 429 shedding; admission after
+  authz/validation so readers keep pool headroom.
+- JWT identity recheck cache: reads ≤5 s TTL, mutations/admin
+  bypass + refresh, fresh refusal evicts, policy/logout
+  mutations invalidate; revocation immediate for writes,
+  ≤5 s for reads (documented at `IDENTITY_CACHE_TTL`).
+
+**next**
+- Leo: merge/push decision; collections ramp re-measure under
+  FULL recorded in the lane report; full `cargo xtask ci` on a
+  host with headroom.
+
+**risks**
+- FULL slows write commits (accepted); name bound diverges from
+  fork for >63-byte names (fail-closed, intentional).
+
+## 2026-12-25 lane C unhappy-path / fail-open (local branch, not pushed)
+
+**done**
+- Proxy drift fail-closed: `TRUSTED_PROXIES` configured ⇒ Secure/HSTS
+  posture asserted even on peer/proto mismatch (drift breaks cookie
+  loudly, never issues it insecure); local-dev plain HTTP unchanged
+  when no trusted proxies configured.
+- Disk-full typed: `DbError::StorageFull` (SQLite 13, PG 53100,
+  MySQL 1021/1114, ENOSPC text incl. string-wrapped paths);
+  write-path translation surfaces 503, not generic 500.
+- Identity cache bounded at 4096 entries, expired swept on insert,
+  insert skipped when full of live entries (fresh recheck).
+- Regression failing-before recorded for disk-full translation;
+  scoped gates in lane report. Full `cargo xtask ci` still owed.
+
+**next**
+- Leo: merge decision on this branch atop `7bc00fa`; multi-instance
+  coherence and PG/Helix retest remain closures (lane report C4/C6).
+
+**risks**
+- Posture assertion changes behaviour for deployments that set
+  `TRUSTED_PROXIES` but also serve plain-HTTP clients directly:
+  their cookies now carry Secure and will not ride plain HTTP
+  (intended fail-closed).
+
+## 2026-12-25 schema + identity read rungs (local branch, not pushed)
+
+**done**
+- Campaign fixes `9ef0a6f` base + read rungs in
+  `crates/api/src/reads.rs`, wired in server router; privilege
+  matrix admin/app/plain/anon per Node 11.17.4 oracle.
+- Differential 80 cells status 80/80 body 72/80 normalized
+  (SQLite); PG 16.16 reads 12/12 admin 200, `::text` cast fix.
+- Scoped gates: reads tests 2/2 crate-lib no-default-features,
+  clippy `-D warnings` clean same scope, fmt clean. Full
+  `cargo xtask ci` owed.
+
+**next**
+- Leo: merge decision; system-data synthesis (relations/fields/
+  collections meta) is the body-parity gap; PG login uuid cast.
+
+**risks**
+- App-access subsets hardcode the 12 app collections + 20 system
+  permissions from oracle capture; fork upgrades need re-capture.
+
+## 2026-12-25 migration-gap fixes (local branch, not pushed)
+
+**done**
+- C1: aggregate count(*) anchored in the field map — anonymous/ungranted
+  aggregates 403 like plain reads; authorised/admin counts unchanged.
+- G1: session/activity uuid casts on Postgres; `oauth_client` probed
+  from the catalog so upstream schemas (no such column) refresh/logout
+  cleanly while fork schemas keep the oauth guard.
+- G4: `POST /policies` generates the uuid pk when absent; meta-row
+  inserts cast uuid/jsonb/timestamp binds on PG so a dangling-policy
+  permission create is typed 400 INVALID_FOREIGN_KEY, not 500.
+- Regressions in `crates/api/tests/migration_gaps_2026_12_25.rs`
+  (hermetic sqlite + gated real-Postgres upstream-schema battery),
+  failing-before recorded in the lane report. Scoped gates only;
+  full `cargo xtask ci` still owed. Pre-existing stale grc2
+  empty-array expectation (expects 200, intentional 400 since
+  `7bc00fa`) left untouched.
+
+**next**
+- Leo: merge decision; full gate + differential re-run on PG.
+
+**risks**
+- oauth_client probe is per-call (one catalog query on
+  refresh/logout/session-verify); no cache by design.
+
+## 2026-12-25 item update/delete rung (local branch, not pushed)
+
+**done**
+- Reconciled schema/identity `533de70` + migration fixes `657d9e3`
+  (merge `dc9cc23`, docs conflict only).
+- PATCH/DELETE one + batch (array, keys+data, query-body) wired in
+  binary; update/delete gate actions, row-filter visibility,
+  merged-row validation, read-back field masking (write-only 204),
+  admin missing-row silent 204, batch atomic precheck, bounded
+  item-writer gate.
+- Differential vs Node 11.17.4: status 22/22, body 22/22 normalized
+  (SQLite loopback). PG 16.16 proof: write matrix on Node-seeded DB.
+- Scoped gates: integration 3/3, api lib 38/38 crate-lib
+  no-default-features, clippy clean api+query all-targets same
+  scope, fmt clean. Full `cargo xtask ci` owed.
+
+**next**
+- Leo: merge decision; management surfaces lane coordination
+  (server.rs route table shared); full gate.
+
+**risks**
+- Relational/nested payload writes, presets, activity/revisions
+  side effects not yet parity; ledgered in pack README.
+
+## 2026-12-25 files/assets rung (local branch, not pushed)
+
+**done**
+- Reconciled management `a0e722b` + item update/delete `ff9b917`.
+- Multipart upload/replace, files CRUD bytes, assets serve +
+  width/height/fit/format/quality transforms (image =0.25.6 exact
+  pin), traversal/spoof/size fail-closed, SVG attachment+nosniff.
+- Differential Node 11.17.4: status 18/20, body 15/20 normalized;
+  diffs intentional (spoof refusal, bounded transform) / encoder
+  bytes / copied-DB script artifact. PG 16.16 upload/assets proof.
+
+**next**
+- Leo: merge decision; full gate; GraphQL/Studio rungs.
+
+**risks**
+- Custom permission rows for non-admin file writes not honoured
+  (admin/app only); tiff/avif transform valve; no tus resumable.
+
+## 2026-12-25 THC-01..04 static fix (local branch, not pushed)
+
+**done** Owner/row scoping + admin-only GraphQL/flows/operations/
+revisions/dashboards reads, secret masking, file ownership.
+**next** Full gate uncontended; permission-gate GraphQL rung.
+**risks** App shared-file/custom-permission reads refused
+fail-closed until permission rows honoured on these surfaces.
+
+## 2026-12-25 defensive auth rung (local branch, not pushed)
+
+**done** Base THC-01..04 `7b011cf` + injection/auth `4b4b682`
+merged (management.rs THC superset kept, FK allowlist taken).
+enforce_tfa honoured login/refresh/verify + real TOTP verify
+(replay refusal); per-(ip,account)+per-ip login throttle before
+Argon2, bounded Argon2 concurrency, no account suspension;
+password/email change current-password proof + session/JWT/static
+revocation; share-session recheck every request, share never
+admin/app; identity-cache invalidation widened; weak SECRET boot
+refusal; static tokens SHA-256 at rest (legacy plaintext
+migration-compat upgrade, labelled).
+**next** Scoped unit gates labelled in pack README; full
+`cargo xtask ci` owed uncontended; Leo merge decision.
+**risks** Revocation/TOTP-replay/throttle registries in-process
+only (restart/multi-instance); TFA enrolment surface absent
+(enforced+unenrolled refuses); refresh tokens rest verbatim.
+## 2026-12-25 GraphQL permission-aware rung (local branch, not pushed)
+
+**done** Base `7b011cf` + injection `4b4b682` cherry-pick
+(`cab9507`, conflict union kept stricter admin-only reads);
+permission-row/field/row-filter GraphQL, app-access scoped
+fallback, selection/filter/sort/limit honoured, unknown
+fields/args/operators refuse, token/password masked always.
+Corpus jsonl in reports/. Static/unit scope labelled in report.
+**next** Leo merge decision; live/oracle differential; full gate.
+**risks** No nested selections/fragments/directives/mutations/
+anon GraphQL; in-process row gating, no SQL pushdown.

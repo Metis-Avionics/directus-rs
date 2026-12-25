@@ -113,7 +113,7 @@ name = "harness test battery"
 guarantee = "The harness itself obeys the testing-discipline mandate: proptest at the normalizer/differ trust boundaries, negative-case suite for malformed fixtures/servers/bodies, machine-checked contract against living.toml, cfg-gated loom, soak loop."
 owner = "directus_rs/xtest/tests"
 spec = "tests/property.rs (proptest), tests/negative.rs, tests/contract.rs (include_str! living.toml), tests/loom.rs (loom-tests feature), tests/soak.rs"
-enforcement = "cargo xtask ci (loom-compile + property + negative + contract all in the default gate path)"
+enforcement = "cargo xtask ci (loom execution + property + negative + contract all in the default gate path)"
 status = "enforced"
 evidence = "crates/xtest/tests"
 
@@ -317,8 +317,8 @@ secs_default = 10
 
 # [contract.xtask] — the xtask gates themselves (cross-checked by tests/contract.rs)
 [contract.xtask]
-required_gates = ["fmt-check", "clippy", "test", "doc", "deny", "loom-compile", "contract", "lint-rayon", "policy"]
-loom_default = "compile-only (full model run behind ci --loom)"
+required_gates = ["fmt-check", "clippy", "test", "doc", "deny", "loom", "contract", "lint-rayon", "policy"]
+loom_default = "executed in gate slot 6 (xtest + ext-host + flows models run on every cargo xtask ci; --loom is a compatibility no-op) since 2026-12-19 unhappy-path audit"
 # doc gate (slot 4): RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features,
 # injected by the runner itself (DOC_RUSTDOCFLAGS) so no lane can weaken it.
 doc_default = "strict rustdoc, warnings are errors, all features — the docs.rs posture"
@@ -362,7 +362,7 @@ bypass = "git commit --no-verify / git push --no-verify — emergencies only; by
 [[frameworks]]
 id = "program-testing-discipline"
 controls = [
-  { id = "loom-compile-gate", map = "loom adversarial scheduling (cfg-gated)", status = "enforced", evidence = "crates/xtest/tests/loom.rs" },
+  { id = "loom-execution-gate", map = "loom adversarial scheduling (cfg-gated, executed in gate slot 6)", status = "enforced", evidence = "crates/xtest/tests/loom.rs + crates/ext-host/src/loom_model.rs + crates/flows/src/loom_model.rs via xtask LOOM_MODELS" },
   { id = "proptest-trust-boundaries", map = "proptest at the normalizer/differ boundary", status = "enforced", evidence = "crates/xtest/tests/property.rs" },
   { id = "negative-case-suites", map = "malformed fixtures / missing server / bad tokens → typed errors", status = "enforced", evidence = "crates/xtest/tests/negative.rs" },
   { id = "soak-testing", map = "duration-bounded capture+diff drift loop", status = "enforced", evidence = "crates/xtest/src/soak.rs" },
@@ -457,7 +457,7 @@ tools = [
   { id = "sqlmap", engine = "pip sqlmap==1.10.12", scan_kinds = ["active"], when = "weekly cron + dispatch ONLY — never on PR", fail_policy = "strict: confirmed injections normalize at severity high (--fail-on high); hard 10-minute timeout budget on the whole run", flags = "--batch --level=2 --risk=2 --timeout=15 --threads=4", endpoints = "derived from the scan-target endpoint manifest (crates/xtest/fixtures registry)" },
 ]
 target = "cargo xtask scan-target: directus_api on 127.0.0.1:8057 against a THROWAWAY fixture-seeded sqlite (selftest fixture APIs, never network mutation); cleanup (child kill + tmpdir removal) on every exit path; the 8055/8060 program instances and shared persistence are never in scope"
-auth = "known-fixture-token path (honest, recorded in .zap/README.md): the api has no login route yet (M4 seam), so scan-target mints the fork-shaped session JWT from the committed fixture SECRET per boot and publishes it in target/scan-target.state.json; no token material lives in any workflow/variable/cache"
+auth = "real-login path (2026-12-18, recorded in .zap/README.md + docs/SECURITY_SCANNING.md §3): scan-target seeds the login-path extension, generates the admin scan persona password per boot (argon2 hash only), boots the api with a per-boot random SECRET, POST /auth/login over loopback + authenticated probe (fail-closed), publishes token/refresh_token/auth_mode=login in target/scan-target.state.json (token null while login-pending — consumers poll), scan-boot ACCESS_TOKEN_TTL = hold+900s, logout at teardown; no credential material lives in any workflow/variable/cache; the known-fixture-token path is retired"
 ontology = "every finding is normalized to mitred.findings/v1 (.scanning/findings-schema.json) whose x-mitred-mapping defines per-tool CWE/CAPEC/ATT&CK extraction (nuclei template metadata is the authoritative corpus; ZAP carries CWE only; sqlmap floors confirmed SQLi at high by policy) and whose x-mitred-ontology states the TESTED_BY/EXPLOITS edge promises — the contract only; mitred-scanners/mitred-ingest define their graph side later and must reject any other schema version"
 pins_cadence = "nuclei-templates commit pin: reviewed monthly bump (determinism over freshness — a stale pin narrows TESTED_BY evidence, it does not silently rot); nuclei engine: bump with corpus format changes, sha256 recomputed in the same commit; ZAP digest bump = ZAP release + rules-file re-audit; sqlmap/actions opportunistically — every pin change lands in [scanning] + the workflow in ONE commit"
 
