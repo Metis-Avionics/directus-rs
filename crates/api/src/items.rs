@@ -15,13 +15,14 @@
 
 use crate::ladder::{aggregate_crash_bytes, resolve_valve};
 use crate::state::AppState;
+use crate::translate::translate_db_error;
 use axum::Json;
 use axum::extract::{FromRequestParts, Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use directus_core::envelope::ErrorEnvelope;
-use directus_core::error::DirectusError;
+use directus_core::error::{DirectusError, FailedValidationExt};
 use directus_permissions::Accountability;
 use directus_permissions::field_map::{
     AggregateInput, AggregateValue as GateAggregateValue, FieldMapQuery, RelationResolver,
@@ -40,6 +41,41 @@ use std::collections::{BTreeMap, BTreeSet};
 /// services/items.ts:123).
 const READ_ACTION: &str = "read";
 const CREATE_ACTION: &str = "create";
+const UPDATE_ACTION: &str = "update";
+const DELETE_ACTION: &str = "delete";
+
+/// Bounded item-writer gate (Leo decision 2026-12-25: bounded gate
+/// with typed shedding, explicitly NOT fork parity). Item writes
+/// serialize on the sqlite single-writer lock; unbounded admission
+/// lets writer bursts hold pool connections (pool = 4) and starve
+/// readers. Two permits leave half the pool for reads; writers queue
+/// briefly in-process (no connection held), then shed with the typed
+/// `HitRateLimitError` 429 the client can retry.
+const ITEM_WRITER_PERMITS: usize = 2;
+const ITEM_WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn item_writer_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(ITEM_WRITER_PERMITS)))
+}
+
+async fn acquire_item_writer() -> Result<tokio::sync::OwnedSemaphorePermit, DirectusError> {
+    match tokio::time::timeout(ITEM_WRITER_WAIT, item_writer_gate().clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => {
+            let reset = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_default()
+                + ITEM_WRITER_WAIT.as_millis() as i64;
+            Err(DirectusError::hit_rate_limit(
+                ITEM_WRITER_PERMITS as u32,
+                reset,
+            ))
+        }
+    }
+}
 
 /// The 400-500 response body for an exception: status + the same envelope the
 /// fork's error handler writes.
@@ -170,9 +206,9 @@ async fn handle_read_many(
     let items = if aggregate_present || group_present {
         engine.read_by_query(collection, &query).await?
     } else {
-        // deep sub-parameters ride the parsed selection (fork: get-deep-query
-        // → nested nodes; deep _filter participates in child reads — non-admin
-        // deep filter gating is part of the M4 policy work).
+        // Deep sub-parameters ride the parsed selection AND the field gate
+        // (dogfood 2026-12-18: deep _filter/_sort/_fields over an ungranted
+        // child field refused, not an oracle over the child row).
         let selection = directus_query::parse_selection(&registry_schema, collection, &query)?;
         let Some(selection) = selection else {
             return Err(DirectusError::InvalidQuery {
@@ -330,7 +366,7 @@ async fn handle_create_one(
     };
 
     let gate_query = create_gate_query(payload);
-    run_gate(
+    let gate_outcome = run_gate(
         state,
         &registry_schema,
         collection,
@@ -339,6 +375,24 @@ async fn handle_create_one(
         &gate_query,
     )
     .await?;
+
+    // Validation-filter enforcement (2026-12-19 fail-open sweep): the
+    // create rows' `validation` filters were fetched and then DISCARDED,
+    // so a row restricted to e.g. name='ada' accepted any payload. Every
+    // non-empty validation filter must now hold for the payload; a
+    // malformed or unsupported filter refuses loud (valve), never passes
+    // silently. Admin flows carry no rows (fork: admins bypass).
+    for row in &gate_outcome.rows {
+        if let Some(validation) = &row.validation
+            && !validation.is_null()
+        {
+            enforce_validation_filter(validation, payload)?;
+        }
+    }
+
+    // Writer admission AFTER authz + validation (unauthorized or
+    // invalid writes never occupy the queue), before the DB write.
+    let _writer_permit = acquire_item_writer().await?;
 
     let engine = directus_query::engine::Engine {
         db: &state.db,
@@ -352,6 +406,911 @@ async fn handle_create_one(
     payload_map.insert("data".to_owned(), node);
 
     Ok((StatusCode::OK, Json(payload_map)).into_response())
+}
+
+/// Row-level write check: the target row must be visible under the
+/// write action's permission-row filters (fork updateOne/deleteOne
+/// fetch the row through the permission filter; invisible = plain
+/// Forbidden, same privacy bytes as a missing row). Admin rows are
+/// empty, so this degrades to an existence check.
+async fn assert_write_row_visible(
+    state: &AppState,
+    registry_schema: &directus_schema::RegistrySchema,
+    collection: &str,
+    key: &str,
+    gate_rows: Vec<directus_permissions::policy::PermissionRow>,
+) -> Result<Value, DirectusError> {
+    let engine = directus_query::engine::Engine {
+        db: &state.db,
+        schema: registry_schema,
+        gate_rows,
+    };
+    engine
+        .read_one(collection, key, &ItemsQuery::default())
+        .await
+}
+
+fn key_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// Read-back permission + field masking: oracle PATCH success is
+/// 200 {data} only when the caller can read the collection, and the
+/// row is masked to read-granted fields; write-only principals get
+/// 204 (write applied, nothing returned). `None` = no read access;
+/// `Some(None)` = all fields (admin / wildcard); `Some(Some(set))`
+/// = mask to set.
+async fn read_back_fields(
+    state: &AppState,
+    registry_schema: &directus_schema::RegistrySchema,
+    collection: &str,
+    accountability: &Accountability,
+) -> Option<Option<std::collections::BTreeSet<String>>> {
+    if accountability.admin {
+        return Some(None);
+    }
+    let query = ItemsQuery {
+        fields: Some(Vec::new()),
+        ..Default::default()
+    };
+    let outcome = run_gate(
+        state,
+        registry_schema,
+        collection,
+        accountability,
+        READ_ACTION,
+        &query,
+    )
+    .await
+    .ok()?;
+    let mut allowed = std::collections::BTreeSet::new();
+    for row in &outcome.rows {
+        if let Some(fields) = &row.fields {
+            for field in fields {
+                if field == "*" {
+                    return Some(None);
+                }
+                allowed.insert(field.clone());
+            }
+        }
+    }
+    if allowed.is_empty() {
+        None
+    } else {
+        Some(Some(allowed))
+    }
+}
+
+fn mask_read_back(node: Value, fields: &Option<std::collections::BTreeSet<String>>) -> Value {
+    let (Some(allowed), Value::Object(map)) = (fields, &node) else {
+        return node;
+    };
+    Value::Object(
+        map.iter()
+            .filter(|(key, _)| allowed.contains(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+/// Resolve `{query: {filter: {...}}}` batch form to keys, through the
+/// write action's permission-row filters (oracle query-body form).
+async fn resolve_query_keys(
+    state: &AppState,
+    registry_schema: &directus_schema::RegistrySchema,
+    collection: &str,
+    query_value: &Value,
+    action: &str,
+    accountability: &Accountability,
+) -> Result<Vec<String>, DirectusError> {
+    let filter = query_value
+        .get("filter")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let primary = registry_schema
+        .collection(collection)
+        .map(|meta| meta.primary.clone())
+        .unwrap_or_else(|| "id".to_owned());
+    let query = ItemsQuery {
+        fields: Some(vec![primary.clone()]),
+        filter: Some(filter),
+        limit: Some(-1),
+        ..Default::default()
+    };
+    let gate_query = ItemsQuery {
+        fields: Some(Vec::new()),
+        filter: query.filter.clone(),
+        ..Default::default()
+    };
+    let gate_outcome = run_gate(
+        state,
+        registry_schema,
+        collection,
+        accountability,
+        action,
+        &gate_query,
+    )
+    .await
+    .unwrap_or_default();
+    let engine = directus_query::engine::Engine {
+        db: &state.db,
+        schema: registry_schema,
+        gate_rows: gate_outcome.rows,
+    };
+    let rows = engine.read_by_query(collection, &query).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.get(&primary).and_then(key_to_string))
+        .collect())
+}
+
+/// Shared update core for one/batch: gate (fields = payload keys),
+/// validation filters, row visibility, then statements composed by
+/// the caller into one transaction.
+async fn prepare_update(
+    state: &AppState,
+    registry_schema: &directus_schema::RegistrySchema,
+    collection: &str,
+    key: &str,
+    payload: &Map<String, Value>,
+    accountability: &Accountability,
+) -> Result<Option<directus_db::Sql>, DirectusError> {
+    // Oracle: admin unknown fields are dropped silently (200, row
+    // unchanged for unknown-only); non-admin unknown/ungranted fields
+    // 403 at the gate. Strip unknown+alias keys for admin pre-gate.
+    let payload_owned;
+    let payload = if accountability.admin {
+        let meta = registry_schema.collection(collection);
+        payload_owned = payload
+            .iter()
+            .filter(|(field, _)| {
+                meta.and_then(|meta| meta.fields.get(*field))
+                    .is_some_and(|column| !column.alias)
+            })
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect::<Map<String, Value>>();
+        &payload_owned
+    } else {
+        payload
+    };
+    let gate_query = create_gate_query(payload);
+    let gate_outcome = run_gate(
+        state,
+        registry_schema,
+        collection,
+        accountability,
+        UPDATE_ACTION,
+        &gate_query,
+    )
+    .await?;
+
+    // Oracle: admin PATCH of a missing row is a silent 204 no-op;
+    // non-admin missing/filtered is 403 (existence not leaked).
+    let existing = match assert_write_row_visible(
+        state,
+        registry_schema,
+        collection,
+        key,
+        gate_outcome.rows.clone(),
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(_) if accountability.admin => return Ok(None),
+        Err(_) => {
+            let fields = payload
+                .keys()
+                .filter(|field| {
+                    registry_schema
+                        .collection(collection)
+                        .is_none_or(|meta| **field != meta.primary)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(DirectusError::Forbidden {
+                reason: Some(format!(
+                    "You don't have permissions to perform \"update\" for the field(s) \"{fields}\" in collection \"{collection}\" or it does not exist."
+                )),
+            });
+        }
+    };
+
+    // Validation evaluates the merged row (partial PATCH: absent
+    // fields keep stored values; oracle title-only PATCH passes a
+    // views validation).
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    for (field, value) in payload {
+        merged.insert(field.clone(), value.clone());
+    }
+    for row in &gate_outcome.rows {
+        if let Some(validation) = &row.validation
+            && !validation.is_null()
+        {
+            enforce_validation_filter(validation, &merged)?;
+        }
+    }
+
+    // Empty / pk-only payload: oracle 200/204 unchanged, no write.
+    let primary = registry_schema
+        .collection(collection)
+        .map(|meta| meta.primary.clone())
+        .unwrap_or_else(|| "id".to_owned());
+    if payload.keys().all(|field| field == &primary) {
+        return Ok(None);
+    }
+
+    let engine = directus_query::engine::Engine {
+        db: &state.db,
+        schema: registry_schema,
+        gate_rows: Vec::new(),
+    };
+    engine.update_statement(collection, key, payload).map(Some)
+}
+
+async fn prepare_delete(
+    state: &AppState,
+    registry_schema: &directus_schema::RegistrySchema,
+    collection: &str,
+    key: &str,
+    accountability: &Accountability,
+) -> Result<Option<directus_db::Sql>, DirectusError> {
+    // Fieldless gate: a delete row granting something must exist
+    // (validate_path_permissions C1 rule), no field projection.
+    let gate_outcome = run_gate(
+        state,
+        registry_schema,
+        collection,
+        accountability,
+        DELETE_ACTION,
+        &ItemsQuery {
+            fields: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    match assert_write_row_visible(state, registry_schema, collection, key, gate_outcome.rows).await
+    {
+        Ok(_) => {}
+        Err(_) if accountability.admin => return Ok(None),
+        Err(_) => {
+            return Err(DirectusError::Forbidden {
+                reason: Some(format!(
+                    "You don't have permission to perform \"delete\" for collection \"{collection}\" or it does not exist."
+                )),
+            });
+        }
+    }
+
+    let engine = directus_query::engine::Engine {
+        db: &state.db,
+        schema: registry_schema,
+        gate_rows: Vec::new(),
+    };
+    engine.delete_statement(collection, key).map(Some)
+}
+
+/// `PATCH /items/:collection/:id` — updateOne → read-back envelope.
+pub async fn update_one(
+    Path(path): Path<(String, String)>,
+    State(state): State<AppState>,
+    accountability: Accountable,
+    Json(body): Json<Value>,
+) -> Response {
+    let (collection, key) = path;
+    handle_update_one(&state, &collection, &key, &body, &accountability.0)
+        .await
+        .unwrap_or_else(|error| {
+            error_response(&resolve_valve(
+                &format!("PATCH /items/{collection}/:id"),
+                error,
+            ))
+        })
+}
+
+async fn handle_update_one(
+    state: &AppState,
+    collection: &str,
+    key: &str,
+    body: &Value,
+    accountability: &Accountability,
+) -> Result<Response, DirectusError> {
+    let (registry_schema, _) = state.schema.schema();
+    collection_exists(collection, &registry_schema)?;
+    assert_collection_active(collection, &registry_schema)?;
+    assert_not_system(collection)?;
+
+    let Value::Object(payload) = body else {
+        return Err(DirectusError::InvalidPayload {
+            reason: "No data was provided".into(),
+        });
+    };
+
+    let statement = prepare_update(
+        state,
+        &registry_schema,
+        collection,
+        key,
+        payload,
+        accountability,
+    )
+    .await?;
+
+    if let Some(statement) = statement {
+        let _writer_permit = acquire_item_writer().await?;
+        state
+            .db
+            .execute_in_transaction(&[statement])
+            .await
+            .map_err(translate_db_error)?;
+    }
+
+    // Oracle: missing-row admin PATCH and write-only PATCH are 204.
+    let Some(mask) = read_back_fields(state, &registry_schema, collection, accountability).await
+    else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let engine = directus_query::engine::Engine {
+        db: &state.db,
+        schema: &registry_schema,
+        gate_rows: Vec::new(),
+    };
+    match engine.read_back_by_key(collection, key).await {
+        Ok(node) => {
+            let mut payload_map = Map::new();
+            payload_map.insert("data".to_owned(), mask_read_back(node, &mask));
+            Ok((StatusCode::OK, Json(payload_map)).into_response())
+        }
+        Err(_) if accountability.admin => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(error) => Err(error),
+    }
+}
+
+/// `PATCH /items/:collection` — updateMany: array of `{id, …}` rows,
+/// or `{keys: [...], data: {...}}`. One transaction; any refusal
+/// (gate/validation/visibility) happens before the write, so a
+/// refused batch writes nothing.
+pub async fn update_many(
+    Path(collection): Path<String>,
+    State(state): State<AppState>,
+    accountability: Accountable,
+    Json(body): Json<Value>,
+) -> Response {
+    handle_update_many(&state, &collection, &body, &accountability.0)
+        .await
+        .unwrap_or_else(|error| {
+            error_response(&resolve_valve(&format!("PATCH /items/{collection}"), error))
+        })
+}
+
+async fn handle_update_many(
+    state: &AppState,
+    collection: &str,
+    body: &Value,
+    accountability: &Accountability,
+) -> Result<Response, DirectusError> {
+    let (registry_schema, _) = state.schema.schema();
+    collection_exists(collection, &registry_schema)?;
+    assert_collection_active(collection, &registry_schema)?;
+    assert_not_system(collection)?;
+
+    let primary = registry_schema
+        .collection(collection)
+        .map(|meta| meta.primary.clone())
+        .unwrap_or_else(|| "id".to_owned());
+
+    let updates: Vec<(String, Map<String, Value>)> = match body {
+        Value::Array(rows) => {
+            let mut parsed = Vec::new();
+            for row in rows {
+                let Value::Object(payload) = row else {
+                    return Err(DirectusError::InvalidPayload {
+                        reason: "No data was provided".into(),
+                    });
+                };
+                let Some(key) = payload.get(&primary).and_then(key_to_string) else {
+                    return Err(DirectusError::InvalidPayload {
+                        reason: "No data was provided".into(),
+                    });
+                };
+                parsed.push((key, payload.clone()));
+            }
+            parsed
+        }
+        Value::Object(map) => {
+            let Some(Value::Object(data)) = map.get("data") else {
+                return Err(DirectusError::InvalidPayload {
+                    reason: "Invalid payload. \"data\" is required.".into(),
+                });
+            };
+            let keys: Vec<String> = if let Some(Value::Array(keys)) = map.get("keys") {
+                keys.iter()
+                    .map(|key| {
+                        key_to_string(key).ok_or_else(|| DirectusError::InvalidPayload {
+                            reason: "No data was provided".into(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else if let Some(query) = map.get("query") {
+                resolve_query_keys(
+                    state,
+                    &registry_schema,
+                    collection,
+                    query,
+                    UPDATE_ACTION,
+                    accountability,
+                )
+                .await?
+            } else {
+                return Err(DirectusError::InvalidPayload {
+                    reason:
+                        "Invalid payload. \"value\" must contain at least one of [query, keys]."
+                            .into(),
+                });
+            };
+            keys.into_iter().map(|key| (key, data.clone())).collect()
+        }
+        _ => {
+            return Err(DirectusError::InvalidPayload {
+                reason: "No data was provided".into(),
+            });
+        }
+    };
+
+    let mut statements = Vec::new();
+    let mut applied_keys = Vec::new();
+    for (key, payload) in &updates {
+        if let Some(statement) = prepare_update(
+            state,
+            &registry_schema,
+            collection,
+            key,
+            payload,
+            accountability,
+        )
+        .await?
+        {
+            statements.push(statement);
+            applied_keys.push(key.clone());
+        } else if accountability.admin {
+            // Missing admin row skipped silently (oracle); empty-payload
+            // existing rows still read back below via applied check.
+            let engine = directus_query::engine::Engine {
+                db: &state.db,
+                schema: &registry_schema,
+                gate_rows: Vec::new(),
+            };
+            if engine.read_back_by_key(collection, key).await.is_ok() {
+                applied_keys.push(key.clone());
+            }
+        } else {
+            applied_keys.push(key.clone());
+        }
+    }
+
+    let _writer_permit = acquire_item_writer().await?;
+    state
+        .db
+        .execute_in_transaction(&statements)
+        .await
+        .map_err(translate_db_error)?;
+
+    let engine = directus_query::engine::Engine {
+        db: &state.db,
+        schema: &registry_schema,
+        gate_rows: Vec::new(),
+    };
+    let mask = read_back_fields(state, &registry_schema, collection, accountability).await;
+    if mask.is_none() && !updates.is_empty() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let mask = mask.unwrap_or_default();
+    let mut nodes = Vec::new();
+    for key in &applied_keys {
+        nodes.push(mask_read_back(
+            engine.read_back_by_key(collection, key).await?,
+            &mask,
+        ));
+    }
+    let mut payload_map = Map::new();
+    payload_map.insert("data".to_owned(), Value::Array(nodes));
+    Ok((StatusCode::OK, Json(payload_map)).into_response())
+}
+
+/// `DELETE /items/:collection/:id` — deleteOne → 204.
+pub async fn delete_one(
+    Path(path): Path<(String, String)>,
+    State(state): State<AppState>,
+    accountability: Accountable,
+) -> Response {
+    let (collection, key) = path;
+    handle_delete(&state, &collection, &[key], &accountability.0)
+        .await
+        .unwrap_or_else(|error| {
+            error_response(&resolve_valve(
+                &format!("DELETE /items/{collection}/:id"),
+                error,
+            ))
+        })
+}
+
+/// `DELETE /items/:collection` — deleteMany: body `[ids…]` or
+/// `{keys: [...]}` → 204. One transaction.
+pub async fn delete_many(
+    Path(collection): Path<String>,
+    State(state): State<AppState>,
+    accountability: Accountable,
+    Json(body): Json<Value>,
+) -> Response {
+    let keys: Result<Vec<String>, DirectusError> = match &body {
+        Value::Array(ids) => ids
+            .iter()
+            .map(|id| {
+                key_to_string(id).ok_or_else(|| DirectusError::InvalidPayload {
+                    reason: "No data was provided".into(),
+                })
+            })
+            .collect(),
+        Value::Object(map) => match map.get("keys") {
+            Some(Value::Array(ids)) => ids
+                .iter()
+                .map(|id| {
+                    key_to_string(id).ok_or_else(|| DirectusError::InvalidPayload {
+                        reason: "No data was provided".into(),
+                    })
+                })
+                .collect(),
+            // {query:{filter}} resolved in handle_delete_query below via
+            // sentinel: encode as empty + query handled by caller branch.
+            _ if map.contains_key("query") => Ok(vec!["\u{1}query".to_owned()]),
+            _ => Err(DirectusError::InvalidPayload {
+                reason: "Invalid payload. \"value\" must contain at least one of [query, keys]."
+                    .into(),
+            }),
+        },
+        _ => Err(DirectusError::InvalidPayload {
+            reason: "No data was provided".into(),
+        }),
+    };
+
+    // Query form: resolve keys through the delete permission filter.
+    let keys = match keys {
+        Ok(keys) if keys.len() == 1 && keys[0] == "\u{1}query" => {
+            let (registry_schema, _) = state.schema.schema();
+            let query = body.get("query").cloned().unwrap_or(Value::Null);
+            resolve_query_keys(
+                &state,
+                &registry_schema,
+                &collection,
+                &query,
+                DELETE_ACTION,
+                &accountability.0,
+            )
+            .await
+        }
+        other => other,
+    };
+
+    match keys {
+        Ok(keys) if !keys.is_empty() => {
+            handle_delete(&state, &collection, &keys, &accountability.0)
+                .await
+                .unwrap_or_else(|error| {
+                    error_response(&resolve_valve(
+                        &format!("DELETE /items/{collection}"),
+                        error,
+                    ))
+                })
+        }
+        // Oracle: empty DELETE batch is 204.
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error_response(&error),
+    }
+}
+
+async fn handle_delete(
+    state: &AppState,
+    collection: &str,
+    keys: &[String],
+    accountability: &Accountability,
+) -> Result<Response, DirectusError> {
+    let (registry_schema, _) = state.schema.schema();
+    collection_exists(collection, &registry_schema)?;
+    assert_collection_active(collection, &registry_schema)?;
+    assert_not_system(collection)?;
+
+    let mut statements = Vec::new();
+    for key in keys {
+        if let Some(statement) =
+            prepare_delete(state, &registry_schema, collection, key, accountability).await?
+        {
+            statements.push(statement);
+        }
+    }
+
+    let _writer_permit = acquire_item_writer().await?;
+    state
+        .db
+        .execute_in_transaction(&statements)
+        .await
+        .map_err(translate_db_error)?;
+
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Evaluate one permission `validation` filter against a create payload
+/// (fork `validatePayload` subset). Supported: `_and`/`_or` groups and
+/// field operator objects (`_eq _neq _ieq _nieq _gt _gte _lt _lte _in
+/// _nin _null _nnull _empty _nempty _contains _ncontains _icontains
+/// _nicontains _starts_with _ends_with _between _nbetween _submitted`).
+/// Anything else — non-object filter, unknown operator, nested relation
+/// shape — is the NotImplemented valve: loud refusal, never a silent
+/// pass (2026-12-19 fail-open sweep).
+fn enforce_validation_filter(
+    filter: &Value,
+    payload: &Map<String, Value>,
+) -> Result<(), DirectusError> {
+    let Value::Object(map) = filter else {
+        return Err(DirectusError::NotImplemented);
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "_and" => {
+                let Value::Array(branches) = value else {
+                    return Err(DirectusError::NotImplemented);
+                };
+                // Empty `_and` spells no restriction; valve-refuse like
+                // empty `_or` instead of passing every payload.
+                if branches.is_empty() {
+                    return Err(DirectusError::NotImplemented);
+                }
+                for branch in branches {
+                    enforce_validation_filter(branch, payload)?;
+                }
+            }
+            "_or" => {
+                let Value::Array(branches) = value else {
+                    return Err(DirectusError::NotImplemented);
+                };
+                if branches.is_empty() {
+                    return Err(DirectusError::NotImplemented);
+                }
+                let mut last_error = None;
+                let mut passed = false;
+                for branch in branches {
+                    match enforce_validation_filter(branch, payload) {
+                        Ok(()) => {
+                            // No early break: every branch is evaluated
+                            // so a valve branch anywhere refuses.
+                            passed = true;
+                        }
+                        // Round two: an unsupported (valve) branch must
+                        // refuse loud, never be silently outvoted by a
+                        // passing sibling — "unknown shapes valve-refuse"
+                        // holds inside `_or` too.
+                        Err(error @ DirectusError::NotImplemented) => return Err(error),
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                if !passed {
+                    return Err(last_error.unwrap_or(DirectusError::NotImplemented));
+                }
+            }
+            field if !field.starts_with('_') => {
+                let Value::Object(operators) = value else {
+                    // Scalar shorthand = _eq.
+                    if payload.get(field) != Some(value) {
+                        return Err(validation_error(field, "eq", Some(value.clone()), None));
+                    }
+                    continue;
+                };
+                if operators.is_empty()
+                    || !operators.keys().all(|operator| operator.starts_with('_'))
+                {
+                    return Err(DirectusError::NotImplemented);
+                }
+                for (operator, compare) in operators {
+                    enforce_validation_operator(field, operator, compare, payload)?;
+                }
+            }
+            _ => return Err(DirectusError::NotImplemented),
+        }
+    }
+    Ok(())
+}
+
+fn validation_error(
+    field: &str,
+    rule: &str,
+    valid: Option<Value>,
+    invalid: Option<Value>,
+) -> DirectusError {
+    DirectusError::FailedValidation(Box::new(FailedValidationExt {
+        field: field.to_owned(),
+        path: Vec::new(),
+        r#type: rule.to_owned(),
+        valid,
+        invalid,
+        substring: None,
+    }))
+}
+
+fn enforce_validation_operator(
+    field: &str,
+    operator: &str,
+    compare: &Value,
+    payload: &Map<String, Value>,
+) -> Result<(), DirectusError> {
+    let actual = payload.get(field);
+    let rule = operator.trim_start_matches('_');
+    let fail = |valid: Option<Value>, invalid: Option<Value>| {
+        Err(validation_error(field, rule, valid, invalid))
+    };
+    let as_f64 = |value: Option<&Value>| value.and_then(Value::as_f64);
+    match operator {
+        "_submitted" => {
+            // Fork `generateJoi`: `_submitted` is `required()` regardless
+            // of the compare value — `{_submitted: false}` still requires
+            // the field. Round one only enforced `true`.
+            let _ = compare;
+            if actual.is_none() {
+                return Err(validation_error(field, "required", None, None));
+            }
+            Ok(())
+        }
+        "_eq" => {
+            if actual == Some(compare) {
+                Ok(())
+            } else {
+                fail(Some(compare.clone()), None)
+            }
+        }
+        "_neq" => {
+            if actual != Some(compare) {
+                Ok(())
+            } else {
+                fail(None, Some(compare.clone()))
+            }
+        }
+        "_ieq" | "_nieq" => {
+            let equal = match (actual.and_then(Value::as_str), compare.as_str()) {
+                (Some(actual), Some(compare)) => actual.eq_ignore_ascii_case(compare),
+                _ => false,
+            };
+            if equal == (operator == "_ieq") {
+                Ok(())
+            } else if operator == "_ieq" {
+                fail(Some(compare.clone()), None)
+            } else {
+                fail(None, Some(compare.clone()))
+            }
+        }
+        "_gt" | "_gte" | "_lt" | "_lte" => {
+            let (Some(actual), Some(compare)) = (as_f64(actual), compare.as_f64()) else {
+                return fail(Some(compare.clone()), None);
+            };
+            let holds = match operator {
+                "_gt" => actual > compare,
+                "_gte" => actual >= compare,
+                "_lt" => actual < compare,
+                _ => actual <= compare,
+            };
+            if holds {
+                Ok(())
+            } else {
+                fail(Some(compare.into()), None)
+            }
+        }
+        "_in" | "_nin" => {
+            let Value::Array(values) = compare else {
+                return Err(DirectusError::NotImplemented);
+            };
+            let member = actual.is_some_and(|actual| values.contains(actual));
+            if member == (operator == "_in") {
+                Ok(())
+            } else if operator == "_in" {
+                fail(Some(compare.clone()), None)
+            } else {
+                fail(None, Some(compare.clone()))
+            }
+        }
+        "_null" => {
+            if actual.is_none_or(Value::is_null) {
+                Ok(())
+            } else {
+                fail(None, None)
+            }
+        }
+        "_nnull" => {
+            if actual.is_some_and(|value| !value.is_null()) {
+                Ok(())
+            } else {
+                fail(None, None)
+            }
+        }
+        "_empty" | "_nempty" => {
+            // Fork Joi: `_empty` is valid("") only — a present null /
+            // [] / {} does NOT satisfy it (round one let them pass).
+            // Absent still passes `_empty` (the key is not required).
+            // `_nempty` keeps round one's stricter refusal: absent,
+            // present null, "" and empty containers all fail it — a
+            // validation restriction never widens on type confusion.
+            let holds = if operator == "_empty" {
+                actual.is_none() || actual.and_then(Value::as_str) == Some("")
+            } else {
+                match actual {
+                    None | Some(Value::Null) => false,
+                    Some(Value::String(text)) => !text.is_empty(),
+                    Some(Value::Array(items)) => !items.is_empty(),
+                    Some(Value::Object(map)) => !map.is_empty(),
+                    Some(_) => true,
+                }
+            };
+            if holds { Ok(()) } else { fail(None, None) }
+        }
+        "_contains" | "_ncontains" | "_icontains" | "_nicontains" | "_starts_with"
+        | "_nstarts_with" | "_ends_with" | "_nends_with" => {
+            let (Some(actual), Some(needle)) = (actual.and_then(Value::as_str), compare.as_str())
+            else {
+                return fail(None, None);
+            };
+            let (actual_cmp, needle_cmp) =
+                if operator.contains("icontains") || operator.contains("nicontains") {
+                    (actual.to_lowercase(), needle.to_lowercase())
+                } else {
+                    (actual.to_owned(), needle.to_owned())
+                };
+            let holds = match operator {
+                "_contains" | "_icontains" => actual_cmp.contains(&needle_cmp),
+                "_ncontains" | "_nicontains" => !actual_cmp.contains(&needle_cmp),
+                "_starts_with" => actual_cmp.starts_with(&needle_cmp),
+                "_nstarts_with" => !actual_cmp.starts_with(&needle_cmp),
+                "_ends_with" => actual_cmp.ends_with(&needle_cmp),
+                _ => !actual_cmp.ends_with(&needle_cmp),
+            };
+            if holds {
+                Ok(())
+            } else {
+                Err(DirectusError::FailedValidation(Box::new(
+                    FailedValidationExt {
+                        field: field.to_owned(),
+                        path: Vec::new(),
+                        r#type: rule.to_owned(),
+                        valid: None,
+                        invalid: None,
+                        substring: Some(needle.to_owned()),
+                    },
+                )))
+            }
+        }
+        "_between" | "_nbetween" => {
+            let Value::Array(values) = compare else {
+                return Err(DirectusError::NotImplemented);
+            };
+            let (Some(actual), Some(low), Some(high)) = (
+                as_f64(actual),
+                values.first().and_then(Value::as_f64),
+                values.get(1).and_then(Value::as_f64),
+            ) else {
+                return fail(Some(compare.clone()), None);
+            };
+            if values.len() != 2 {
+                return Err(DirectusError::NotImplemented);
+            }
+            let inside = actual >= low && actual <= high;
+            if inside == (operator == "_between") {
+                Ok(())
+            } else {
+                fail(Some(compare.clone()), None)
+            }
+        }
+        _ => Err(DirectusError::NotImplemented),
+    }
 }
 
 /// The create gate: requested fields = the payload keys (fork processAst on
@@ -472,14 +1431,78 @@ fn gate_field_map_query(query: &ItemsQuery, alias: &Map<String, Value>) -> Field
         aggregate = Some(input);
     }
 
+    let mut filter_paths = query
+        .filter
+        .as_ref()
+        .map(directus_query::flatten_filter)
+        .unwrap_or_default();
+    let mut sort = sort_parts(query);
+    let mut selection = selection_paths(query, alias);
+
+    // Deep sub-parameters (dogfood 2026-12-18): `deep[field][_filter]`,
+    // `deep[field][_sort]` and `deep[field][_fields]` name child fields,
+    // so they ride the same gate as root filter/sort/selection, prefixed
+    // by the relation field. Without this a deep _filter over an
+    // ungranted child field oracles its value via the child row's
+    // presence.
+    if let Some(deep) = query.deep.as_ref().and_then(Value::as_object) {
+        for (field, sub) in deep {
+            let Some(sub) = sub.as_object() else { continue };
+            if let Some(filter) = sub.get("_filter") {
+                for mut path in directus_query::flatten_filter(filter) {
+                    let mut prefixed = vec![field.clone()];
+                    prefixed.append(&mut path);
+                    filter_paths.push(prefixed);
+                }
+            }
+            if let Some(deep_sort) = sub.get("_sort") {
+                let entries: Vec<String> = match deep_sort {
+                    Value::String(one) => vec![one.clone()],
+                    Value::Array(many) => many
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for entry in entries {
+                    let trimmed = entry.trim().strip_prefix('-').unwrap_or(entry.trim());
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let mut path = vec![field.clone()];
+                    path.extend(trimmed.split('.').map(str::to_owned));
+                    sort.push(path);
+                }
+            }
+            if let Some(deep_fields) = sub.get("_fields") {
+                let fields: Vec<String> = match deep_fields {
+                    Value::String(one) => one
+                        .split(',')
+                        .map(|part| part.trim().to_owned())
+                        .filter(|part| !part.is_empty())
+                        .collect(),
+                    Value::Array(many) => many
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !fields.is_empty() {
+                    selection.push(SelectionPath {
+                        path: vec![field.clone()],
+                        fields,
+                    });
+                }
+            }
+        }
+    }
+
     FieldMapQuery {
-        selection: selection_paths(query, alias),
-        filter_paths: query
-            .filter
-            .as_ref()
-            .map(directus_query::flatten_filter)
-            .unwrap_or_default(),
-        sort_parts: sort_parts(query),
+        selection,
+        filter_paths,
+        sort_parts: sort,
         aggregate,
         group: query.group.clone().unwrap_or_default(),
     }
@@ -628,5 +1651,98 @@ pub fn aggregate_crash_response(state: &AppState, admin: bool) -> Response {
             // Correct mode never reaches this path (gate tolerates the shape).
             error_response(&DirectusError::Internal)
         }
+    }
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn payload(value: Value) -> Map<String, Value> {
+        value.as_object().expect("object payload").clone()
+    }
+
+    /// Bounded item-writer gate: permits exhaust ⇒ queue briefly,
+    /// then typed 429 shedding (readers keep pool headroom).
+    #[tokio::test]
+    async fn item_writer_gate_sheds_typed_429_when_saturated() {
+        let mut held = Vec::new();
+        for _ in 0..ITEM_WRITER_PERMITS {
+            held.push(acquire_item_writer().await.expect("permit"));
+        }
+        let shed = acquire_item_writer().await;
+        assert!(
+            matches!(shed, Err(DirectusError::HitRateLimit { .. })),
+            "saturated writer gate sheds typed 429, got {shed:?}"
+        );
+        drop(held.pop());
+        assert!(acquire_item_writer().await.is_ok());
+    }
+
+    /// Round two: `_submitted:false` still requires (fork Joi), `_empty`
+    /// rejects present null, and a valve branch inside `_or` refuses
+    /// instead of being outvoted by a passing sibling.
+    #[test]
+    fn validation_round_two_fail_closed() {
+        assert!(
+            enforce_validation_filter(
+                &json!({"name": {"_submitted": false}}),
+                &payload(json!({})),
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_validation_filter(
+                &json!({"name": {"_submitted": false}}),
+                &payload(json!({"name": "ada"})),
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_validation_filter(
+                &json!({"name": {"_empty": true}}),
+                &payload(json!({"name": null})),
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_validation_filter(
+                &json!({"name": {"_empty": true}}),
+                &payload(json!({"name": ""})),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            enforce_validation_filter(
+                &json!({"_or": [{"name": {"_eq": "ada"}}, {"name": {"_regex": "^a"}}]}),
+                &payload(json!({"name": "ada"})),
+            ),
+            Err(DirectusError::NotImplemented)
+        ));
+        // `_nempty` refuses present null / absent; empty `_and` valves.
+        assert!(
+            enforce_validation_filter(
+                &json!({"name": {"_nempty": true}}),
+                &payload(json!({"name": null})),
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_validation_filter(&json!({"name": {"_nempty": true}}), &payload(json!({})),)
+                .is_err()
+        );
+        assert!(matches!(
+            enforce_validation_filter(&json!({"_and": []}), &payload(json!({}))),
+            Err(DirectusError::NotImplemented)
+        ));
+        // Plain _or still passes on a conforming branch.
+        assert!(
+            enforce_validation_filter(
+                &json!({"_or": [{"name": {"_eq": "ada"}}, {"name": {"_eq": "eve"}}]}),
+                &payload(json!({"name": "ada"})),
+            )
+            .is_ok()
+        );
     }
 }

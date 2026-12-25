@@ -11,8 +11,10 @@
 //! (`{data: item}`), all inside one insert-in-scope.
 //!
 //! **No admin blanket** — fork-verbatim: the fork's `PermissionsService.createOne`
-//! adds only the entitlement check (out of this rung's scope, the
-//! `ResourceRestrictedError` custom-rules license gate) and then rides
+//! adds only the entitlement check (the `ResourceRestrictedError`
+//! custom-rules license gate — landed 2026-12-18 as the explicit
+//! `custom_permission_rules_enabled` config seam, see
+//! `entitlement_gate`) and then rides
 //! `super.createOne` (`ItemsService`), whose non-admin authorization is the
 //! **`processPayload` gate** (fork `permissions/modules/process-payload.ts`):
 //! `fetchPermissions('create', [table])` non-empty or
@@ -123,6 +125,23 @@ async fn handle(
     // for the batch path too (fork readMany catch).
     let read_back = !accountability.admin && !read_granted(state, table, &accountability).await?;
 
+    // Entitlement pre-check over the WHOLE batch before any insert, so a
+    // restricted member cannot leave earlier members stored (the fork's
+    // createMany transaction posture). `create_row` re-checks per row.
+    if table == "directus_permissions" && !state.config.custom_permission_rules_enabled {
+        let payloads: Vec<&Value> = match body.as_array() {
+            Some(payloads) => payloads.iter().collect(),
+            None => vec![body],
+        };
+        for payload in payloads {
+            if let Some(object) = payload.as_object()
+                && let Some(error) = entitlement_gate(false, object)
+            {
+                return Err(error);
+            }
+        }
+    }
+
     // Fork ItemsService.createOne gates through `validateAccess(action:
     // 'create', collection)` — the same `processAst` gate the items route
     // runs, against the system table itself.
@@ -219,6 +238,15 @@ async fn create_row(
         });
     };
 
+    // Entitlement gate (fork PermissionsService.createOne, BEFORE
+    // processPayload — captures row 87: plain + custom rule renders
+    // RESOURCE_RESTRICTED, not the collection-forbidden class).
+    if table == "directus_permissions"
+        && let Some(error) = entitlement_gate(state.config.custom_permission_rules_enabled, object)
+    {
+        return Err(error);
+    }
+
     // The fork's `processPayload` non-admin gate (process-payload.ts — the
     // create path's authorization): `fetchPolicies` → `fetchPermissions
     // (action 'create', [table])`; an EMPTY set throws
@@ -279,10 +307,10 @@ async fn create_row(
     // live: admin `POST /policies {}` → 400 `Validation failed for field
     // "name". Value is required.`, replay row 13). The registry's
     // `field_order` pins the rule order (the fork's `Object.values`).
-    // NOTE the /permissions `{}` ordering residual: the fork's
-    // PermissionsService entitlement check fires BEFORE processPayload and
-    // renders the restricted-resource 403 for rule-less rows (no license
-    // gate in this rung — documented residual).
+    // NOTE the /permissions `{}` ordering: under the unlicensed posture
+    // the entitlement check above fires BEFORE this presence slice and
+    // renders the restricted-resource 403 (replay row 12); under the
+    // licensed posture this slice answers, as the batteries pin.
     for field_name in &table_meta.field_order {
         let Some(field) = table_meta.fields.get(field_name) else {
             continue;
@@ -295,7 +323,12 @@ async fn create_row(
                 .iter()
                 .any(|name| GENERATE_SPECIAL.contains(&name.as_str()));
 
-        if not_nullable && field.default_value.is_null() {
+        // G4 (2026-12-25): a uuid primary key is server-generated when
+        // absent (the generation below, oracle parity) — requiring it
+        // here made POST /policies without a client id 400 on schemas
+        // whose registry carries no GENERATE_SPECIAL marker for the pk.
+        let server_generated_pk = field_name == &table_meta.primary && field.r#type == "uuid";
+        if not_nullable && field.default_value.is_null() && !server_generated_pk {
             match object.get(field_name) {
                 None => {
                     return Err(DirectusError::FailedValidation(Box::new(
@@ -465,6 +498,17 @@ async fn read_rows(state: &AppState, table: &str, keys: &[Value]) -> Vec<Value> 
         }
 
         select.text.push('?');
+        // Uuid pks: TEXT binds need the cast on postgres (G4 read-back
+        // otherwise errors and renders data:null).
+        if table_meta
+            .fields
+            .get(primary)
+            .is_some_and(|field| field.r#type == "uuid")
+        {
+            select
+                .text
+                .push_str(&directus_db::cast_suffix(dialect, "uuid"));
+        }
     }
 
     select.text.push(')');
@@ -563,4 +607,89 @@ fn shape_row(
     }
 
     shaped
+}
+
+/// The fork's `custom_permission_rules_enabled` entitlement gate
+/// (PermissionsService.createOne), as an explicit config seam.
+///
+/// Recorded fork triggers (goldens/grc apply-path captures + fork replay):
+/// non-null `permissions` (replay rows 48/49, captures row 87),
+/// `fields != '*'` (captures row 39), and fields absent / empty body
+/// (replay row 12). `validation`/`presets` triggers are register prose
+/// only — unrecorded — and are gated fail-closed here (a non-null rule
+/// container is a custom rule), labelled unrecorded in the register.
+/// Returns `None` when licensed, or when the row is the unrestricted
+/// shape (`fields: '*'`, no rule containers).
+pub(crate) fn entitlement_gate(
+    custom_permission_rules_enabled: bool,
+    object: &Map<String, Value>,
+) -> Option<DirectusError> {
+    if custom_permission_rules_enabled {
+        return None;
+    }
+    let rule_container = |name: &str| matches!(object.get(name), Some(value) if !value.is_null());
+    let fields_unrestricted = match object.get("fields") {
+        Some(Value::String(fields)) => fields == "*",
+        Some(Value::Array(fields)) => fields.len() == 1 && fields[0].as_str() == Some("*"),
+        _ => false,
+    };
+    if fields_unrestricted
+        && !rule_container("permissions")
+        && !rule_container("validation")
+        && !rule_container("presets")
+    {
+        return None;
+    }
+    Some(DirectusError::ResourceRestricted {
+        category: "custom_permission_rules_enabled".into(),
+    })
+}
+
+#[cfg(test)]
+mod entitlement_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn gate(enabled: bool, payload: Value) -> Option<DirectusError> {
+        entitlement_gate(enabled, payload.as_object().expect("object"))
+    }
+
+    #[test]
+    fn licensed_posture_never_gates() {
+        assert!(gate(true, json!({"fields": "name", "permissions": {"a": 1}})).is_none());
+        assert!(gate(true, json!({})).is_none());
+    }
+
+    #[test]
+    fn unlicensed_recorded_triggers_render_restricted() {
+        for payload in [
+            json!({"fields": "*", "permissions": {"name": {"_eq": "x"}}}),
+            json!({"fields": "name", "permissions": Value::Null}),
+            json!({}),
+            json!({"fields": Value::Null, "permissions": Value::Null}),
+        ] {
+            let error = gate(false, payload).expect("restricted");
+            assert_eq!(error.code(), "RESOURCE_RESTRICTED");
+            assert_eq!(error.status(), 403);
+            assert_eq!(
+                error.message(),
+                "custom_permission_rules_enabled is a restricted resource."
+            );
+        }
+    }
+
+    #[test]
+    fn unlicensed_unrestricted_shape_passes() {
+        assert!(
+            gate(
+                false,
+                json!({"fields": "*", "permissions": Value::Null, "validation": Value::Null})
+            )
+            .is_none()
+        );
+        assert!(gate(false, json!({"fields": ["*"]})).is_none());
+        // Unrecorded prose triggers, gated fail-closed:
+        assert!(gate(false, json!({"fields": "*", "validation": {"a": 1}})).is_some());
+        assert!(gate(false, json!({"fields": "*", "presets": {"a": 1}})).is_some());
+    }
 }

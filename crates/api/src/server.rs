@@ -31,14 +31,15 @@ use crate::collections;
 use crate::items;
 use crate::ladder::resolve_valve;
 use crate::permissions;
+use crate::reads;
 use crate::relations;
 use crate::state::AppState;
-use axum::extract::Request;
+use axum::extract::{ConnectInfo, Request};
 use axum::http::header;
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use directus_core::envelope::ErrorEnvelope;
 use directus_core::error::DirectusError;
@@ -55,11 +56,17 @@ pub fn router(state: AppState) -> Router {
         // (fork removed it → fallback ROUTE_NOT_FOUND bytes)
         .route(
             "/items/{collection}",
-            get(items::read_many).post(items::create_one),
+            get(items::read_many)
+                .post(items::create_one)
+                .patch(items::update_many)
+                .delete(items::delete_many),
         )
         .route(
             "/items/{collection}/{id}",
-            get(items::read_one).post(not_found_post),
+            get(items::read_one)
+                .post(not_found_post)
+                .patch(items::update_one)
+                .delete(items::delete_one),
         )
         .route("/server/health", get(health))
         // the M4 auth routes (fork `app.use('/auth', authRouter)` +
@@ -74,12 +81,154 @@ pub fn router(state: AppState) -> Router {
         // the fork's single-request transaction scopes. The GET/update/delete
         // surfaces arrive with the schema-management read rung; GETs fall to
         // the ROUTE_NOT_FOUND fallback (recorded in CONTRACT).
-        .route("/collections", post(collections::create))
-        .route("/relations", post(relations::create))
-        .route("/permissions", post(permissions::create))
-        .route("/policies", post(permissions::create_policy))
+        .route(
+            "/collections",
+            get(reads::collections_many).post(collections::create),
+        )
+        .route("/collections/{collection}", get(reads::collections_one))
+        .route("/fields", get(reads::fields_many))
+        .route("/fields/{collection}", get(reads::fields_for_collection))
+        .route("/fields/{collection}/{field}", get(reads::fields_one))
+        .route(
+            "/relations",
+            get(reads::relations_many).post(relations::create),
+        )
+        .route(
+            "/relations/{collection}",
+            get(reads::relations_for_collection),
+        )
+        .route("/relations/{collection}/{field}", get(reads::relations_one))
+        .route(
+            "/permissions",
+            get(reads::permissions_many).post(permissions::create),
+        )
+        .route(
+            "/permissions/{id}",
+            patch(crate::management::permissions_update)
+                .delete(crate::management::permissions_delete),
+        )
+        .route(
+            "/policies",
+            get(reads::policies_many).post(permissions::create_policy),
+        )
+        .route(
+            "/policies/{id}",
+            get(reads::policies_one)
+                .patch(crate::management::policies_update)
+                .delete(crate::management::policies_delete),
+        )
+        .route(
+            "/users",
+            get(reads::users_many).post(crate::management::users_create),
+        )
+        .route(
+            "/users/me",
+            get(reads::users_me).patch(crate::management::users_me_update),
+        )
+        .route(
+            "/users/{id}",
+            get(reads::users_one)
+                .patch(crate::management::users_update)
+                .delete(crate::management::users_delete),
+        )
+        .route(
+            "/roles",
+            get(reads::roles_many).post(crate::management::roles_create),
+        )
+        .route(
+            "/roles/{id}",
+            get(reads::roles_one)
+                .patch(crate::management::roles_update)
+                .delete(crate::management::roles_delete),
+        )
+        .route(
+            "/access",
+            get(reads::access_many).post(crate::management::access_create),
+        )
+        .route(
+            "/access/{id}",
+            patch(crate::management::access_update).delete(crate::management::access_delete),
+        )
+        // Management surfaces rung (2026-12-25): files/flows/operations/
+        // presets/folders CRUD, settings singleton, schema snapshot/diff,
+        // minimal GraphQL, assets valve, read-only management lists.
+        .route(
+            "/files",
+            get(crate::management::files_many).post(crate::files::files_create),
+        )
+        .route(
+            "/files/{id}",
+            get(crate::management::files_one)
+                .patch(crate::files::files_update)
+                .delete(crate::files::files_delete),
+        )
+        .route("/assets/{id}", get(crate::files::assets_one))
+        .route(
+            "/flows",
+            get(crate::management::flows_many).post(crate::management::flows_create),
+        )
+        .route(
+            "/flows/{id}",
+            get(crate::management::flows_one)
+                .patch(crate::management::flows_update)
+                .delete(crate::management::flows_delete),
+        )
+        .route(
+            "/operations",
+            get(crate::management::operations_many).post(crate::management::operations_create),
+        )
+        .route(
+            "/operations/{id}",
+            get(crate::management::operations_one)
+                .patch(crate::management::operations_update)
+                .delete(crate::management::operations_delete),
+        )
+        .route(
+            "/presets",
+            get(crate::management::presets_many).post(crate::management::presets_create),
+        )
+        .route(
+            "/presets/{id}",
+            get(crate::management::presets_one)
+                .patch(crate::management::presets_update)
+                .delete(crate::management::presets_delete),
+        )
+        .route(
+            "/folders",
+            get(crate::management::folders_many).post(crate::management::folders_create),
+        )
+        .route(
+            "/folders/{id}",
+            get(crate::management::folders_one)
+                .patch(crate::management::folders_update)
+                .delete(crate::management::folders_delete),
+        )
+        .route(
+            "/settings",
+            get(crate::management::settings_read).patch(crate::management::settings_update),
+        )
+        .route("/schema/snapshot", get(crate::management::schema_snapshot))
+        .route("/schema/diff", post(crate::management::schema_diff))
+        .route("/graphql", post(crate::management::graphql))
+        .route("/graphql/system", post(crate::management::graphql))
+        .route("/translations", get(crate::management::translations_many))
+        .route("/dashboards", get(crate::management::dashboards_many))
+        .route("/notifications", get(crate::management::notifications_many))
+        .route("/shares", get(crate::management::shares_many))
+        .route("/activity", get(crate::management::activity_many))
+        .route("/revisions", get(crate::management::revisions_many))
         .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
+        // Harden6b S6 baseline headers + Leo decision 2026-12-25:
+        // Secure cookie/HSTS only when TLS-terminated behind an
+        // explicitly trusted proxy; CORS exact-origin allowlist,
+        // deny-by-absence otherwise. Plain-HTTP local dev keeps
+        // working without insecure production defaults.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers,
+        ))
         .with_state(state.clone());
 
     // ── Track C console seam (router-seam integration point) ──────────
@@ -142,6 +291,12 @@ async fn health(accountability: items::Accountable) -> Response {
     if accountability.0.user.is_none() && !accountability.0.admin {
         return items::error_response(&DirectusError::Forbidden { reason: None });
     }
+    // Detail (release id, checks) is admin-only: an authenticated
+    // non-admin gets the status-only shape (Node oracle, campaign
+    // 2026-12-25). Version detail must not ride mere authentication.
+    if !accountability.0.admin {
+        return Json(serde_json::json!({ "status": "ok" })).into_response();
+    }
 
     Json(serde_json::json!({
         "status": "ok",
@@ -150,6 +305,53 @@ async fn health(accountability: items::Accountable) -> Response {
         "checks": {}
     }))
     .into_response()
+}
+
+/// Wrong method on a known route: the typed `METHOD_NOT_ALLOWED`
+/// envelope + `Allow` header (fork error-handler shape), never axum's
+/// empty default 405 (campaign 2026-12-25). `allowed` mirrors the
+/// route table above; unknown paths never reach here (fallback 404).
+async fn method_not_allowed(method: axum::http::Method, uri: Uri) -> Response {
+    let path = uri.path();
+    let allowed: &[&str] = match path {
+        "/server/ping" | "/server/info" | "/server/health" => &["GET"],
+        "/auth/login" | "/auth/refresh" | "/auth/logout" => &["POST"],
+        "/collections" | "/relations" | "/permissions" | "/policies" | "/users" | "/roles"
+        | "/access" | "/files" | "/flows" | "/operations" | "/presets" | "/folders" => {
+            &["GET", "POST"]
+        }
+        "/users/me" | "/settings" => &["GET", "PATCH"],
+        "/schema/snapshot" => &["GET"],
+        "/schema/diff" | "/graphql" | "/graphql/system" => &["POST"],
+        "/fields" | "/translations" | "/dashboards" | "/notifications" | "/shares"
+        | "/activity" | "/revisions" => &["GET"],
+        _ if path.starts_with("/items/") => &["GET", "POST", "PATCH", "DELETE"],
+        _ if path.starts_with("/collections/")
+            || path.starts_with("/fields/")
+            || path.starts_with("/relations/") =>
+        {
+            &["GET"]
+        }
+        _ if path.starts_with("/users/")
+            || path.starts_with("/roles/")
+            || path.starts_with("/policies/")
+            || path.starts_with("/permissions/")
+            || path.starts_with("/access/")
+            || path.starts_with("/files/")
+            || path.starts_with("/flows/")
+            || path.starts_with("/operations/")
+            || path.starts_with("/presets/")
+            || path.starts_with("/folders/") =>
+        {
+            &["GET", "PATCH", "DELETE"]
+        }
+        _ if path.starts_with("/assets/") => &["GET"],
+        _ => &[],
+    };
+    crate::http::error_response(&DirectusError::MethodNotAllowed {
+        allowed: allowed.iter().map(|m| (*m).to_owned()).collect(),
+        current: method.to_string(),
+    })
 }
 
 /// `/server/info` — M0 shape (settings-table values arrive with M4).
@@ -223,17 +425,45 @@ async fn auth_layer(
     };
 
     let now_unix_ms = unix_millis_now();
-    let ip = "127.0.0.1"; // fixture/capture posture; proxy rung feeds real IPs
+    // The real peer address (dogfood 2026-12-18): ip_access policies are
+    // enforced against the socket peer, never a hardcoded loopback and
+    // never a forwarded header (no trusted-proxy config exists in this
+    // rung, so x-forwarded-for is attacker-controlled). No connect info
+    // (in-process dispatch) = unknown peer = empty ip, which fails
+    // closed against restricted policies.
+    let ip_owned = request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip().to_string())
+        .unwrap_or_default();
+    let ip = ip_owned.as_str();
 
-    let identity =
-        match directus_auth::verify_token(&state.db, token, &state.config.secret, now_unix_ms, ip)
-            .await
-        {
-            Ok(identity) => identity,
-            Err(error) => {
-                return items::error_response(&resolve_valve("authenticate", error));
-            }
-        };
+    // Identity-recheck cache (Leo decision 2026-12-25): reads may
+    // ride the ≤5 s cache; mutations/admin paths always recheck
+    // fresh (and refresh the cache), so revocation is immediate
+    // where it can do damage and ≤5 s on reads.
+    let is_read = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    let verify = if is_read {
+        directus_auth::verify_token_cached_read(
+            &state.db,
+            token,
+            &state.config.secret,
+            now_unix_ms,
+            ip,
+        )
+        .await
+    } else {
+        directus_auth::verify_token(&state.db, token, &state.config.secret, now_unix_ms, ip).await
+    };
+    let identity = match verify {
+        Ok(identity) => identity,
+        Err(error) => {
+            return items::error_response(&resolve_valve("authenticate", error));
+        }
+    };
 
     let accountability = Accountability::from_identity(
         identity.user,
@@ -247,12 +477,375 @@ async fn auth_layer(
 
     request.extensions_mut().insert(accountability);
 
-    next.run(request).await
+    let path = request.uri().path().to_owned();
+    let response = next.run(request).await;
+    // Identity-affecting mutations invalidate the identity cache
+    // immediately (next read rechecks, no TTL wait) — defensive
+    // rung widened this from exact `/permissions|/policies` to
+    // every identity surface incl. `/users/me`, role/access/share
+    // writes and logout, on success only (a refused mutation
+    // changed nothing). Management handlers also invalidate
+    // directly; this is the belt to that braces for routes that
+    // bypass them.
+    let identity_mutation = !is_read
+        && response.status().is_success()
+        && (matches!(
+            path.as_str(),
+            "/users"
+                | "/roles"
+                | "/policies"
+                | "/permissions"
+                | "/access"
+                | "/shares"
+                | "/auth/logout"
+        ) || [
+            "/users/",
+            "/roles/",
+            "/policies/",
+            "/permissions/",
+            "/access/",
+            "/shares/",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix)));
+    if identity_mutation {
+        directus_auth::invalidate_identity_cache(None);
+    }
+    response
+}
+
+/// Baseline headers + TLS-proxy posture (Leo decision 2026-12-25).
+/// HSTS and forced `Secure` cookies apply ONLY when the request is
+/// TLS-terminated at an explicitly trusted proxy
+/// (`crate::state::tls_terminated`); spoofed forwarded headers from
+/// untrusted peers change nothing. CORS answers exact allowlisted
+/// origins only (preflight included); everything else stays
+/// deny-by-absence.
+async fn security_headers(
+    state: axum::extract::State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    // Proxy-drift fail-closed (lane C 2026-12-25): once trusted proxies
+    // are configured the deployment is declared TLS-terminated, so
+    // Secure/HSTS posture is asserted even when this request's peer/proto
+    // no longer matches (proxy IP drift, direct-origin bypass). Drift
+    // breaks the cookie loudly over plain HTTP instead of silently
+    // issuing it insecure. No trusted proxies = local-dev plain HTTP.
+    let tls = !state.config.trusted_proxies.is_empty()
+        || crate::state::tls_terminated(
+            peer,
+            request
+                .headers()
+                .get("x-forwarded-proto")
+                .and_then(|value| value.to_str().ok()),
+            &state.config.trusted_proxies,
+        );
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let cors_allowed = origin.as_deref().is_some_and(|origin| {
+        state
+            .config
+            .cors_allowed_origins
+            .iter()
+            .any(|o| o == origin)
+    });
+    let is_preflight = request.method() == axum::http::Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+
+    let mut response = if is_preflight {
+        // Preflight never reaches handlers/auth: allowed origin gets
+        // the grant, anything else gets a bare 204 with no ACAO
+        // (browser blocks; deny-by-absence preserved).
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(request).await
+    };
+
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    if tls {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            header::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+        // Force Secure on every Set-Cookie that lacks it.
+        let cookies: Vec<header::HeaderValue> = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| {
+                let text = value.to_str().unwrap_or_default();
+                if text
+                    .split(';')
+                    .any(|part| part.trim().eq_ignore_ascii_case("secure"))
+                {
+                    value.clone()
+                } else {
+                    header::HeaderValue::from_str(&format!("{text}; Secure"))
+                        .unwrap_or_else(|_| value.clone())
+                }
+            })
+            .collect();
+        if !cookies.is_empty() {
+            headers.remove(header::SET_COOKIE);
+            for cookie in cookies {
+                headers.append(header::SET_COOKIE, cookie);
+            }
+        }
+    }
+    if cors_allowed
+        && let Some(origin) = origin
+        && let Ok(value) = header::HeaderValue::from_str(&origin)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            header::HeaderValue::from_static("true"),
+        );
+        headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+        if is_preflight {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                header::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                header::HeaderValue::from_static("Authorization, Content-Type"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                header::HeaderValue::from_static("600"),
+            );
+        }
+    }
+    response
 }
 
 fn unix_millis_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
+        // Pre-epoch clock fails closed for expiry comparisons (never 0).
+        .unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    async fn test_state() -> AppState {
+        let db = directus_db::Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite");
+        db.execute_in_transaction(&[
+            directus_db::Sql::raw(
+                "CREATE TABLE directus_collections (collection VARCHAR(64) PRIMARY KEY)",
+            ),
+            directus_db::Sql::raw(
+                "CREATE TABLE directus_fields (id INTEGER PRIMARY KEY, collection VARCHAR(64), field VARCHAR(64))",
+            ),
+            directus_db::Sql::raw(
+                "CREATE TABLE directus_relations (id INTEGER PRIMARY KEY, many_collection VARCHAR(64), many_field VARCHAR(64), one_collection VARCHAR(64), one_field VARCHAR(64))",
+            ),
+        ])
+        .await
+        .expect("seed registry tables");
+        let schema = std::sync::Arc::new(
+            directus_schema::SchemaRegistry::connect(&db)
+                .await
+                .expect("registry"),
+        );
+        let mut config = crate::state::ApiConfig::fork_login_defaults("test-secret");
+        config.trusted_proxies = vec!["127.0.0.1".parse().expect("ip")];
+        config.cors_allowed_origins = vec!["https://app.example".to_owned()];
+        AppState {
+            db,
+            schema,
+            config,
+            login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
+        }
+    }
+
+    async fn cookie_route() -> Response {
+        (
+            StatusCode::OK,
+            [(
+                header::SET_COOKIE,
+                "directus_session_token=x; HttpOnly; SameSite=Lax",
+            )],
+            "ok",
+        )
+            .into_response()
+    }
+
+    /// Baseline headers; CORS deny-by-absence for unlisted origins;
+    /// no HSTS/Secure on plain HTTP (local dev posture).
+    #[tokio::test]
+    async fn harden6b_security_headers_and_no_cors_allow() {
+        // Local-dev posture: no trusted proxies configured.
+        let mut state = test_state().await;
+        state.config.trusted_proxies.clear();
+        let app = Router::new()
+            .route("/server/ping", get(ping))
+            .layer(middleware::from_fn_with_state(state, security_headers));
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/server/ping")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("service");
+        let headers = response.headers();
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert!(
+            !headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            "unlisted origin: CORS deny-by-absence"
+        );
+        assert!(
+            !headers.contains_key(header::STRICT_TRANSPORT_SECURITY),
+            "no HSTS without trusted TLS termination"
+        );
+    }
+
+    /// Trusted proxy + forwarded https ⇒ HSTS + Secure cookie;
+    /// proxy drift / direct-origin bypass (untrusted peer, trusted
+    /// proxies configured) ⇒ posture STILL asserted (lane C: drift
+    /// must not silently lose Secure/HSTS); allowlisted origin ⇒
+    /// exact ACAO + credentials.
+    #[tokio::test]
+    async fn tls_proxy_posture_and_cors_allowlist() {
+        let state = test_state().await;
+        let app = Router::new()
+            .route("/cookie", get(cookie_route))
+            .layer(middleware::from_fn_with_state(state, security_headers));
+
+        let trusted: std::net::SocketAddr = "127.0.0.1:40000".parse().expect("addr");
+        let mut request = axum::http::Request::builder()
+            .uri("/cookie")
+            .header("x-forwarded-proto", "https")
+            .header(header::ORIGIN, "https://app.example")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        request.extensions_mut().insert(ConnectInfo(trusted));
+        let response = app.clone().oneshot(request).await.expect("service");
+        let headers = response.headers();
+        assert!(headers.contains_key(header::STRICT_TRANSPORT_SECURITY));
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .expect("cookie")
+                .ends_with("; Secure"),
+            "Secure forced under TLS termination"
+        );
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://app.example"
+        );
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+
+        // Drift/bypass: same headers, untrusted peer, but trusted
+        // proxies ARE configured — posture must not silently drop.
+        let untrusted: std::net::SocketAddr = "203.0.113.9:40000".parse().expect("addr");
+        let mut request = axum::http::Request::builder()
+            .uri("/cookie")
+            .header("x-forwarded-proto", "https")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        request.extensions_mut().insert(ConnectInfo(untrusted));
+        let response = app.oneshot(request).await.expect("service");
+        let headers = response.headers();
+        assert!(
+            headers.contains_key(header::STRICT_TRANSPORT_SECURITY),
+            "proxy drift must not silently lose HSTS posture"
+        );
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .expect("cookie")
+                .contains("Secure"),
+            "proxy drift must not issue an insecure cookie"
+        );
+    }
+
+    /// Campaign 2026-12-25: wrong-method on a known route must render the
+    /// typed METHOD_NOT_ALLOWED envelope + Allow, never axum's empty 405.
+    #[tokio::test]
+    async fn method_not_allowed_renders_typed_envelope() {
+        let app = router(test_state().await);
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/server/ping")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("service");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET")
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("METHOD_NOT_ALLOWED"),
+            "typed envelope, got: {body}"
+        );
+    }
+
+    /// Campaign 2026-12-25: authenticated non-admin health is status-only
+    /// (Node oracle shape); release/checks detail is admin-only; anon 403.
+    #[tokio::test]
+    async fn health_detail_is_admin_only() {
+        let mut plain = Accountability::public("127.0.0.1");
+        plain.user = Some("user-plain".into());
+        let response = health(items::Accountable(plain)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .expect("body");
+        assert_eq!(String::from_utf8_lossy(&bytes), "{\"status\":\"ok\"}");
+
+        let mut admin = Accountability::public("127.0.0.1");
+        admin.user = Some("user-admin".into());
+        admin.admin = true;
+        let response = health(items::Accountable(admin)).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&bytes).contains("releaseId"));
+    }
 }

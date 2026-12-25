@@ -44,12 +44,52 @@ pub struct ApiConfig {
     pub refresh_token_cookie_name: String,
     /// `SESSION_COOKIE_NAME` (fork default `directus_session_token`).
     pub session_cookie_name: String,
+    /// `REFRESH_TOKEN_COOKIE_SECURE` (harden6b S6): append `Secure` to
+    /// the refresh cookie. Default false = fork parity (plain-HTTP dev
+    /// keeps working); TLS deployments MUST set it — see
+    /// docs/HARDEN6B-REPORT-2026-12-19.md closure.
+    pub refresh_cookie_secure: bool,
+    /// `SESSION_COOKIE_SECURE` (harden6b S6): same for the session cookie.
+    pub session_cookie_secure: bool,
+    /// Entitlement seam for the fork's `custom_permission_rules_enabled`
+    /// restricted resource (GRC residual
+    /// `grc2-restricted-resource-entitlement-gate-residual`): `true` =
+    /// licensed posture (custom permission rules may be created — the
+    /// staging posture the conformance batteries ride); `false` =
+    /// unlicensed posture, rendering the fork's recorded
+    /// `RESOURCE_RESTRICTED` 403 before processPayload. This is OUR seam,
+    /// not a fork env name: real licence verification substrate does not
+    /// exist yet, so the posture is explicit configuration, never inferred.
+    pub custom_permission_rules_enabled: bool,
+    /// `TRUSTED_PROXIES` (Leo decision 2026-12-25): comma-separated
+    /// proxy peer IPs whose `X-Forwarded-Proto` may be believed for
+    /// TLS-termination detection (Secure cookie + HSTS). Empty =
+    /// trust nobody: forwarded headers are attacker-controlled and
+    /// ignored. Explicit config only, never inferred.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    /// `CORS_ORIGIN` allowlist (Leo decision 2026-12-25):
+    /// comma-separated exact origins. Empty = deny-by-absence (no
+    /// ACAO ever). `*` is refused at boot — allowlist only, since
+    /// credentialed cookie CORS with a wildcard is never safe.
+    pub cors_allowed_origins: Vec<String>,
+    /// `STORAGE_LOCAL_ROOT` (fork env): local file-storage directory
+    /// for multipart uploads / asset serving. Default `./uploads`.
+    pub storage_local_root: String,
+    /// `FILES_MAX_UPLOAD_SIZE`: hard upload cap in bytes (suffixes
+    /// kb/mb/gb accepted). Fail-closed default 100 MiB — an uncapped
+    /// upload surface is a disk-fill vector.
+    pub files_max_upload_bytes: u64,
 }
 
 impl ApiConfig {
     /// The fork-default configuration for a given secret — the values the
     /// boot env would parse (`packages/env defaults.ts`), used by fixtures
-    /// and tests that don't drive `from_env`.
+    /// and tests that don't drive `from_env`. TEST/FIXTURE ONLY: this
+    /// bypasses the boot weak-`SECRET` refusal; production boot is
+    /// `from_env`, which validates. Entitlement defaults to the
+    /// LICENSED posture here (fixtures stage narrowed-fields/custom-rule
+    /// rows through the rung); `from_env` defaults UNLICENSED (fail-closed,
+    /// the fork's unlicensed parity) unless explicitly enabled.
     pub fn fork_login_defaults(secret: &str) -> Self {
         Self {
             secret: secret.to_owned(),
@@ -61,6 +101,13 @@ impl ApiConfig {
             login_stall_ms: 500,
             refresh_token_cookie_name: "directus_refresh_token".into(),
             session_cookie_name: "directus_session_token".into(),
+            refresh_cookie_secure: false,
+            session_cookie_secure: false,
+            custom_permission_rules_enabled: true,
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+            storage_local_root: "./uploads".into(),
+            files_max_upload_bytes: 100 * 1024 * 1024,
         }
     }
 
@@ -110,6 +157,12 @@ impl AppState {
     /// (`packages/env defaults.ts:62-78`).
     pub async fn from_env() -> Result<Self, String> {
         let secret = std::env::var("SECRET").unwrap_or_default();
+        // Weak-SECRET refusal at boot (defensive rung 2026-12-25):
+        // empty/short/known-default/low-diversity secrets are
+        // publicly guessable HMAC keys — refuse to boot rather
+        // than mint forgeable tokens. (Fixture constructors that
+        // bypass `from_env` are test-only and labelled as such.)
+        directus_auth::validate_secret(&secret)?;
 
         let duration_ms = |name: &str, default: i64| -> Result<i64, String> {
             match std::env::var(name) {
@@ -128,16 +181,54 @@ impl AppState {
             }
         };
 
-        let access_token_ttl_ms = duration_ms("ACCESS_TOKEN_TTL", 15 * 60 * 1_000)?;
-        let refresh_token_ttl_ms = duration_ms("REFRESH_TOKEN_TTL", 7 * 24 * 3_600 * 1_000)?;
-        let session_cookie_ttl_ms = duration_ms("SESSION_COOKIE_TTL", 24 * 3_600 * 1_000)?;
-        let session_refresh_grace_period_ms = duration_ms("SESSION_REFRESH_GRACE_PERIOD", 10_000)?;
-        let login_stall_ms = duration_ms("LOGIN_STALL_TIME", 500)?;
+        // Fail-closed duration ranges (2026-12-19 sweep): a negative or
+        // zero TTL / negative grace or stall was silently accepted from
+        // env. TTLs must be positive; grace/stall non-negative. Refuse
+        // boot loud instead of minting already-expired sessions or
+        // disabling the login stall.
+        let positive = |name: &str, value: i64| -> Result<i64, String> {
+            if value > 0 {
+                Ok(value)
+            } else {
+                Err(format!("invalid {name}: must be positive, got {value}"))
+            }
+        };
+        let non_negative = |name: &str, value: i64| -> Result<i64, String> {
+            if value >= 0 {
+                Ok(value)
+            } else {
+                Err(format!("invalid {name}: must be non-negative, got {value}"))
+            }
+        };
+        let access_token_ttl_ms = positive(
+            "ACCESS_TOKEN_TTL",
+            duration_ms("ACCESS_TOKEN_TTL", 15 * 60 * 1_000)?,
+        )?;
+        let refresh_token_ttl_ms = positive(
+            "REFRESH_TOKEN_TTL",
+            duration_ms("REFRESH_TOKEN_TTL", 7 * 24 * 3_600 * 1_000)?,
+        )?;
+        let session_cookie_ttl_ms = positive(
+            "SESSION_COOKIE_TTL",
+            duration_ms("SESSION_COOKIE_TTL", 24 * 3_600 * 1_000)?,
+        )?;
+        let session_refresh_grace_period_ms = non_negative(
+            "SESSION_REFRESH_GRACE_PERIOD",
+            duration_ms("SESSION_REFRESH_GRACE_PERIOD", 10_000)?,
+        )?;
+        let login_stall_ms =
+            non_negative("LOGIN_STALL_TIME", duration_ms("LOGIN_STALL_TIME", 500)?)?;
 
         let refresh_token_cookie_name = std::env::var("REFRESH_TOKEN_COOKIE_NAME")
             .unwrap_or_else(|_| "directus_refresh_token".into());
         let session_cookie_name = std::env::var("SESSION_COOKIE_NAME")
             .unwrap_or_else(|_| "directus_session_token".into());
+        let refresh_cookie_secure = std::env::var("REFRESH_TOKEN_COOKIE_SECURE")
+            .map(|raw| to_boolean(&raw))
+            .unwrap_or(false);
+        let session_cookie_secure = std::env::var("SESSION_COOKIE_SECURE")
+            .map(|raw| to_boolean(&raw))
+            .unwrap_or(false);
 
         let dialect = match std::env::var("DB_CLIENT").as_deref() {
             Ok(client) => directus_db::Dialect::from_knex_client(client)
@@ -211,6 +302,26 @@ impl AppState {
             }
         };
 
+        // Entitlement seam (see the field doc): fail-closed unlicensed
+        // unless explicitly enabled — never silently licensed in prod.
+        let custom_permission_rules_enabled = match std::env::var("CUSTOM_PERMISSION_RULES_ENABLED")
+        {
+            Ok(raw) => to_boolean(&raw),
+            Err(_) => false,
+        };
+
+        // Trusted proxies / CORS allowlist (Leo decision 2026-12-25):
+        // explicit config only; invalid entries refuse boot loud.
+        let trusted_proxies =
+            parse_trusted_proxies(std::env::var("TRUSTED_PROXIES").ok().as_deref())?;
+        let cors_allowed_origins =
+            parse_cors_origins(std::env::var("CORS_ORIGIN").ok().as_deref())?;
+
+        let storage_local_root =
+            std::env::var("STORAGE_LOCAL_ROOT").unwrap_or_else(|_| "./uploads".into());
+        let files_max_upload_bytes =
+            parse_upload_cap(std::env::var("FILES_MAX_UPLOAD_SIZE").ok().as_deref())?;
+
         let crash_replication = match std::env::var("PARITY_CRASH_REPLICATION") {
             Ok(raw) => to_boolean(&raw),
             Err(_) => true,
@@ -239,10 +350,73 @@ impl AppState {
                 login_stall_ms,
                 refresh_token_cookie_name,
                 session_cookie_name,
+                refresh_cookie_secure,
+                session_cookie_secure,
+                custom_permission_rules_enabled,
+                trusted_proxies,
+                cors_allowed_origins,
+                storage_local_root,
+                files_max_upload_bytes,
             },
             login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
         })
     }
+}
+
+/// Parse `TRUSTED_PROXIES`: comma-separated peer IPs. Empty/absent =
+/// trust nobody. Invalid entries refuse boot.
+pub fn parse_trusted_proxies(raw: Option<&str>) -> Result<Vec<std::net::IpAddr>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            entry
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| format!("invalid TRUSTED_PROXIES entry: {entry:?}"))
+        })
+        .collect()
+}
+
+/// Parse `CORS_ORIGIN`: comma-separated exact origins, allowlist
+/// only. `*` refuses boot (credentialed CORS must never wildcard).
+pub fn parse_cors_origins(raw: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let origins: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if origins.iter().any(|origin| origin == "*") {
+        return Err(
+            "invalid CORS_ORIGIN: \"*\" refused, list exact origins (allowlist only)".to_owned(),
+        );
+    }
+    Ok(origins)
+}
+
+/// TLS-terminated detection (Leo decision 2026-12-25): true only
+/// when the socket peer is an explicitly trusted proxy AND it
+/// asserts `X-Forwarded-Proto: https` (first value). Spoofed
+/// forwarded headers from untrusted peers are ignored.
+pub fn tls_terminated(
+    peer: Option<std::net::IpAddr>,
+    forwarded_proto: Option<&str>,
+    trusted_proxies: &[std::net::IpAddr],
+) -> bool {
+    let Some(peer) = peer else { return false };
+    if !trusted_proxies.contains(&peer) {
+        return false;
+    }
+    forwarded_proto
+        .and_then(|value| value.split(',').next())
+        .map(|value| value.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
 }
 
 /// `toBoolean` port subset for env flags.
@@ -292,4 +466,30 @@ pub fn extract_token<'t>(
         )),
         (None, None) => Ok(None),
     }
+}
+
+/// Parse `FILES_MAX_UPLOAD_SIZE`: plain bytes or kb/mb/gb suffix.
+/// Absent = 100 MiB fail-closed cap; invalid/zero refuses boot.
+pub fn parse_upload_cap(raw: Option<&str>) -> Result<u64, String> {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(100 * 1024 * 1024);
+    };
+    let lower = raw.to_ascii_lowercase();
+    let (num, mult) = if let Some(n) = lower.strip_suffix("gb") {
+        (n, 1024u64 * 1024 * 1024)
+    } else if let Some(n) = lower.strip_suffix("mb") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = lower.strip_suffix("kb") {
+        (n, 1024)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let value: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid FILES_MAX_UPLOAD_SIZE: {raw:?}"))?;
+    value
+        .checked_mul(mult)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| format!("invalid FILES_MAX_UPLOAD_SIZE: {raw:?}"))
 }

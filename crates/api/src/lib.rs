@@ -16,11 +16,14 @@
 mod auth;
 mod body;
 pub mod collections;
+pub mod files;
 pub mod grc;
 pub mod http;
 pub mod items;
 pub mod ladder;
+pub mod management;
 pub mod permissions;
+pub mod reads;
 pub mod relations;
 pub mod server;
 pub mod state;

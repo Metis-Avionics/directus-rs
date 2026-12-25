@@ -1,0 +1,32 @@
+{
+  "generated_at": "2026-12-18T00:00:00Z",
+  "observations": [
+    {
+      "attack_ids": [
+        "T1068"
+      ],
+      "capec_id": "CAPEC-1",
+      "confidence": "high",
+      "cwe_id": "CWE-862",
+      "id": "grc2-create-gate-read-action-403-parity",
+      "remediation_ref": "Current-port parity for this cell is captured below and regression-gated by CO-E/CO-G plus privilege_candidate_paired_capture_current_port. The historical claim stays Inconclusive (MissingCapture{Port}) per mitred docs/verification-layer.md: the pre-fix port side was never captured, and this fixture does not mint a Verified verdict. Settling the historical claim needs a pre-fix port build booted on loopback beside the fork at the pinned head with identical seeding; settling the class needs the principal x route matrix, each cell its own paired capture.",
+      "request_excerpt": "POST /permissions {policy, collection:grc2_authors, action:create, fields:*, permissions:null, validation:null} as read persona (read row on grc2_authors, no create row on directus_permissions) \u2192 oracle 403 collection-forbidden (captures row 60); current port 403 with byte-identical normalized body (hermetic capture below); pre-fix port 200 remains prose-only in findings-apply-path.json",
+      "severity": "high",
+      "title": "Apply-path create gate ran the read action \u2014 non-entitled principals wrote permission rows answered 200 (the worked precedent)",
+      "tool_id": "grc2-create-gate"
+    }
+  ],
+  "scan_kind": "active",
+  "scan_meta": {
+    "battery": "cargo test -p directus_api --test grc2_apply_path privilege_candidate_paired_capture_current_port",
+    "contract": ".scanning/findings-schema.json",
+    "contributing_files": "apply-path-captures.json, findings-apply-path.json",
+    "provenance": "Paired capture for the privilege candidate grc2-create-gate-read-action-403-parity, current-port side, recorded 2026-12-18 by hermetic in-process dispatch (tower oneshot, seeded sqlite fixture, no socket). The oracle side is the recorded fork capture only: apply-path-captures.json row 60 (permissions-read-arbiter-v6, fork 127.0.0.1:8070, head 4302fe6eafc81c15edf74f57789a123af2f1d085, captured 2026-12-15), stack-stripped normalization. Closure: the fork checkout /home/mint/directus does not exist in this environment, so no live oracle or live port instance was contacted; the port capture is hermetic, not a live differential run. Machine-checked by privilege_candidate_paired_capture_current_port, which re-dispatches the probe and requires byte equality with port_capture.body.",
+    "target_ref_note": "target_ref names the recorded oracle origin (schema requires loopback origin); the port side was hermetic in-process dispatch, no socket",
+    "paired_capture_json": "{\"absent\":[\"pre-fix port capture (the historical 200 exists only as prose in findings-apply-path.json; irrecoverable without re-running a pre-fix build beside the fork)\",\"live current-port capture beside a live oracle with identical seeding (fork checkout /home/mint/directus absent in this environment; hermetic capture only)\",\"matrix cells beyond read x POST /permissions (plain/service/anonymous/bad-token/narrowed-fields; /collections, /relations, /policies, batch lane, update/delete actions)\"],\"candidate_id\":\"grc2-create-gate-read-action-403-parity\",\"oracle_capture\":{\"body_normalized\":\"{\\\"errors\\\":[{\\\"message\\\":\\\"You don't have permission to access collection \\\\\\\"directus_permissions\\\\\\\" or it does not exist. Queried in root.\\\",\\\"extensions\\\":{\\\"reason\\\":\\\"You don't have permission to access collection \\\\\\\"directus_permissions\\\\\\\" or it does not exist. Queried in root.\\\",\\\"code\\\":\\\"FORBIDDEN\\\"}}]}\",\"normalization\":\"dev-mode extensions.stack stripped ONLY\",\"side\":\"oracle\",\"source\":\"goldens/grc/apply-path-captures.json row 60 (permissions-read-arbiter-v6), fork http://127.0.0.1:8070, head 4302fe6eafc81c15edf74f57789a123af2f1d085\",\"status\":403},\"port_capture\":{\"body\":\"{\\\"errors\\\":[{\\\"message\\\":\\\"You don't have permission to access collection \\\\\\\"directus_permissions\\\\\\\" or it does not exist. Queried in root.\\\",\\\"extensions\\\":{\\\"reason\\\":\\\"You don't have permission to access collection \\\\\\\"directus_permissions\\\\\\\" or it does not exist. Queried in root.\\\",\\\"code\\\":\\\"FORBIDDEN\\\"}}]}\",\"normalization\":\"none (the rung renders no extensions.stack in-process)\",\"side\":\"port\",\"source\":\"hermetic in-process dispatch 2026-12-18 (grc2_apply_path.rs fixture, sqlite in-memory, tower oneshot); re-verified byte-for-byte on every battery run by privilege_candidate_paired_capture_current_port\",\"status\":403},\"probe\":{\"body\":{\"action\":\"create\",\"collection\":\"grc2_authors\",\"fields\":\"*\",\"permissions\":null,\"policy\":\"grc2-policy-read\",\"validation\":null},\"credential_slot\":\"read persona static token (fixture constant, not a secret)\",\"method\":\"POST\",\"path\":\"/permissions\",\"persona\":\"read\",\"seeding\":\"hermetic fixture personas (grc2_apply_path.rs SEED_ROWS) plus one admin-granted row through the rung: directus_permissions {policy: grc2-policy-read, collection: grc2_authors, action: read, fields: *, permissions: null, validation: null}; no create row on directus_permissions. Oracle-side seeding as recorded in apply-path-captures.json personas (row 44's 401 was the stale-token state; row 60 is the settled 403 state this probe reproduces).\"},\"verdict_note\":\"Current-port cell parity: oracle 403 and port 403 with byte-identical normalized bodies. Historical candidate: Inconclusive (MissingCapture{Port}), LLR 0 \\u2014 unchanged by this fixture.\"}",
+    "paired_capture_encoding": "scan_meta string because mitred.findings/v1 additionalProperties=false has no capture-pair structure (the verification-layer gap); parse paired_capture_json for the structured pair"
+  },
+  "schema": "mitred.findings/v1",
+  "target_ref": "http://127.0.0.1:8070",
+  "tool": "aggregate"
+}
