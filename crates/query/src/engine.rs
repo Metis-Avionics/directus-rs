@@ -35,15 +35,30 @@ impl Engine<'_> {
         self.db.dialect()
     }
 
-    fn merged_permission_filter(&self) -> Option<Value> {
+    fn merged_permission_filter(&self) -> Result<Option<Value>, DirectusError> {
         let mut merged: Option<Value> = None;
 
         for row in &self.gate_rows {
             let Some(filter) = &row.permissions else {
                 continue;
             };
-            if filter.as_object().is_none_or(|map| map.is_empty()) {
+            // Fail closed (2026-12-19 sweep, HIGH): only a literal {}
+            // permission filter means unrestricted. A non-object filter
+            // (unparsed JSON text, array, scalar) was previously SKIPPED,
+            // silently dropping the row-level restriction. Refuse loud.
+            // A literal null filter is the stored "no restriction"
+            // (fork parity), like `{}`. Every other non-object refuses.
+            if filter.is_null() {
                 continue;
+            }
+            match filter.as_object() {
+                Some(map) if map.is_empty() => continue,
+                Some(_) => {}
+                None => {
+                    return Err(invalid_query(
+                        "Invalid permission filter: expected an object",
+                    ));
+                }
             }
 
             merged = Some(match merged {
@@ -52,7 +67,7 @@ impl Engine<'_> {
             });
         }
 
-        merged
+        Ok(merged)
     }
 
     /// `readByQuery` port — shaped items.
@@ -221,11 +236,14 @@ impl Engine<'_> {
             collection,
             meta,
             query.filter.as_ref(),
-            self.merged_permission_filter().as_ref(),
+            self.merged_permission_filter()?.as_ref(),
         )?;
 
         if let Some(search) = &query.search {
-            render_search_group(&mut statement, collection, meta, search)?;
+            // Non-admin search rides the permission rows' field allowlist
+            // (dogfood 2026-12-18); admin / `*` grants stay unrestricted.
+            let allowed = search_allowed_fields(&self.gate_rows);
+            render_search_group(&mut statement, collection, meta, search, allowed.as_ref())?;
         }
 
         // ORDER BY (fork sort; relational paths register their joins).
@@ -326,7 +344,7 @@ impl Engine<'_> {
                 &child.related_collection,
                 related_meta,
                 deep.get("filter"),
-                self.merged_permission_filter().as_ref(),
+                self.merged_permission_filter()?.as_ref(),
             )?;
 
             let mut pk_fragment = String::from('(');
@@ -440,7 +458,7 @@ impl Engine<'_> {
             collection,
             meta,
             query.filter.as_ref(),
-            self.merged_permission_filter().as_ref(),
+            self.merged_permission_filter()?.as_ref(),
         )?;
 
         if let Some(group) = &query.group
@@ -554,7 +572,7 @@ impl Engine<'_> {
             collection,
             meta,
             filter,
-            self.merged_permission_filter().as_ref(),
+            self.merged_permission_filter()?.as_ref(),
         )?;
 
         let sql = statement.into_sql();
@@ -689,6 +707,163 @@ impl Engine<'_> {
         }
 
         Ok(Value::Object(row))
+    }
+
+    /// Key bind with the PG uuid cast (sqlx declares text; the fork's
+    /// untyped driver param coerces server-side — see `cast_suffix`).
+    fn push_key_bind(&self, sql: &mut Sql, meta: &RegistryCollection, key: &str) {
+        let pk_type = meta
+            .fields
+            .get(&meta.primary)
+            .map(|field| field.r#type.as_str())
+            .unwrap_or_default();
+        match pk_type {
+            "integer" | "bigInteger" => {
+                sql.push_bind(Value::from(key.parse::<i64>().unwrap_or_default()));
+            }
+            "uuid" => {
+                sql.push_bind(Value::String(key.to_owned()));
+                sql.push_raw(&directus_db::cast_suffix(self.dialect(), "uuid"));
+            }
+            _ => sql.push_bind(Value::String(key.to_owned())),
+        }
+    }
+
+    /// One UPDATE statement for `key` (batch callers compose several into
+    /// a single transaction). Unknown fields refuse with the create path's
+    /// field-access Forbidden bytes; the primary key itself is never
+    /// rewritten by an update payload (fork strips it in updateOne).
+    pub fn update_statement(
+        &self,
+        collection: &str,
+        key: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Sql, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+        validate_key(meta, key)?;
+
+        let mut statement = Sql::empty();
+        statement.push_raw("UPDATE ");
+        statement.push_raw(&self.dialect().quote_identifier(collection));
+        statement.push_raw(" SET ");
+
+        let mut first = true;
+        for (field, value) in payload {
+            if field == &meta.primary {
+                continue;
+            }
+            let Some(column) = meta.fields.get(field) else {
+                return Err(DirectusError::Forbidden {
+                    reason: Some(format!(
+                        "You don't have permission to access field \"{field}\" in collection \"{collection}\" or it does not exist. Queried in root."
+                    )),
+                });
+            };
+            if column.alias {
+                return Err(DirectusError::Forbidden {
+                    reason: Some(format!(
+                        "You don't have permission to access field \"{field}\" in collection \"{collection}\" or it does not exist. Queried in root."
+                    )),
+                });
+            }
+            if !first {
+                statement.push_raw(", ");
+            }
+            first = false;
+            statement.push_raw(&self.dialect().quote_identifier(&column.field));
+            statement.push_raw(" = ");
+            statement.push_bind(cast_write_value(column, value));
+            if column.r#type == "uuid" {
+                statement.push_raw(&directus_db::cast_suffix(self.dialect(), "uuid"));
+            }
+        }
+
+        if first {
+            return Err(DirectusError::InvalidPayload {
+                reason: "No fields were provided".into(),
+            });
+        }
+
+        statement.push_raw(" WHERE ");
+        statement.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        statement.push_raw(" = ");
+        self.push_key_bind(&mut statement, meta, key);
+        Ok(statement)
+    }
+
+    /// One DELETE statement for `key`.
+    pub fn delete_statement(&self, collection: &str, key: &str) -> Result<Sql, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+        validate_key(meta, key)?;
+
+        let mut statement = Sql::empty();
+        statement.push_raw("DELETE FROM ");
+        statement.push_raw(&self.dialect().quote_identifier(collection));
+        statement.push_raw(" WHERE ");
+        statement.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        statement.push_raw(" = ");
+        self.push_key_bind(&mut statement, meta, key);
+        Ok(statement)
+    }
+
+    /// Read-back of one row by key in registry field order (fork
+    /// updateOne → readByQuery on the key). Missing → plain Forbidden
+    /// (readOne privacy semantics).
+    pub async fn read_back_by_key(
+        &self,
+        collection: &str,
+        key: &str,
+    ) -> Result<Value, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+        validate_key(meta, key)?;
+
+        let mut select = Sql::empty();
+        select.push_raw("SELECT ");
+        select.push_raw(
+            &meta
+                .field_order
+                .iter()
+                .map(|field| self.dialect().quote_identifier(field))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        select.push_raw(" FROM ");
+        select.push_raw(&self.dialect().quote_identifier(collection));
+        select.push_raw(" WHERE ");
+        select.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        select.push_raw(" = ");
+        self.push_key_bind(&mut select, meta, key);
+
+        let rows = self.db.fetch_rows(&select).await.map_err(db_error)?;
+        let mut row = rows
+            .into_iter()
+            .next()
+            .ok_or(DirectusError::Forbidden { reason: None })?;
+        for (name, value) in row.iter_mut() {
+            if let Some(field) = meta.fields.get(name) {
+                crate::lower::shape_payload_value(Some(field), value);
+            }
+        }
+        // Registry field order on the wire (RowMap order is driver order).
+        let mut object = Map::new();
+        for field in &meta.field_order {
+            if let Some(value) = row.remove(field) {
+                object.insert(field.clone(), value);
+            }
+        }
+        for (name, value) in row {
+            object.insert(name, value);
+        }
+        Ok(Value::Object(object))
     }
 
     /// Shaping with the selection's requested-key order (`*.*` capture:
@@ -899,3 +1074,68 @@ use crate::lower::Statement as LowerStatement;
 
 #[allow(unused)]
 fn _unused(_: RelationKind) {}
+
+/// Field allowlist for the search oracle: `None` = unrestricted (admin —
+/// no gate rows — or an explicit `*` grant); otherwise the union of the
+/// rows' granted fields. Round two (2026-12-19): a row whose `fields`
+/// cell was null/empty (`None`) previously counted as unrestricted here
+/// while `validate_path_permissions` granted it nothing — search became
+/// a substring oracle over fields the caller was never granted. `None`
+/// now contributes no fields, matching the gate.
+fn search_allowed_fields(
+    gate_rows: &[directus_permissions::policy::PermissionRow],
+) -> Option<std::collections::BTreeSet<String>> {
+    if gate_rows.is_empty()
+        || gate_rows.iter().any(|row| {
+            row.fields
+                .as_ref()
+                .is_some_and(|fields| fields.iter().any(|field| field == "*"))
+        })
+    {
+        return None;
+    }
+    Some(
+        gate_rows
+            .iter()
+            .filter_map(|row| row.fields.as_ref())
+            .flat_map(|fields| fields.iter().cloned())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+    use directus_permissions::policy::PermissionRow;
+
+    fn row(fields: Option<Vec<String>>) -> PermissionRow {
+        PermissionRow {
+            policy: "p".to_owned(),
+            collection: "posts".to_owned(),
+            action: "read".to_owned(),
+            fields,
+            permissions: None,
+            validation: None,
+            raw: Default::default(),
+        }
+    }
+
+    /// Round two: null-fields rows grant no search fields; only admin
+    /// (no rows) or an explicit `*` is unrestricted.
+    #[test]
+    fn search_allowlist_null_fields_grant_nothing() {
+        assert_eq!(search_allowed_fields(&[]), None);
+        assert_eq!(
+            search_allowed_fields(&[row(Some(vec!["*".to_owned()]))]),
+            None
+        );
+        assert_eq!(
+            search_allowed_fields(&[row(None)]),
+            Some(std::collections::BTreeSet::new())
+        );
+        assert_eq!(
+            search_allowed_fields(&[row(None), row(Some(vec!["title".to_owned()]))]),
+            Some(std::collections::BTreeSet::from(["title".to_owned()]))
+        );
+    }
+}

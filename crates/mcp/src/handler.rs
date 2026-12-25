@@ -60,7 +60,7 @@ impl DirectusMcpServer {
             .extensions
             .get::<Accountability>()
             .cloned()
-            .unwrap_or_else(|| Accountability::public("127.0.0.1"))
+            .unwrap_or_else(|| Accountability::public(""))
     }
 
     /// The caller identity the DataAccess gate resolves (opaque json
@@ -95,15 +95,26 @@ pub enum ToolMode {
 impl ToolMode {
     /// Parse the fork's query (`req.query?.['tool_mode'] === 'registry'`).
     pub fn from_query(query: Option<&str>) -> Self {
+        // Harden6b S3: registry only on exactly one `tool_mode=registry`
+        // occurrence. Duplicates are ambiguous (fork qs parses them to
+        // an array, `=== 'registry'` false) and resolve to legacy —
+        // ambiguity never widens the tool surface.
+        let mut seen = 0usize;
+        let mut registry = false;
         if let Some(query) = query {
             for pair in query.split('&') {
                 let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                if key == "tool_mode" && value == "registry" {
-                    return ToolMode::Registry;
+                if key == "tool_mode" {
+                    seen += 1;
+                    registry = value == "registry";
                 }
             }
         }
-        ToolMode::Legacy
+        if seen == 1 && registry {
+            ToolMode::Registry
+        } else {
+            ToolMode::Legacy
+        }
     }
 }
 
@@ -154,7 +165,12 @@ impl ServerHandler for DirectusMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         if tool_mode_of(&context.extensions) == ToolMode::Registry {
-            return registry_root_call(self, request.name.as_ref(), request.arguments);
+            return registry_root_call(
+                self,
+                request.name.as_ref(),
+                request.arguments,
+                &DirectusMcpServer::accountability(&context),
+            );
         }
         dispatch_tool(
             self,
@@ -223,6 +239,18 @@ pub(crate) fn dispatch_tool(
         .and_then(Value::as_str);
     if !server.settings.allow_deletes && spec.deletes_gated && action == Some("delete") {
         return delete_disabled_result();
+    }
+
+    // Fail-closed action vocabulary (2026-12-19 sweep): an action-carrying
+    // tool accepts exactly the fork's zod union. Previously any other
+    // action string ("DELETE", "destroy", garbage, non-string) fell
+    // through the delete gate into the WRITE dispatch — a delete-gate
+    // bypass shape the moment the store seam wires a real DataAccess.
+    if spec.deletes_gated && !matches!(action, Some("read" | "create" | "update" | "delete")) {
+        return execution_error_result([(
+            "Invalid action: expected one of read, create, update, delete",
+            Some("INVALID_PAYLOAD"),
+        )]);
     }
 
     // The invariant: the tool reaches data only through DataAccess.
@@ -307,6 +335,7 @@ fn registry_root_call(
     server: &DirectusMcpServer,
     name: &str,
     arguments: Option<JsonObject>,
+    accountability: &Accountability,
 ) -> Result<CallToolResponse, ErrorData> {
     match name {
         "search" => search_result(),
@@ -332,18 +361,14 @@ fn registry_root_call(
                 .as_ref()
                 .and_then(|args| args.get("input"))
                 .and_then(|input| input.as_object().cloned());
-            // Root execution rides the public identity when the transport
-            // did not resolve one (tests); the M4 accountability hop will
-            // thread the caller through the registry mount like the fork.
-            let accountability = Accountability::public("127.0.0.1");
-            match call_data_access(server, spec, &accountability, inner_args) {
-                Ok(outcome) => data_outcome_result(outcome),
-                Err(error) => Err(ErrorData::new(
-                    ErrorCode::INTERNAL_ERROR,
-                    error.message(),
-                    None,
-                )),
-            }
+            // Dogfood 2026-12-18: registry `execute` rides the SAME gate
+            // stack and caller accountability as legacy dispatch. It
+            // previously called DataAccess directly as a fabricated
+            // public loopback identity, skipping the admin/delete/
+            // system-prompt gates — contained only while the sole
+            // root-exposure tool is read-only and DataAccess valves.
+            let _ = spec;
+            dispatch_tool(server, inner, inner_args, accountability)
         }
         _ => Err(unknown_tool_protocol_error(name)),
     }
@@ -712,6 +737,35 @@ mod tests {
         assert_eq!(errors[0]["code"], "INVALID_PAYLOAD");
     }
 
+    /// Fail-open sweep 2026-12-19: action spellings outside the fork union
+    /// ("DELETE", garbage, missing) refuse and never reach DataAccess —
+    /// previously they bypassed the delete gate into the write dispatch.
+    #[test]
+    fn unknown_action_spellings_refuse_before_data_access() {
+        let access = RecordingAccess::new();
+        let handler = server(Arc::new(access.clone()));
+        for action in ["DELETE", "destroy", "Read", ""] {
+            let response = dispatch_tool(
+                &handler,
+                "items",
+                args(json!({ "action": action, "collection": "articles", "keys": ["1"] })),
+                &admin(),
+            )
+            .expect("refusal is a value");
+            let errors = error_array(response);
+            assert_eq!(errors[0]["code"], "INVALID_PAYLOAD", "action {action:?}");
+        }
+        let response = dispatch_tool(
+            &handler,
+            "items",
+            args(json!({ "collection": "articles" })),
+            &admin(),
+        )
+        .expect("refusal is a value");
+        assert_eq!(error_array(response)[0]["code"], "INVALID_PAYLOAD");
+        assert!(access.drained().is_empty(), "no DataAccess call may ride");
+    }
+
     /// `systemPromptEnabled` off removes the system-prompt tool (unknown
     /// toolset member, exactly as the fork's legacy branch renders).
     #[test]
@@ -758,6 +812,7 @@ mod tests {
                     .unwrap()
                     .clone(),
             ),
+            &admin(),
         )
         .expect_err("execute of a non-root catalog tool refuses");
         assert!(
@@ -767,12 +822,36 @@ mod tests {
         );
     }
 
+    /// Dogfood 2026-12-18: registry `execute` threads the caller's
+    /// accountability into DataAccess (no fabricated public identity).
+    #[test]
+    fn registry_execute_threads_caller_accountability() {
+        let access = RecordingAccess::new();
+        let handler = server(Arc::new(access.clone()));
+        let response = registry_root_call(
+            &handler,
+            "execute",
+            Some(
+                json!({ "name": "schema", "input": { "collection": "articles" } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            &admin(),
+        )
+        .expect("execute runs");
+        let _ = response;
+        let log = access.drained();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].contains("\"admin\":true"), "{log:?}");
+    }
+
     /// `search` is catalog-only metadata (readonly; no DataAccess call).
     #[test]
     fn search_is_catalog_metadata_without_data_access() {
         let access = RecordingAccess::new();
         let handler = server(Arc::new(access.clone()));
-        let response = registry_root_call(&handler, "search", None).expect("search runs");
+        let response = registry_root_call(&handler, "search", None, &admin()).expect("search runs");
         let CallToolResponse::Complete(result) = response else {
             panic!("unexpected protocol response");
         };
@@ -840,5 +919,30 @@ mod tests {
         .expect("valves are values");
         let errors = error_array(response);
         assert_eq!(errors[0]["code"], "INVALID_PAYLOAD");
+    }
+
+    /// Harden6b S3: duplicate/conflicting `tool_mode` params resolve to
+    /// the LESS permissive mode (fork: duplicate query keys parse to an
+    /// array, `=== 'registry'` is false). Ambiguity never widens.
+    #[test]
+    fn harden6b_duplicate_tool_mode_never_widens_to_registry() {
+        assert_eq!(
+            ToolMode::from_query(Some("tool_mode=registry")),
+            ToolMode::Registry
+        );
+        for query in [
+            "tool_mode=legacy&tool_mode=registry",
+            "tool_mode=registry&tool_mode=legacy",
+            "tool_mode=registry&tool_mode=registry",
+            "tool_mode=Registry",
+            "tool_mode=registry%00",
+            "tool_mode[]=registry",
+        ] {
+            assert_eq!(
+                ToolMode::from_query(Some(query)),
+                ToolMode::Legacy,
+                "{query:?} must stay legacy"
+            );
+        }
     }
 }

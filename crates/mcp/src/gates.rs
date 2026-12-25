@@ -47,9 +47,14 @@ impl McpSettings {
         let system_prompt = std::env::var("MCP_SYSTEM_PROMPT")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        let system_prompt_enabled = std::env::var("MCP_SYSTEM_PROMPT_ENABLED")
-            .map(|raw| raw.trim() != "false" && raw.trim() != "0")
-            .unwrap_or(true);
+        // Strict parse (2026-12-19 sweep): absent keeps the fork default
+        // (enabled); an explicit true/1/on enables; anything else —
+        // including garbage — disables. The previous
+        // not-false-means-true read turned a typo into an enabled tool.
+        let system_prompt_enabled = match std::env::var("MCP_SYSTEM_PROMPT_ENABLED") {
+            Err(_) => true,
+            Ok(raw) => matches!(raw.trim(), "true" | "1" | "on"),
+        };
         let public_url = std::env::var("PUBLIC_URL").unwrap_or_default().to_owned();
         Self {
             mcp_enabled: enabled,
