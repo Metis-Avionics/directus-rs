@@ -30,9 +30,9 @@ loom.workspace = true
 [features]
 # Compile gate for the uniform loom discipline. `directus-xtest` has no lock-free
 # hot path (every shared structure is under std::sync::Mutex, which loom cannot
-# model), so the gate is compile-only by default and the tiny model in
-# tests/loom.rs (completion-order independence of the shadow report) runs behind
-# `cargo xtask ci --loom`. See tests/loom.rs and docs/CONFORMANCE.md §6.
+# model); the tiny model in tests/loom.rs (completion-order independence of
+# the shadow report) EXECUTES in xtask gate slot 6 (`loom`) since 2026-12-19.
+# See tests/loom.rs and docs/CONFORMANCE.md §6.
 loom-tests = []
 
 [[bin]]

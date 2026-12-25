@@ -20,6 +20,23 @@
 //! honestly reports the migration valve: every call returns
 //! [`DirectusError::NotImplemented`], so the router falls back to the Node
 //! rung instead of pretending data access works.
+//!
+//! ## Scaffold disposition (2026-12-19 audit: built, discarded, or valved)
+//!
+//! * `DataAccess` / [`PlaceholderDataAccess`] — **fail-closed valve, kept.**
+//!   Building a "minimal real" store here without the permission gate behind
+//!   it would break the crate's core invariant (gate inside the store, never
+//!   fetch-then-filter) and could serve ungated projections. The valve is
+//!   the safe disposition until the platform wave wires the gated
+//!   implementation; callers (mcp, ext-host evidence, flows) already handle
+//!   `NotImplemented` as ladder control flow.
+//! * [`CasRepository`] — **fail-closed valve added**
+//!   ([`UnavailableCasRepository`]). The trait previously had no
+//!   implementation at all (trait-only scaffold). An in-memory CAS that
+//!   trusts a caller-supplied digest would be poisonable (first writer wins
+//!   under any digest, bytes never verified), so a fake-real CAS is worse
+//!   than the valve; the real CAS must verify `digest == hash(bytes)` with
+//!   the `daf-crypto` digest contract before `put_if_absent` can succeed.
 
 use directus_core::DirectusResult;
 use directus_core::error::DirectusError;
@@ -143,6 +160,24 @@ impl DataAccess for PlaceholderDataAccess {
     }
 }
 
+/// Fail-closed [`CasRepository`] valve: the CAS counterpart of
+/// [`PlaceholderDataAccess`]. Every operation reports
+/// [`DirectusError::NotImplemented`] until a digest-verifying CAS lands;
+/// it never stores bytes under an unverified digest and never reports a
+/// miss (`Ok(None)`) for content it cannot know about.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableCasRepository;
+
+impl CasRepository for UnavailableCasRepository {
+    fn put_if_absent(&self, _digest: &Digest, _bytes: &[u8]) -> DirectusResult<bool> {
+        Err(DirectusError::NotImplemented)
+    }
+
+    fn read(&self, _digest: &Digest) -> DirectusResult<Option<Vec<u8>>> {
+        Err(DirectusError::NotImplemented)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +204,20 @@ mod tests {
         let error = access
             .persist(&caller, &RecordRef::new("articles", "1"), b"{}")
             .expect_err("M0 store never persists");
+        assert_eq!(error.code(), "NOT_IMPLEMENTED");
+    }
+
+    #[test]
+    fn unavailable_cas_is_a_fail_closed_valve_not_a_fake_miss() {
+        let cas = UnavailableCasRepository;
+        let digest = Digest::new("sha3-256", "deadbeef");
+        let error = cas
+            .put_if_absent(&digest, b"bytes")
+            .expect_err("valve CAS never stores under an unverified digest");
+        assert!(error.is_not_implemented());
+        let error = cas
+            .read(&digest)
+            .expect_err("valve CAS never fabricates a miss");
         assert_eq!(error.code(), "NOT_IMPLEMENTED");
     }
 

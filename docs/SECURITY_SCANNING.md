@@ -25,9 +25,9 @@ scope of any scan — including sqlmap's write probes, by construction.
 **Runner locality:** GitHub Actions jobs do not share a loopback. The `setup`
 job (build → boot → curl ping → state assertions) is the canonical boot proof;
 each scan job boots its OWN throwaway target on its own runner through the same
-xtask entrypoint and seed. The boot is deterministic (same fixture seed ⇒ same
-DB bytes, same token, same endpoint manifest), so this is not a weaker
-guarantee than a shared instance — it is the same posture, replicated.
+xtask entrypoint and seed. The seeded surface and endpoint manifest are
+deterministic; the token is not (real login over per-boot credentials, §3) —
+same posture, replicated, not same bytes.
 
 ## 2. What runs when
 
@@ -46,19 +46,34 @@ BOTH postures (destructive classes are out of scope for CI); `fuzz` stays
 excluded weekly because fuzzing of the query grammar is sqlmap's dedicated
 weekly job — one tool per class of probe, findings still merge.
 
-## 3. Auth — the honest, recorded decision
+## 3. Auth — real login (fixture token retired 2026-12-18)
 
-There is **no login route yet** (crates/api/src/state.rs documents the M4
-seam), so the scanners authenticate with the **known fixture token**: at every
-boot, `scan-target` seeds the session row and mints the fork-shaped HS256 JWT
-via `directus_auth::jwt::sign_access_jwt` with the committed fixture SECRET (a
-test constant in the selftest — not a credential). The token is published in
-`target/scan-target.state.json`; the ZAP jobs hand it to the action via
-`ZAP_AUTH_HEADER`/`ZAP_AUTH_HEADER_VALUE` (the action's supported channel);
-nuclei/sqlmap receive it as an `Authorization: Bearer` header/flag. Full
-decision record: `.zap/README.md`. No token lives in any workflow, cache, or
-variable store; there is nothing secret to leak (but the target is throwaway
-regardless — secrets would not be safe here by policy either).
+The M4 login route landed, so the known-fixture-token crutch is gone. At
+every boot, `scan-target` (xtask/src/tasks/scan_target.rs):
+
+1. seeds the fixture surface plus the login-path extension (user
+   email/password/provider columns, `directus_settings`,
+   `directus_activity`, `directus_shares` — the auth_login battery shape);
+2. generates the scan persona's password per boot, stores only its argon2
+   hash (`directus_auth::hash_password`), and boots the api child with a
+   per-boot random `SECRET` — the committed fixture constant signs nothing;
+3. after `/server/ping`, `POST /auth/login`s over loopback as the seeded
+   **admin** persona (the scan surface is the admin surface — stated, not
+   implied) and asserts an authenticated probe (`GET /items/authors` 200)
+   before publishing anything. Login/probe failure fails the boot closed:
+   no scan window on a silently-unauthenticated target;
+4. publishes `token` (access), `refresh_token`, `token_expires_ms` and
+   `auth_mode: "login"` in `target/scan-target.state.json` (pre-login the
+   file reads `token: null` / `auth_mode: "login-pending"` — consumers
+   poll for a non-null token), and `POST /auth/logout`s at teardown.
+
+TTL trade-off (recorded): static-header tools (ZAP/nuclei/sqlmap) cannot
+rotate mid-stage, so the child boots with scan-only
+`ACCESS_TOKEN_TTL = hold + 900s` instead of the fork-default 15m; the
+refresh token in the state file allows rotation between stages. No
+credential lives in any workflow, cache, or variable store; the persona
+password and `SECRET` are never published at all. Decision record:
+`.zap/README.md`.
 
 ## 4. Findings schema v1 (the ontology contract)
 
@@ -180,13 +195,14 @@ The target's reachable surface (fixture registry `crates/xtest/fixtures/` →
 * `/items/{collection}` POST create + the removed
   `POST /items/:collection/query` (documented 404 parity target) — write
   vectors on the throwaway DB only;
-* token surfaces: anonymous, bad-token, admin (the minted fixture token) —
+* token surfaces: anonymous, bad-token, admin (the real-login token, §3) —
   auth-boundary negatives are exercised by the harness (`negative.rs`), while
   the scanners verify the perimeter ZAP-style (unauth reachability, header
   handling, error-envelope information exposure).
 
-Not yet reachable (hence not scanned): /auth/* login/session endpoints (M4
-seam), GraphQL (M-phase), cookie sessions, file/storage endpoints, the admin
-UI (M5 decision). The scan wave widens with the surface; the endpoint manifest
-is derived from the fixture registry, so surface growth flows into sqlmap and
-ZAP automatically.
+Reachable but not yet in the fixture registry (hence not scanned):
+/auth/login·refresh·logout themselves (exercised by the boot login/probe/
+logout, not yet scanner fixtures), GraphQL (M-phase), cookie sessions,
+file/storage endpoints, the admin UI (M5 decision). The scan wave widens
+with the surface; the endpoint manifest is derived from the fixture
+registry, so surface growth flows into sqlmap and ZAP automatically.

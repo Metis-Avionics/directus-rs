@@ -11,7 +11,7 @@
 //! (pg/sqlite keep definition order; MySQL 8/9's data dictionary returns
 //! alphabetical — see `introspect_mysql` (private).
 
-use directus_db::{Db, DbError};
+use directus_db::{Db, DbError, RowMap, Transaction};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -321,76 +321,125 @@ struct MySqlTableAccumulator {
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
 
-async fn introspect_sqlite(db: &Db) -> Result<DbIntrospection, DbError> {
-    let rows = db
-        .fetch_rows(&directus_db::Sql::raw(
-            "SELECT name FROM sqlite_master WHERE type IN ('table','view') ORDER BY name",
-        ))
-        .await?;
+/// Scoped introspection for the named tables (round-five registry
+/// refresh). `None` on dialects without a scoped reader — the caller
+/// falls back to a full rebuild, never a partial guess.
+pub async fn introspect_tables(
+    db: &Db,
+    names: &[String],
+) -> Option<Result<DbIntrospection, DbError>> {
+    match db {
+        Db::Sqlite(_) => Some(introspect_sqlite_scoped(db, Some(names)).await),
+        _ => None,
+    }
+}
 
-    let mut tables = BTreeMap::new();
+async fn introspect_sqlite(db: &Db) -> Result<DbIntrospection, DbError> {
+    introspect_sqlite_scoped(db, None).await
+}
+
+/// Scoped introspection inside a caller-pinned read scope
+/// ([`Db::begin_read_scope`], round-six state-growth fix): the registry
+/// refresh runs its three slices on ONE connection so a create pays at
+/// most one schema reparse for the refresh, not one per slice.
+/// Sqlite-only by construction — the caller checks the dialect and
+/// falls back to a full rebuild elsewhere, never a partial guess.
+pub async fn introspect_tables_in_scope(
+    scope: &mut Transaction<'_>,
+    names: &[String],
+) -> Result<DbIntrospection, DbError> {
+    if names.is_empty() {
+        return Ok(DbIntrospection::default());
+    }
+    let rows = scope.fetch_rows(&sqlite_catalog_sql(Some(names))).await?;
+    Ok(parse_sqlite_catalog(rows))
+}
+
+async fn introspect_sqlite_scoped(
+    db: &Db,
+    only: Option<&[String]>,
+) -> Result<DbIntrospection, DbError> {
+    if let Some(names) = only
+        && names.is_empty()
+    {
+        return Ok(DbIntrospection::default());
+    }
+    let rows = db.fetch_rows(&sqlite_catalog_sql(only)).await?;
+    Ok(parse_sqlite_catalog(rows))
+}
+
+/// The one catalog query (see [`parse_sqlite_catalog`] for why).
+fn sqlite_catalog_sql(only: Option<&[String]>) -> directus_db::Sql {
+    // Round-five collections-collapse fix (2026-12-19): ONE catalog query
+    // for every table's columns instead of one `PRAGMA table_info` round
+    // trip per table. `build_schema` runs on every schema invalidate
+    // (every collection create), so the old shape cost O(tables)
+    // sequential pool checkouts per create (~1 ms/table measured, growing
+    // without bound as collections accumulate). `pragma_table_info` as a
+    // table-valued function returns the identical rows the PRAGMA did,
+    // `cid`-ordered, views included.
+    let mut sql = directus_db::Sql::raw(
+        "SELECT m.name AS tbl, p.name AS name, p.type AS type, \
+         p.\"notnull\" AS \"notnull\", p.dflt_value AS dflt_value, p.pk AS pk \
+         FROM sqlite_master m JOIN pragma_table_info(m.name) p \
+         WHERE m.type IN ('table','view')",
+    );
+    if let Some(names) = only {
+        let placeholders = vec!["?"; names.len()].join(", ");
+        sql.text
+            .push_str(&format!(" AND m.name IN ({placeholders})"));
+        sql.binds = names.iter().cloned().map(Value::String).collect();
+    }
+    sql.text.push_str(" ORDER BY m.name, p.cid");
+    sql
+}
+
+/// Catalog rows → tables, identical for pool and pinned-scope reads.
+fn parse_sqlite_catalog(rows: Vec<RowMap>) -> DbIntrospection {
+    let mut tables: BTreeMap<String, DbTable> = BTreeMap::new();
 
     for row in rows {
-        let Some(name) = row.get("name").and_then(Value::as_str) else {
+        let Some(table_name) = row.get("tbl").and_then(Value::as_str) else {
             continue;
         };
 
         // SQLite internal tables (sqlite_*) are not collections in the fork.
-        if name.starts_with("sqlite_") {
+        if table_name.starts_with("sqlite_") {
             continue;
         }
 
-        let table = introspect_sqlite_table(db, name).await?;
-        tables.insert(name.to_owned(), table);
-    }
-
-    Ok(DbIntrospection { tables })
-}
-
-async fn introspect_sqlite_table(db: &Db, table: &str) -> Result<DbTable, DbError> {
-    // PRAGMA result: (cid, name, type, notnull, dflt_value, pk).
-    let mut pragma = directus_db::Sql::raw("PRAGMA table_info(\"");
-    pragma.text.push_str(&table.replace('"', "\"\""));
-    pragma.text.push_str("\")");
-
-    let rows = db.fetch_rows(&pragma).await?;
-
-    let mut columns = Vec::new();
-    let mut primary_key: Option<String> = None;
-
-    for row in rows {
         let Some(column_name) = row.get("name").and_then(Value::as_str) else {
             continue;
         };
 
-        let data_type = row
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let table = tables
+            .entry(table_name.to_owned())
+            .or_insert_with(|| DbTable {
+                name: table_name.to_owned(),
+                columns: Vec::new(),
+                primary_key: None,
+            });
 
-        let not_null = row.get("notnull").and_then(Value::as_i64).unwrap_or(0) != 0;
-        let default_value = row.get("dflt_value").cloned().unwrap_or(Value::Null);
         let pk = row.get("pk").and_then(Value::as_i64).unwrap_or(0);
 
-        if pk > 0 && primary_key.is_none() {
+        if pk > 0 && table.primary_key.is_none() {
             // First pk column wins (fork reports a single `primary`).
-            primary_key = Some(column_name.to_owned());
+            table.primary_key = Some(column_name.to_owned());
         }
 
-        columns.push(DbColumn {
+        table.columns.push(DbColumn {
             name: column_name.to_owned(),
-            data_type,
-            not_null,
-            default_value,
+            data_type: row
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            not_null: row.get("notnull").and_then(Value::as_i64).unwrap_or(0) != 0,
+            default_value: row.get("dflt_value").cloned().unwrap_or(Value::Null),
         });
     }
 
-    Ok(DbTable {
-        name: table.to_owned(),
-        columns,
-        primary_key,
-    })
+    DbIntrospection { tables }
 }
 
 // ── Postgres ─────────────────────────────────────────────────────────────────

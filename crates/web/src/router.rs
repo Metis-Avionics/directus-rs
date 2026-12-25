@@ -115,6 +115,13 @@ pub fn asset_mount_from_env(env_value: Option<&std::ffi::OsStr>) -> Option<PathB
 /// and nothing else — additive to the api crate by construction.
 pub fn router() -> axum::Router {
     let prefix = console_scope_prefix();
+    // RUSTSEC-2026-0253 closure (docs/ADVERSARIAL-DOGFOOD-2026-12-18.md):
+    // `ServeConfig::new()` leaves dioxus-server's incremental renderer
+    // (ISRG) disabled (`incremental: None`), so its `InMemoryCache` — the
+    // sole `lru::LruCache` instantiation in the tree, keyed by `String` —
+    // is never constructed and `LruCache::pop()` is unreachable from this
+    // binary. Enabling the incremental renderer re-opens that advisory and
+    // requires re-audit first; the unit test below is the tripwire.
     let config = ServeConfig::new();
     // The dioxus walk only happens through `serve_dioxus_application` — and
     // it panics on an unreadable dir — so the mount decision runs FIRST,
@@ -159,6 +166,34 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// RUSTSEC-2026-0253 tripwire: the production half of this module must
+    /// never enable dioxus-server's incremental renderer (ISRG). That cache
+    /// is the only `lru::LruCache` in the dependency tree (`lru 0.16.4` via
+    /// dioxus-server 0.7.10, whose `lru = "0.16.0"` requirement cannot reach
+    /// the fixed `>= 0.18.2`); with `ServeConfig::new()` it is never
+    /// constructed, so the advisory's `pop()` path is unreachable. Turning
+    /// ISRG on is a deliberate act that must re-audit the advisory (and
+    /// delete this test) rather than slip in as a config tweak.
+    #[test]
+    fn incremental_renderer_stays_disabled_rustsec_2026_0253() {
+        let source = include_str!("router.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production half of router.rs");
+        assert!(
+            production.contains("ServeConfig::new()"),
+            "console config must stay ServeConfig::new() (ISRG disabled)"
+        );
+        for needle in [".incremental(", "IncrementalRendererConfig"] {
+            assert!(
+                !production.contains(needle),
+                "ISRG enablement ({needle}) re-opens RUSTSEC-2026-0253; \
+                 re-audit lru reachability before enabling"
+            );
+        }
     }
 
     /// The router is scoped and additive: constructible, and the prefix it

@@ -7,6 +7,15 @@
 
 use serde_json::{Map, Value};
 
+/// Bracket-nesting cap (dogfood 2026-12-18): the recursive descent below
+/// (and every later filter walk) must not be stack-exhaustible by a key
+/// like `a[a][a][a]…`. Legitimate Directus shapes nest a handful of
+/// segments (filter → relation → field → operator, deep → field →
+/// _filter → field → operator); 32 is generous headroom. Over-deep keys
+/// collapse to one literal top-level key, which no parameter reader
+/// recognises — fail closed, never a deep structure.
+const MAX_KEY_SEGMENTS: usize = 32;
+
 /// Parse a raw query string (without the leading `?`) into the nested map
 /// express delivers as `req.query`. `+` decodes to a space (qs default);
 /// invalid percent sequences stay literal (qs decode fallback).
@@ -23,7 +32,12 @@ pub fn parse_qs(input: &str) -> Map<String, Value> {
             None => (pair, ""),
         };
 
-        insert_path(&mut root, &split_key(key), Value::String(decode(value)));
+        let segments = split_key(key);
+        if segments.len() > MAX_KEY_SEGMENTS {
+            root.insert(decode(key), Value::String(decode(value)));
+            continue;
+        }
+        insert_path(&mut root, &segments, Value::String(decode(value)));
     }
 
     root
@@ -283,6 +297,25 @@ mod tests {
         assert_eq!(
             parse("filter[tags.tag][_in]=[rust]"),
             json!({ "filter": { "tags.tag": { "_in": "[rust]" } } })
+        );
+    }
+    #[test]
+    fn over_deep_bracket_nesting_collapses_to_a_literal_key() {
+        let mut key = String::from("filter");
+        for _ in 0..5000 {
+            key.push_str("[a]");
+        }
+        let parsed = parse_qs(&format!("{key}=x&fields=id"));
+        assert!(!parsed.contains_key("filter"), "no deep filter structure");
+        assert_eq!(parsed["fields"], Value::String("id".into()));
+    }
+
+    #[test]
+    fn legitimate_deep_filter_shape_still_parses() {
+        let parsed = parse_qs("deep[author][_filter][name][_eq]=Ada");
+        assert_eq!(
+            parsed["deep"]["author"]["_filter"]["name"]["_eq"],
+            Value::String("Ada".into())
         );
     }
 }

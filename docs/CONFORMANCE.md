@@ -1,6 +1,6 @@
 # CONFORMANCE.md — what "correct" means in directus-rs
 
-Status: scaffold (M0) · Oracle: Node fork `/home/mint/directus` · Fork reference commit:
+Status: living contract (M0 scaffold + M1 items-read + M4 auth-login evidence; §5a synced to source 2026-12-18, lane C) · Oracle: Node fork `/home/mint/directus` · Fork reference commit:
 `68857f7` ("Exclude deleted fields from export field defaults (#28601)")
 
 Behavioral parity is judged **only** against the Node fork. Upstream `directus/directus`
@@ -80,13 +80,11 @@ Capture checklist (fork-verify before M1 implementation):
       suffixes NOT exercised by the capture matrix (verify at their feature)
 - [ ] mssql/oracle placeholder rendering in captured generated SQL (M2+ rungs)
 - [x] filter operator set captured live against the fork: the full scalar family
-      (_eq/_neq/_gt/_gte/_lt/_lte/_in/_nin/_between/_between/_null/_nnull/
+      (_eq/_neq/_gt/_gte/_lt/_lte/_in/_nin/_between/_nbetween/_null/_nnull/
       _empty/_nempty/_contains/_ncontains/_icontains/_starts_with/…), plus the
       relational m2o path filter — all byte-matched by the shadow selftest
 
-## 6. M1 items-read self-evidence (shadow_selftest)
-
-## 5. Environment
+## 5. M1 items-read self-evidence (shadow_selftest)
 
 `crates/api/tests/shadow_selftest.rs` replays the canonical request matrix
 (56 captures from the live fork on :8061, fixture parity-seed.py shape) against
@@ -103,10 +101,18 @@ identical output hashes across 25 passes.
 ## 5a. M4 auth-login self-evidence (auth_login battery + crates/auth login)
 
 `POST /auth/login` · `/auth/refresh` · `/auth/logout` landed natively
-(crates/api/src/auth + crates/auth/src/login, 2026-12-15). Wire shapes pinned
-by the battery (`crates/api/tests/auth_login.rs`, 25 hermetic-sqlite tests
-bootstrapped from the selftest fixture identity + the REAL reference-DB
-argon2 hash) and fork citations live in the module docs:
+(crates/api/src/auth + crates/auth/src/login, 2026-12-15; fail-closed slice
+2026-12-18). Wire shapes pinned by the battery
+(`crates/api/tests/auth_login.rs`, **32 tests** at the 2026-12-18 sync —
+hermetic sqlite bootstrapped from the selftest fixture identity + the REAL
+reference-DB argon2 hash) and fork citations live in the module docs.
+**Scope warning (exact):** the battery is `#![cfg(feature = "loom-tests")]`
+— it runs only under
+`cargo test -p directus_api --features loom-tests --test auth_login`.
+The `cargo xtask ci` test slot is plain `cargo test --workspace` (no
+features) and the loom slot executes only the loom models, so the
+gate does **not** execute this battery (nor `shadow_selftest`, same gate);
+see §5c. Any "auth green" claim must name the loom-gated command.
 
 * login success: `{data: {expires, refresh_token, access_token}}` — fork
   key order (`local.ts:98-103`); `expires` = TTL ms (15m dev → 900000);
@@ -141,19 +147,89 @@ argon2 hash) and fork citations live in the module docs:
   quirk — the suspending attempt CONTINUES (`provider.login` runs before
   any status re-check), so a correct password on that attempt still returns
   tokens, and the USER_SUSPENDED taxonomy rides refresh only;
+  **superseded 2026-12-25 by the defensive auth rung** (below): the
+  fork's attacker-triggerable account suspension is no longer
+  reproduced — failures throttle per (ip, account) + per-ip,
+  checked before Argon2, and the account is never suspended by
+  login failures. This is a deliberate, recorded divergence from
+  fork parity (lockout DoS), not a parity claim;
 
-Seams (loud, named): TFA/TOTP verify (InvalidOtp refuse; TFA milestone),
-license-lock branch (unreachable until the license milestone),
-`enforce_tfa` claim (M4 policy-globals wave), revisions row on suspension
-(revisions milestone), non-admin fallback message on malformed JSON
+Fail-closed closures landed 2026-12-18 (source: `crates/api/src/auth/mod.rs`
+module docs, `crates/auth/src/{login,jwt}.rs`; each with a named battery
+test): empty `SECRET` refuses login/refresh with 503
+`SERVICE_UNAVAILABLE` before any credential check or session-row mutation
+(`empty_secret_refuses_login_and_refresh_without_side_effects` — no fork
+bytes exist for this arm, the fork refuses to boot without `SECRET`); JWT
+verify requires a numeric `exp` (`tampered_and_expired_access_tokens_refuse_on_items`
++ `crates/auth` jwt tests); `directus_auth::hash_password` mints fork-PHC
+argon2id hashes for seeding (`hash_password_mints_the_fork_phc_shape_and_roundtrips`,
+`crates/auth` login tests) and refuses empty passwords; OAuth/external
+providers unrouted (`ROUTE_NOT_FOUND` fallback;
+`non_default_provider_refuses_local_login`); logout deletes the session row
+(refresh + session-claim JWT die immediately; a session-claim-less access
+JWT stays valid until `exp`, fork-identical); refresh tokens rest verbatim
+in `directus_sessions.token` (fork oracle shape — recorded residual, not a
+claim of at-rest hashing); static user tokens do not expire (fork
+semantics). Authenticated scanning now rides this login path — the
+scan-target fixture token was replaced 2026-12-18 (docs/SECURITY_SCANNING.md §3).
+
+Seams (loud, named): license-lock branch (unreachable until the
+license milestone), revisions row on suspension (revisions
+milestone), non-admin fallback message on malformed JSON
 (500 `INTERNAL_SERVER_ERROR` bytes are fork-exact; the admin-branched
 verbatim parser text is engine-native).
 
-## 5. Environment
+Defensive auth rung (2026-12-25, Leo-authorised, local; deliberate
+fail-closed divergences from fork parity, each unit-tested in
+`crates/auth` / `crates/api` lib scope): `enforce_tfa` honoured at
+login/refresh/verify (unenrolled → `INVALID_OTP` refuse, static
+tokens refuse outright, claim minted when enforced; TOTP verify is
+real RFC 6238 with replay refusal — enrolment surface still
+absent); login throttle per (ip, account) + per-ip with bounded
+Argon2 concurrency and no suspension (above); password/email
+change requires current-password proof (self-service) and revokes
+session rows + pre-change access JWTs (in-process registry —
+restart/multi-instance limit recorded) + static token;
+share claims recheck the share row/date window every request and
+never carry admin/app; identity-cache invalidation on every
+identity-affecting write; weak `SECRET` (empty/<32 chars/known
+default/low diversity) refuses boot in `AppState::from_env`;
+static tokens stored SHA-256-hashed with a labelled
+legacy-plaintext migration-compat read that upgrades on first
+use. Refresh tokens still rest verbatim (residual above).
+
+## 5b. Environment
 
 Golden captures run with the fork pinned at its reference commit, a single postgres
 13 container, and `TZ=UTC`. Capture artifacts are committed only after review
 (`git add goldens/…`), never as scratch.
+
+## 5c. Remaining docs/source disagreements (explicit, 2026-12-18 sync)
+
+Recorded, not papered — each is either a gate-scope gap or an unverified
+claim, with the exact surface that would close it:
+
+1. **Gate does not run the loom-gated batteries.** `auth_login` (32),
+   `shadow_selftest`, the dialect replay batteries and `crates/auth`
+   `cross_boot` sit behind `loom-tests`; `cargo xtask ci`'s test slot
+   (`cargo test --workspace`, no features) compiles them empty and no CI
+   workflow enables the feature. Their evidence is real only when run by
+   the named feature-scoped commands. Closing this means a gate change
+   (feature-scoped test slot) with its contract pins — a program decision,
+   not a docs edit.
+2. **§1 table scope.** The M0-pinned rows are unit-tested as stated, but
+   the table does not cover the M1/M4 surfaces (§5/§5a carry those); do
+   not read §1 as the whole pinned surface.
+3. **Capture checklist (§4) open items stay open**: `ms()` rounding edges,
+   `/server/info` seed defaults, mssql/oracle placeholder rendering —
+   unchecked means unverified against the fork, not assumed.
+4. **Fork reference commit** `68857f7` (header) vs later capture waves
+   citing other fork heads in SESSION_NOTES (e.g. GRC-2 `4302fe6ea`):
+   captures are pinned to the head that produced them; this file's header
+   is the M0/M1 reference, not a claim every golden came from it.
+5. **§2/§3 are design, §6 is landed.** The blackbox/shadow-diff prose
+   predates the xtest harness; where they differ, §6 + the harness source
+   are the truth and §2/§3 are the intent they were built from.
 
 ## 6. Conformance harness (`crates/xtest`, W2)
 
@@ -199,6 +275,12 @@ the list-form aggregates (`aggregate_count_string_form`,
 With the flag OFF only the map-form fixture legitimately diverges; both modes
 carry named proof tests in the engine crate.
 
+Aggregate authorization (2026-12-25 C1 fix): every aggregate form,
+including `aggregate[count]=*`, requires the same collection read
+permission as a plain items read; anonymous/ungranted callers get the
+collection Forbidden envelope, never existence/cardinality. Regression:
+`crates/api/tests/migration_gaps_2026_12_25.rs`.
+
 ### 6.4 How M1 engine conformance is judged
 
 A state of the world where the M1 items read engine **passes** conformance:
@@ -223,13 +305,113 @@ cargo xtask soak --secs 30                # ≥2 iterations, 0 drift
 
 ### 6.5 Harness discipline (the mandate applied to itself)
 
-`cargo xtask ci` (7 steps: fmt-check → clippy → test → deny → loom-compile →
-contract → policy) runs the xtest battery: proptest at the normalizer/differ
+`cargo xtask ci` (9 steps: fmt-check → clippy → test → doc → deny →
+loom → contract → lint-rayon → policy; `GATE_FULL` in
+`xtask/src/main.rs`, pinned by `gate_order_is_nine_steps`) runs the xtest battery: proptest at the normalizer/differ
 trust boundaries (`tests/property.rs`), the negative suite for malformed
 fixtures/servers/garbage responses (`tests/negative.rs`), the machine-checked
 living.toml contract (`tests/contract.rs`, `include_str!` — fixtures = matrix
 declaration, goldens schema+coverage, gates list, 72de746 pin), the cfg-gated
-loom model (`tests/loom.rs`, compile-only by default — the harness has no
-lock-free hot path, so exhaustiveness there would be a claimed-not-delivered
-coverage; documented in the file), and the env-gated soak (`XTEST_SOAK=1`,
+loom models (xtest `tests/loom.rs`, ext-host/flows `loom_model.rs` —
+EXECUTED in gate slot 6 since 2026-12-19; before that compile-only /
+crate-local, an unexecuted-model gap closed by the unhappy-path audit,
+docs/UNHAPPY-PATH-2026-12-19.md), and the env-gated soak (`XTEST_SOAK=1`,
 else loud skip — never a fake pass).
+
+## 7. Adversarial dogfood campaign (2026-12-18)
+
+The campaign register is `docs/ADVERSARIAL-DOGFOOD-2026-12-18.md` with JSON
+twin `crates/api/tests/goldens/grc/findings-adversarial-dogfood.json`.
+Eleven issues were verified by pre-fix failing regression tests and fixed:
+peer-IP `ip_access`, search/deep field oracles, MCP gate/token handling,
+ext-host traversal/glob/env/request composition, query bracket depth and JWT
+padding malleability. The historical GRC privilege candidate remains
+Inconclusive without a pre-fix port capture; current code refutes the attack.
+Search/deep/IP changes are fail-closed security divergences if the absent
+Node fork behaves otherwise; fork reconciliation remains Leo's call. The
+`lru` RUSTSEC-2026-0253 path is linked but never constructed, guarded by a
+named test and documented deny ignores.
+
+## Recorded divergences — Leo decisions 2026-12-25
+
+Intentional, fail-closed, not fork parity: collection names over
+63 bytes refuse `INVALID_PAYLOAD` (fork accepts; Postgres would
+truncate); empty-array `POST /collections` refuses typed (no
+schema-rebuild side effect); bounded item-writer gate sheds typed
+429 under writer saturation; SQLite `synchronous=FULL` default
+(NORMAL opt-in only); Secure cookie/HSTS only when TLS-terminated
+behind `TRUSTED_PROXIES` (posture asserted whenever trusted
+proxies are configured, so proxy drift cannot silently drop it);
+disk-full surfaces typed 503; identity cache bounded; CORS exact-origin allowlist via
+`CORS_ORIGIN` (deny-by-absence otherwise); JWT identity recheck
+cached ≤5 s on reads, fresh on mutations.
+
+## Schema + identity read rungs (2026-12-25)
+
+`GET /collections[/{c}]`, `/fields[/{c}[/{f}]]`,
+`/relations[/{c}[/{f}]]`, `/users[/me|/{id}]`, `/roles[/{id}]`,
+`/policies[/{id}]`, `/permissions`, `/access` wired in the binary
+(`crates/api/src/reads.rs`). Privilege matrix vs Node 11.17.4
+loopback oracle: admin full; app-access filtered subsets (12 app
+system collections, own user/role, policies key omitted on roles);
+plain/anon typed 403 with fork reason bytes; `/users/me` plain
+`{id}`, app 19-field subset, anon 401. Differential 80 cells:
+status 80/80, normalized body 72/80 (SQLite scope). Recorded
+divergences: system-data synthesis incomplete (collections count,
+system fields, system relations stored-only, directus_users meta
+icon/template/archive), custom permission-row widening beyond
+app-access defaults not honoured (fail-closed). Postgres 16.16:
+reads 12/12 admin 200; rs login on PG 503s on session-insert uuid
+cast (pre-existing, corpus SI-06). Full `cargo xtask ci` owed.
+
+## Item update/delete rung (2026-12-25)
+
+`PATCH/DELETE /items/{collection}[/{id}]` wired in the binary,
+batch array / `{keys,data}` / `{query:{filter},data}` forms.
+Oracle Node 11.17.4 loopback (59 cells): admin missing-row
+PATCH/DELETE silent 204, batch missing skipped, empty batch
+PATCH 200 `{data:[]}` / DELETE 204, unknown admin fields dropped,
+write-only PATCH 204 (read-back masked to read-granted fields),
+mixed granted+ungranted batch 403 all-or-nothing. Differential
+22 cells: status 22/22, normalized body 22/22 (SQLite scope).
+Postgres 16.16: write matrix on Node-seeded DB incl. writer
+row-filter and ungranted-field 403s. Intentional divergence:
+bounded item-writer gate typed 429 (Leo decision, not fork
+parity). Not yet parity: nested relational payload writes,
+presets, activity/revisions side effects, singleton handling.
+Full `cargo xtask ci` owed.
+
+## THC-01..04 static defensive fix (2026-12-25)
+
+Intentional fail-closed divergences pending permission-gate
+integration: GraphQL roots admin-only (no full-table app read);
+flows/operations/revisions/dashboards reads admin-only with
+secret-key redaction in flow/operation options; presets,
+notifications, activity, shares and files app reads owner/row
+scoped; user token and share password masked; file replace/assets
+owner-or-admin, replace preserves uploaded_by. Static/unit scope
+only; no live verification claimed. Full `cargo xtask ci` owed.
+
+## GraphQL permission-aware rung (2026-12-25)
+
+Replaces the THC-01 admin-only GraphQL stopgap (base `7b011cf` +
+injection fix `4b4b682`, cherry-picked `cab9507` with the stricter
+admin-only shares/activity/notifications read union kept).
+Non-admin GraphQL reads are governed by `read` permission rows:
+field projection and row filters evaluated per row (a field from a
+policy that does not admit the row nulls). No permission row:
+app-access callers get a scoped system fallback (own user/file
+rows, own policies/permissions, roles/collections meta; flows
+refuse), plain callers refuse. Selection/aliases, `filter`
+(Directus operators, `_and`/`_or`/`_not`), `sort`, `limit`/
+`offset`/`page` and variables honoured; unknown roots/fields/
+args/filter fields/operators, fragments, directives, nested
+selections and mutations refuse `GRAPHQL_VALIDATION` — never
+ignored. Filtering/sorting on an ungranted field refuses (no
+oracle). Token/password/tfa/auth_data masked always, every table
+and caller, aliases included. Limits: no nested/relational
+selections, fragments, directives, mutations, search/aggregate
+args, or anonymous/public-policy GraphQL; rows fetched then
+gated in-process (no SQL pushdown). Static/unit scope only; no
+live/oracle verification claimed. Full `cargo xtask ci` owed.
+Corpus: `reports/graphql-permission-aware-corpus-2026-12-25.jsonl`.
