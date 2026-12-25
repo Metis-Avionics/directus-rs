@@ -14,17 +14,28 @@
 //! authentication, session rows and refresh/logout — is [`crate::login`],
 //! the `AuthenticationService.login/refresh/logout` port.
 
+pub mod hardening;
 pub mod jwt;
 pub mod login;
 pub mod verify;
 
+pub use hardening::{
+    ARGON2_MAX_CONCURRENT, Argon2Permit, MIN_SECRET_LEN, STATIC_TOKEN_HASH_PREFIX, argon2_permit,
+    hash_static_token, is_hashed_static_token, revoke_user_tokens, token_revoked, validate_secret,
+    verify_totp,
+};
 pub use jwt::{TokenClaims, decode_claims, is_directus_jwt, sign_access_jwt, verify_access_jwt};
 pub use login::{
-    AuthConfig, DEFAULT_AUTH_PROVIDER, Exhausted, LoginAttemptsLimiter, LoginContext, LoginInput,
-    LoginMode, LoginOptions, LoginOutcome, SessionRow, login_local, logout_local, nanoid64,
-    refresh_local, verify_password,
+    AuthConfig, DEFAULT_AUTH_PROVIDER, LOGIN_THROTTLE_MAX_PER_IP, LOGIN_THROTTLE_MAX_PER_PAIR,
+    LOGIN_THROTTLE_WINDOW, LoginAttemptsLimiter, LoginContext, LoginInput, LoginMode, LoginOptions,
+    LoginOutcome, SessionRow, hash_password, login_local, logout_local, nanoid64, refresh_local,
+    verify_password,
 };
-pub use verify::{VerifiedIdentity, fetch_global_access, fetch_roles_tree, verify_token};
+pub use verify::{
+    IDENTITY_CACHE_TTL, PolicyGlobals, VerifiedIdentity, fetch_global_access, fetch_policy_globals,
+    fetch_roles_tree, invalidate_identity_cache, revoke_user_sessions, verify_token,
+    verify_token_cached_read,
+};
 
 use std::fmt;
 

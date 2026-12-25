@@ -12,8 +12,16 @@
 //!   `admin_access` claims to be *present* (even as `null`).
 //!
 //! The crypto primitives (SHA-256, HMAC, base64url) are implemented here —
-//! no crypto dependency is authorized for M1, and password hashing
-//! (`generate-hash`) is explicitly out of scope (no login route yet).
+//! no crypto dependency was authorized for M1. Password hashing/verification
+//! lives in [`crate::login`] (argon2 PHC, fork parameters).
+//!
+//! Fail-closed closure (deliberate divergence, recorded 2026-12-18): a token
+//! whose `exp` is missing or non-numeric — or whose `nbf` is non-numeric —
+//! is `InvalidToken`. jsonwebtoken accepts a missing `exp`, but every fork
+//! mint (login/refresh/session/share) sets a numeric `exp`, so a no-expiry
+//! access token can only come from a hand-mint with the SECRET; refusing it
+//! keeps "access tokens always expire" true by construction. No fork wire
+//! bytes exist for this arm (the fork never mints such a token).
 
 use directus_core::error::DirectusError;
 
@@ -22,6 +30,17 @@ use directus_core::error::DirectusError;
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn b64url_decode(input: &str) -> Option<Vec<u8>> {
+    // Canonical unpadded base64url only (dogfood 2026-12-18): padding or
+    // trailing garbage after it made tokens malleable (the same claims +
+    // signature verifying under many spellings). Fork-minted tokens are
+    // unpadded; anything else refuses. Trailing-BIT malleability closed
+    // 2026-12-19 (unhappy-path audit): the final character's unused low
+    // bits made e.g. `...A`/`...B` decode to identical signature bytes —
+    // the re-encode equality at the end refuses every non-canonical
+    // spelling, not just padded ones.
+    if input.contains('=') || input.len() % 4 == 1 {
+        return None;
+    }
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut acc: u32 = 0;
     let mut bits = 0u32;
@@ -33,7 +52,6 @@ fn b64url_decode(input: &str) -> Option<Vec<u8>> {
             b'0'..=b'9' => ch - b'0' + 52,
             b'-' => 62,
             b'_' => 63,
-            b'=' => break, // padded (non-fork) form
             _ => return None,
         };
         acc = (acc << 6) | u32::from(value);
@@ -44,6 +62,9 @@ fn b64url_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
 
+    if b64url_encode(&out) != input {
+        return None;
+    }
     Some(out)
 }
 
@@ -82,7 +103,7 @@ const K256: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-fn sha256(input: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(input: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
@@ -185,6 +206,18 @@ pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 /// Verify an HS256 access token against `secret` and decode its claims, in the
 /// exact error mapping of the fork's `verifyJWT`/`verifyAccessJWT`.
 pub fn verify_access_jwt(token: &str, secret: &str) -> Result<serde_json::Value, DirectusError> {
+    // Fail-closed at the primitive (2026-12-19 fail-open sweep): an empty
+    // SECRET is a publicly-known HMAC key — anyone can hand-mint a token
+    // that verifies under it. `verify_token`/login already refuse this
+    // posture, but direct callers (the session-cookie refresh arm) reached
+    // this function without that guard. Same ServiceUnavailable shape the
+    // other empty-secret arms use.
+    if secret.is_empty() {
+        return Err(DirectusError::ServiceUnavailable {
+            service: "jwt".into(),
+            reason: "Couldn't verify token.".into(),
+        });
+    }
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
         // jsonwebtoken decodes even 1-part tokens for `isDirectusJWT`, but
@@ -220,21 +253,29 @@ pub fn verify_access_jwt(token: &str, secret: &str) -> Result<serde_json::Value,
     }
 
     // Expiration: numeric `exp` in past → TokenExpired; the fork maps
-    // TokenExpiredError → TokenExpiredError (401). Missing `exp` does not expire.
-    if let Some(exp) = payload.get("exp").and_then(serde_json::Value::as_f64) {
-        let now = unix_millis_now();
-        if now >= (exp * 1_000.0) as i64 {
-            return Err(DirectusError::TokenExpired);
-        }
+    // TokenExpiredError → TokenExpiredError (401). Missing or non-numeric
+    // `exp` → InvalidToken (fail-closed closure, module docs): a token that
+    // cannot prove it expires never verifies.
+    let Some(exp) = payload.get("exp").and_then(serde_json::Value::as_f64) else {
+        return Err(DirectusError::InvalidToken);
+    };
+    if !exp.is_finite() || unix_millis_now() >= (exp * 1_000.0) as i64 {
+        return Err(if exp.is_finite() {
+            DirectusError::TokenExpired
+        } else {
+            DirectusError::InvalidToken
+        });
     }
 
     // `nbf` (jsonwebtoken validates when present), fork-token compatible.
-    if payload
-        .get("nbf")
-        .and_then(serde_json::Value::as_f64)
-        .is_some_and(|nbf| unix_millis_now() < (nbf * 1_000.0) as i64)
-    {
-        return Err(DirectusError::InvalidToken);
+    // A present-but-non-numeric `nbf` is InvalidToken, never ignored.
+    if let Some(nbf) = payload.get("nbf") {
+        let Some(nbf) = nbf.as_f64().filter(|nbf| nbf.is_finite()) else {
+            return Err(DirectusError::InvalidToken);
+        };
+        if unix_millis_now() < (nbf * 1_000.0) as i64 {
+            return Err(DirectusError::InvalidToken);
+        }
     }
 
     // verifyAccessJWT: role / app_access / admin_access must be present
@@ -289,6 +330,9 @@ pub struct TokenClaims {
     pub session: Option<String>,
     /// Share id when the session rides a share link.
     pub share: Option<String>,
+    /// `iat` claim (unix seconds) — the revocation registry compares
+    /// it against password/email-change instants.
+    pub iat: Option<i64>,
 }
 
 impl TokenClaims {
@@ -318,6 +362,7 @@ impl TokenClaims {
                 .get("share")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
+            iat: payload.get("iat").and_then(serde_json::Value::as_i64),
         }
     }
 }
@@ -333,12 +378,11 @@ pub fn sign_access_jwt(
     header.insert("alg".into(), serde_json::Value::String("HS256".into()));
     header.insert("typ".into(), serde_json::Value::String("JWT".into()));
 
-    let head = serde_json::Value::Object(header)
-        .to_string()
-        .replace(" ", "");
-    let body = serde_json::Value::Object(claims.clone())
-        .to_string()
-        .replace(" ", "");
+    // serde_json's Display is already compact (JSON.stringify-shaped);
+    // stripping spaces textually would corrupt string claims containing
+    // spaces, so the serialized bytes ride verbatim.
+    let head = serde_json::Value::Object(header).to_string();
+    let body = serde_json::Value::Object(claims.clone()).to_string();
 
     let signing_input = format!(
         "{}.{}",
@@ -350,10 +394,13 @@ pub fn sign_access_jwt(
 }
 
 fn unix_millis_now() -> i64 {
+    // A pre-epoch system clock must fail CLOSED for expiry checks: epoch 0
+    // would make every token unexpired. i64::MAX reads as "after every
+    // exp", so verification refuses instead of admitting.
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
+        .unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -478,6 +525,25 @@ mod tests {
     }
 
     #[test]
+    fn padding_malleability_is_invalid_token() {
+        let token = signed_with(0, "k");
+        assert!(verify_access_jwt(&token, "k").is_ok());
+        for mutated in [
+            format!("{token}=garbage"),
+            format!("{token}="),
+            format!("{token}==x"),
+        ] {
+            assert!(
+                matches!(
+                    verify_access_jwt(&mutated, "k"),
+                    Err(DirectusError::InvalidToken)
+                ),
+                "{mutated}"
+            );
+        }
+    }
+
+    #[test]
     fn expired_tokens_report_token_expired() {
         let expired = signed_with(i64::MIN, "k");
         assert!(matches!(
@@ -501,10 +567,12 @@ mod tests {
         claims.insert("admin_access".into(), json!(false));
         let which = if timestamp == i64::MIN { "exp" } else { "nbf" };
         claims.insert(which.to_string(), json!(timestamp));
+        if which == "nbf" {
+            // a valid future exp, so the nbf arm is what refuses
+            claims.insert("exp".into(), json!(4102444800i64));
+        }
         let head = r#"{"alg":"HS256","typ":"JWT"}"#;
-        let body = serde_json::Value::Object(claims)
-            .to_string()
-            .replace(' ', "");
+        let body = serde_json::Value::Object(claims).to_string();
         let signing_input = format!(
             "{}.{}",
             b64url_encode(head.as_bytes()),
@@ -512,6 +580,91 @@ mod tests {
         );
         let signature = b64url_encode(&hmac_sha256(secret.as_bytes(), signing_input.as_bytes()));
         format!("{signing_input}.{signature}")
+    }
+
+    /// Fail-open sweep 2026-12-19: a token hand-minted under the EMPTY
+    /// secret (a publicly-known HMAC key) must refuse at this primitive,
+    /// not only at the callers that remembered to guard it.
+    #[test]
+    fn empty_secret_never_verifies_a_hand_minted_token() {
+        // nbf=0 + far-future exp: valid in every respect except the key.
+        let token = signed_with(0, "");
+        assert!(matches!(
+            verify_access_jwt(&token, ""),
+            Err(DirectusError::ServiceUnavailable { .. })
+        ));
+    }
+
+    /// Refusal table (fail-closed closure, module docs): a correctly-signed
+    /// token still refuses when it cannot prove expiry — missing `exp`,
+    /// string `exp`, string `nbf` — and a payload swapped under a valid
+    /// signature refuses on the HMAC.
+    #[test]
+    fn unprovable_expiry_and_swapped_payload_are_invalid_token() {
+        let base = |extra: &[(&str, serde_json::Value)]| {
+            let mut claims = serde_json::Map::new();
+            claims.insert("iss".into(), json!("directus"));
+            claims.insert("role".into(), json!("r"));
+            claims.insert("app_access".into(), json!(true));
+            claims.insert("admin_access".into(), json!(false));
+            for (key, value) in extra {
+                claims.insert((*key).into(), value.clone());
+            }
+            sign_access_jwt(&claims, "k")
+        };
+
+        for (label, token) in [
+            ("missing exp", base(&[])),
+            ("string exp", base(&[("exp", json!("4102444800"))])),
+            (
+                "string nbf",
+                base(&[("exp", json!(4102444800i64)), ("nbf", json!("0"))]),
+            ),
+            ("null exp", base(&[("exp", json!(null))])),
+        ] {
+            assert!(
+                matches!(
+                    verify_access_jwt(&token, "k"),
+                    Err(DirectusError::InvalidToken)
+                ),
+                "{label} must refuse"
+            );
+        }
+
+        // payload tamper: re-encode a privilege-escalated payload under the
+        // original signature — the HMAC refuses it.
+        let honest = base(&[("exp", json!(4102444800i64))]);
+        let signature = honest.rsplit('.').next().expect("signature segment");
+        let forged_body = b64url_encode(
+            br#"{"iss":"directus","role":"r","app_access":true,"admin_access":true,"exp":4102444800}"#,
+        );
+        let head = honest.split('.').next().expect("header segment");
+        let forged = format!("{head}.{forged_body}.{signature}");
+        assert!(matches!(
+            verify_access_jwt(&forged, "k"),
+            Err(DirectusError::InvalidToken)
+        ));
+        // wrong secret refuses the honest token too
+        assert!(matches!(
+            verify_access_jwt(&honest, "other-secret"),
+            Err(DirectusError::InvalidToken)
+        ));
+    }
+
+    /// String claims containing spaces survive signing byte-exact
+    /// (JSON.stringify preserves them; a textual space-strip corrupts them).
+    #[test]
+    fn sign_preserves_spaces_inside_string_claims() {
+        let mut claims = serde_json::Map::new();
+        claims.insert("iss".into(), json!("directus"));
+        claims.insert("role".into(), json!("role with spaces"));
+        claims.insert("app_access".into(), json!(true));
+        claims.insert("admin_access".into(), json!(false));
+        claims.insert("exp".into(), json!(4102444800i64));
+
+        let token = sign_access_jwt(&claims, "k");
+        let verified = verify_access_jwt(&token, "k").expect("verifies");
+        assert_eq!(verified["role"], json!("role with spaces"));
     }
 
     #[test]
