@@ -5,9 +5,10 @@
 //! model below pins exactly that shape (total registration under
 //! contention, unique id minting, no lost update).
 //!
-//! Gate: `cargo check -p directus-ext-host --features loom-tests --all-targets`
-//! (compile gate — the workspace xtask loom-compile step is xtest-scoped;
-//! this crate-local gate is the CONTRACT.toml [loom] row). When the engine
+//! Gate: `cargo test -p directus-ext-host --features loom-tests --lib
+//! loom_model` — executed by xtask gate slot 6 (`loom`) since 2026-12-19
+//! (before that: crate-local compile gate only, never run by `xtask ci`).
+//! When the engine
 //! loop lands and the hot path thickens (cross-runtime dispatch, budgets),
 //! the model grows: new states ride the SAME feature and the gate line.
 
