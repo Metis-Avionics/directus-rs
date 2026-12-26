@@ -1362,7 +1362,7 @@ impl GrcPack {
             // Static tokens hashed at rest (defensive rung); the
             // persona still presents the plaintext token.
             user.text(Value::String(directus_auth::hash_static_token(
-                &policy.token,
+                policy.token,
             )));
             statements.push(user.close());
         }

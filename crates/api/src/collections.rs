@@ -132,6 +132,17 @@ fn validate_batch_shape(
             reason: "\"collections\" must be a non-empty array".to_owned(),
         });
     }
+    // Lane A: each batch entry is DDL + meta writes in one
+    // transaction; cap the batch (admin-only, but one request must
+    // not hold the writer/schema path unboundedly).
+    if payloads.len() > 100 {
+        return Err(DirectusError::InvalidPayload {
+            reason: format!(
+                "Batch size {} exceeds the maximum of 100 collections per request",
+                payloads.len()
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -678,7 +689,7 @@ fn insert_pk_field_if_missing(fields: &mut Vec<Value>, collection: &str) {
     );
 }
 
-fn is_alias(field: &Value) -> bool {
+pub(crate) fn is_alias(field: &Value) -> bool {
     let node_type = field.get("type").and_then(Value::as_str).unwrap_or("");
     ALIAS_TYPES.contains(&node_type) || node_type == "unknown"
 }
@@ -797,7 +808,7 @@ fn sorted_field_meta_payloads(fields: &[Value]) -> Vec<Value> {
 /// # Errors
 /// `InvalidPayload` with the fork's `Illegal type passed` reason for node
 /// types outside the KNEX_TYPES + csv/hash vocabulary.
-fn ddl_column(field: &Value) -> Result<DdlColumn, DirectusError> {
+pub(crate) fn ddl_column(field: &Value) -> Result<DdlColumn, DirectusError> {
     let node_type = field.get("type").and_then(Value::as_str).unwrap_or("");
     let schema = field.get("schema").and_then(Value::as_object);
 
@@ -950,6 +961,9 @@ pub(crate) fn meta_row_insert(
         // placeholder to the column family, mirroring the untyped
         // knex/pg param. Numbers/booleans already bind typed.
         if !matches!(value, Value::Bool(_) | Value::Number(_)) {
+            // Null binds ride as text in the db layer, so a null into
+            // a typed column needs the family cast too (schema-apply
+            // PG proof 2026-12-25: directus_collections.sort null).
             let cast = match field.r#type.as_str() {
                 "uuid" => Some("uuid"),
                 "json" => Some("jsonb"),
@@ -957,6 +971,10 @@ pub(crate) fn meta_row_insert(
                 "dateTime" => Some("timestamp"),
                 "date" => Some("date"),
                 "time" => Some("time"),
+                "integer" if value.is_null() => Some("integer"),
+                "bigInteger" if value.is_null() => Some("bigint"),
+                "boolean" if value.is_null() => Some("boolean"),
+                "float" | "decimal" if value.is_null() => Some("double precision"),
                 _ => None,
             };
             if let Some(cast) = cast {

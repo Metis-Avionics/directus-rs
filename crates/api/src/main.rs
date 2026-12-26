@@ -45,12 +45,11 @@ async fn main() {
         .unwrap_or_else(|error| panic!("cannot bind {host}:{port}: {error}"));
 
     tracing::info!(%host, %port, "directus-rs api listening (M1 items-read rung)");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .unwrap_or_else(|error| panic!("server failed: {error}"));
+    // Bounded serve loop (lane A): connection cap + header-read
+    // timeout; bare axum::serve had neither configured.
+    directus_api::serve(listener, app)
+        .await
+        .unwrap_or_else(|error| panic!("server failed: {error}"));
 }
 
 /// `PORT` env parse: absent → fork default 8055; present must be a valid

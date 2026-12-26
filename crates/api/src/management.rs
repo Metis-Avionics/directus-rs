@@ -2,7 +2,7 @@
 //! management planes the strangler audit found unrouted — users, roles,
 //! policies, permissions, access (writes), files, flows, operations,
 //! presets, folders, settings (reads + writes), schema snapshot/diff,
-//! and a minimal GraphQL system endpoint.
+//! GraphQL lives in graphql.rs.
 //!
 //! Privilege posture, fail-closed: management writes are admin-only
 //! (custom permission rows widening non-admin management writes ride the
@@ -14,12 +14,9 @@
 //! scoping for app callers (THC-02/04 static fix); flows/operations
 //! definitions and revisions/dashboards reads are admin-only
 //! (THC-02/03). Plain/anon refuse typed FORBIDDEN. Schema admin-only.
-//! GraphQL: authenticated only, permission-aware (read permission
-//! rows govern field projection + row filters for non-admins;
-//! app-access fallback is owner/policy scoped on system roots;
-//! selection/filter/sort/limit honoured; unknown roots/fields/args
-//! refuse with a GraphQL error, never empty data; token/password
-//! masked always).
+//! GraphQL lives in `graphql.rs` (full rung, permission-filtered);
+//! the permission-aware management.rs variant was superseded in the
+//! 2026-12-26 union merge — its materialisation cap is ledgered.
 //!
 //! Writes pick payload keys to registry columns only; unknown keys
 //! refuse typed (no silent drop). User passwords are argon2-hashed via
@@ -28,8 +25,8 @@
 //!
 //! Defensive rung (2026-12-25): self-service password/email change
 //! requires current-password proof (`current_password`, proof-only,
-//! never stored) and revokes every session + pre-change access JWT
-//! + the static token; admin password reset revokes the same way;
+//! never stored) and revokes every session, pre-change access JWT
+//! and the static token; admin password reset revokes the same way;
 //! static tokens are stored SHA-256-hashed; identity-affecting
 //! writes invalidate the identity-recheck cache immediately.
 
@@ -54,7 +51,7 @@ pub(crate) fn forbidden_collection(collection: &str) -> DirectusError {
     }
 }
 
-fn require_admin(acc: &Accountability, table: &str) -> Result<(), DirectusError> {
+pub(crate) fn require_admin(acc: &Accountability, table: &str) -> Result<(), DirectusError> {
     if acc.admin {
         Ok(())
     } else {
@@ -81,7 +78,7 @@ fn cast_suffix(state: &AppState) -> &'static str {
     }
 }
 
-async fn fetch_all(
+pub(crate) async fn fetch_all(
     state: &AppState,
     table: &str,
 ) -> Result<Vec<Map<String, Value>>, DirectusError> {
@@ -89,6 +86,27 @@ async fn fetch_all(
     state
         .db
         .fetch_rows(&Sql::raw(format!("SELECT * FROM {q}")))
+        .await
+        .map_err(translate_db_error)
+}
+
+/// DOS-B-03: management list reads are bounded (1000-row ceiling
+/// until query-param pagination lands; fork default page is 100).
+pub(crate) const MANAGEMENT_LIST_MAX_ROWS: usize = 1000;
+
+/// `fetch_all` with a SQL LIMIT of cap+1 (lane A bound): proves
+/// over-cap without materialising the whole table. Callers that
+/// truncate (management lists) take `cap`; callers that refuse
+/// (GraphQL) check `len() > cap`.
+async fn fetch_capped(
+    state: &AppState,
+    table: &str,
+    cap: usize,
+) -> Result<Vec<Map<String, Value>>, DirectusError> {
+    let q = state.db.dialect().quote_identifier(table);
+    state
+        .db
+        .fetch_rows(&Sql::raw(format!("SELECT * FROM {q} LIMIT {}", cap + 1)))
         .await
         .map_err(translate_db_error)
 }
@@ -150,13 +168,67 @@ fn redact_secret_keys(value: &mut Value) {
     }
 }
 
+/// Settings credential keys (NODECVE-02/03, 2026-12-25): the
+/// settings row is runtime-shaped — a 12.8-seeded DB carries
+/// `ai_*_api_key`, `ai_*_compatible_headers`, `license_key`,
+/// `license_token`, `mcp_oauth_*` columns this build may not know.
+/// Name-pattern, fail-closed: credential-shaped string values are
+/// never served to any caller (admin included, matching the fork's
+/// `ai_openai_api_key` masking and this crate's unconditional
+/// token/password posture); header-shaped values (may carry an
+/// Authorization credential) are additionally hidden from
+/// non-admin app callers, the exact GHSA-r9xq-xp38-j4j3 leak shape.
+fn settings_credential_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "api_key",
+        "secret",
+        "token",
+        "password",
+        "credential",
+        "private_key",
+        "license_key",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+}
+
+fn mask_settings_credentials(shaped: &mut Value) {
+    let Value::Object(map) = shaped else { return };
+    for (key, value) in map.iter_mut() {
+        if settings_credential_key(key) && matches!(value, Value::String(text) if !text.is_empty())
+        {
+            *value = Value::String("**********".into());
+        }
+    }
+}
+
+/// Non-admin settings read: header-shaped values nulled on top of
+/// credential masking (already applied by `shaped`).
+fn mask_settings_for_app(shaped: &mut Value) {
+    mask_settings_credentials(shaped);
+    let Value::Object(map) = shaped else { return };
+    for (key, value) in map.iter_mut() {
+        if key.to_ascii_lowercase().contains("headers") && !value.is_null() {
+            *value = Value::Null;
+        }
+    }
+}
+
 fn mask_secrets(table: &str, shaped: &mut Value) {
+    if table == "directus_settings" {
+        mask_settings_credentials(shaped);
+    }
     let Value::Object(map) = shaped else { return };
     // Token/password masking is unconditional (every table, every
     // caller incl. admin, GraphQL included): a selected/granted
     // credential field never serves its stored value.
     if map.contains_key("password") {
-        let masked = if table == "directus_users" {
+        // Oracle masks user/share passwords as ********** (share:
+        // only when set); every other table's password nulls.
+        let masked = if table == "directus_users"
+            || (table == "directus_shares" && !map["password"].is_null())
+        {
             Value::String("**********".into())
         } else {
             Value::Null
@@ -237,6 +309,7 @@ pub(crate) fn shaped(state: &AppState, table: &str, row: Map<String, Value>) -> 
         "directus_roles" => &["children", "policies", "users"],
         "directus_policies" => &["users", "roles"],
         "directus_flows" => &["operations"],
+        "directus_dashboards" => &["panels"],
         _ => &[],
     };
     if let Value::Object(map) = &mut v {
@@ -307,11 +380,17 @@ fn bind_cast(state: &AppState, table: &str, column: &str) -> &'static str {
     }
 }
 
+/// Insert one row; returns the inserted `id` when the dialect can
+/// report it from the statement itself (lane C race hunt: the old
+/// read-back fetched the whole table and took the last row, so
+/// concurrent creators received each other's rows). Oracle returns
+/// `None` (recorded residual, caller falls back).
 pub(crate) async fn insert_row(
     state: &AppState,
     table: &str,
     fields: Vec<(String, Value)>,
-) -> Result<(), DirectusError> {
+) -> Result<Option<String>, DirectusError> {
+    let _writer_permit = crate::items::acquire_item_writer().await?;
     let d = state.db.dialect();
     let names: Vec<String> = fields.iter().map(|(k, _)| d.quote_identifier(k)).collect();
     let marks: Vec<String> = fields
@@ -325,11 +404,67 @@ pub(crate) async fn insert_row(
         marks.join(", ")
     ));
     sql.binds = fields.into_iter().map(|(_, v)| v).collect();
-    state
+    let dialect = state.db.dialect();
+    let mut tx = state
         .db
-        .execute_in_transaction(&[sql])
+        .begin_transaction()
         .await
-        .map_err(translate_db_error)
+        .map_err(translate_db_error)?;
+    let inserted_id = match dialect {
+        Dialect::Postgres | Dialect::CockroachDb | Dialect::Sqlite => {
+            sql.text.push_str(" RETURNING ");
+            sql.text.push_str(&dialect.quote_identifier("id"));
+            sql.text.push_str(" AS ");
+            sql.text.push_str(&dialect.quote_identifier("__created_pk"));
+            match tx.fetch_rows(&sql).await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.get("__created_pk").cloned())
+                    .map(|value| match value {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    }),
+                Err(error) => {
+                    tx.rollback().await;
+                    return Err(translate_db_error(error));
+                }
+            }
+        }
+        Dialect::MySql => {
+            if let Err(error) = tx.execute(&sql).await {
+                tx.rollback().await;
+                return Err(translate_db_error(error));
+            }
+            match tx
+                .fetch_rows(&Sql::raw("SELECT LAST_INSERT_ID() AS __created_pk"))
+                .await
+            {
+                Ok(rows) => rows
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.get("__created_pk").cloned())
+                    .filter(|value| !value.is_null() && value.as_i64() != Some(0))
+                    .map(|value| match value {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    }),
+                Err(error) => {
+                    tx.rollback().await;
+                    return Err(translate_db_error(error));
+                }
+            }
+        }
+        _ => {
+            if let Err(error) = tx.execute(&sql).await {
+                tx.rollback().await;
+                return Err(translate_db_error(error));
+            }
+            None
+        }
+    };
+    tx.commit().await.map_err(translate_db_error)?;
+    Ok(inserted_id)
 }
 
 pub(crate) async fn update_row(
@@ -337,7 +472,8 @@ pub(crate) async fn update_row(
     table: &str,
     id: &str,
     fields: Vec<(String, Value)>,
-) -> Result<(), DirectusError> {
+) -> Result<u64, DirectusError> {
+    let _writer_permit = crate::items::acquire_item_writer().await?;
     if fields.is_empty() {
         return Err(DirectusError::InvalidPayload {
             reason: "No data was provided".into(),
@@ -363,14 +499,16 @@ pub(crate) async fn update_row(
     ));
     sql.binds = fields.into_iter().map(|(_, v)| v).collect();
     sql.binds.push(Value::String(id.to_owned()));
-    state
+    let affected = state
         .db
-        .execute_in_transaction(&[sql])
+        .execute_in_transaction_affected(&[sql])
         .await
-        .map_err(translate_db_error)
+        .map_err(translate_db_error)?;
+    Ok(affected.into_iter().next().unwrap_or(0))
 }
 
 async fn delete_row(state: &AppState, table: &str, id: &str) -> Result<(), DirectusError> {
+    let _writer_permit = crate::items::acquire_item_writer().await?;
     let d = state.db.dialect();
     let mut sql = Sql::raw(format!(
         "DELETE FROM {} WHERE {}{} = ?",
@@ -396,11 +534,11 @@ fn parse_body(raw: &[u8]) -> Result<Map<String, Value>, DirectusError> {
 }
 
 /// Hash a plaintext user password in-place; already-hashed values pass.
-fn hash_user_password(payload: &mut Map<String, Value>) -> Result<(), DirectusError> {
+async fn hash_user_password(payload: &mut Map<String, Value>) -> Result<(), DirectusError> {
     if let Some(Value::String(pw)) = payload.get("password")
         && !pw.starts_with("$argon2")
     {
-        let hashed = directus_auth::hash_password(pw)?;
+        let hashed = directus_auth::hash_password_bounded(pw.clone()).await?;
         payload.insert("password".into(), Value::String(hashed));
     }
     Ok(())
@@ -466,8 +604,7 @@ async fn require_current_password(
         .get("password")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let _permit = directus_auth::argon2_permit()?;
-    directus_auth::verify_password(&proof, stored)
+    directus_auth::verify_password_bounded(proof, stored.to_owned()).await
 }
 
 /// Revoke everything a credential change must kill (defensive
@@ -500,6 +637,44 @@ async fn revoke_after_credential_change(
     Ok(())
 }
 
+/// Server-side create defaults (oracle shapes): preset layout/icon,
+/// notification status/sender/timestamp, share times_used, audit
+/// user_created/date_created where the table carries them.
+pub(crate) fn apply_create_defaults(
+    state: &AppState,
+    table: &str,
+    acc: &Accountability,
+    payload: &mut Map<String, Value>,
+) {
+    let cols = columns(state, table);
+    let set = |key: &str, value: Value, payload: &mut Map<String, Value>| {
+        if cols.iter().any(|c| c == key) && !payload.contains_key(key) {
+            payload.insert(key.into(), value);
+        }
+    };
+    match table {
+        "directus_presets" => {
+            set("layout", Value::String("tabular".into()), payload);
+            set("icon", Value::String("bookmark".into()), payload);
+        }
+        "directus_notifications" => {
+            set("status", Value::String("inbox".into()), payload);
+            if let Some(u) = &acc.user {
+                set("sender", Value::String(u.clone()), payload);
+            }
+            set("timestamp", Value::String(now_iso()), payload);
+        }
+        "directus_shares" => {
+            set("times_used", Value::Number(0.into()), payload);
+        }
+        _ => {}
+    }
+    if let Some(u) = &acc.user {
+        set("user_created", Value::String(u.clone()), payload);
+    }
+    set("date_created", Value::String(now_iso()), payload);
+}
+
 pub(crate) async fn create_impl(
     state: &AppState,
     table: &'static str,
@@ -508,10 +683,33 @@ pub(crate) async fn create_impl(
 ) -> Result<Response, DirectusError> {
     require_admin(acc, table)?;
     let mut payload = parse_body(raw)?;
-    if table == "directus_users" {
-        hash_user_password(&mut payload)?;
-        hash_static_token_payload(&mut payload);
+    if table == "directus_users" || table == "directus_shares" {
+        hash_user_password(&mut payload).await?;
+        if table == "directus_users" {
+            hash_static_token_payload(&mut payload);
+        }
     }
+    if table == "directus_translations" {
+        // Oracle: duplicate language+key refuses typed 400.
+        let lang = payload
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let key = payload
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let rows = fetch_all(state, table).await?;
+        if rows.iter().any(|r| {
+            r.get("language").and_then(Value::as_str) == Some(lang)
+                && r.get("key").and_then(Value::as_str) == Some(key)
+        }) {
+            return Err(DirectusError::InvalidPayload {
+                reason: "Duplicate key and language combination".into(),
+            });
+        }
+    }
+    apply_create_defaults(state, table, acc, &mut payload);
     // Generate uuid id when absent and the table carries an id column.
     let cols = columns(state, table);
     let mut generated_id: Option<String> = None;
@@ -532,12 +730,14 @@ pub(crate) async fn create_impl(
         }
     }
     let fields = pick(state, table, &payload)?;
-    insert_row(state, table, fields).await?;
+    let inserted_id = insert_row(state, table, fields).await?;
     if identity_table(table) {
         directus_auth::invalidate_identity_cache(None);
     }
-    // Read back: by generated/supplied id when known, else newest row.
-    let id = generated_id.or_else(|| {
+    // Read back by the inserted key (statement-reported, lane C),
+    // never by table position: concurrent creators must not cross
+    // rows. No positional fallback (fail closed below).
+    let id = inserted_id.or(generated_id).or_else(|| {
         payload
             .get("id")
             .and_then(|v| v.as_str())
@@ -546,13 +746,12 @@ pub(crate) async fn create_impl(
     if let Some(id) = id
         && let Some(row) = fetch_one(state, table, &id).await?
     {
-        return Ok(data(shaped(state, table, row)));
+        return Ok(data(shaped_filled(state, table, row).await));
     }
-    let rows = fetch_all(state, table).await?;
-    match rows.into_iter().last() {
-        Some(row) => Ok(data(shaped(state, table, row))),
-        None => Err(DirectusError::NotImplemented),
-    }
+    // No positional fallback: an unknown inserted key refuses
+    // rather than serving whichever row happens to be last
+    // (DOS-C-01 cross-creator shape).
+    Err(DirectusError::NotImplemented)
 }
 
 pub(crate) async fn update_impl(
@@ -587,8 +786,11 @@ pub(crate) async fn update_impl(
         }
         credential_change = password_change || email_change;
         static_token_replaced = payload.contains_key("token");
-        hash_user_password(&mut payload)?;
+        hash_user_password(&mut payload).await?;
         hash_static_token_payload(&mut payload);
+    } else if table == "directus_shares" {
+        payload.remove("current_password");
+        hash_user_password(&mut payload).await?;
     } else {
         payload.remove("current_password");
     }
@@ -615,7 +817,7 @@ pub(crate) async fn update_impl(
     let row = fetch_one(state, table, id)
         .await?
         .ok_or_else(|| forbidden_collection(table))?;
-    Ok(data(shaped(state, table, row)))
+    Ok(data(shaped_filled(state, table, row).await))
 }
 
 pub(crate) async fn delete_impl(
@@ -646,18 +848,27 @@ async fn read_many_impl(
     table: &'static str,
     acc: &Accountability,
 ) -> Result<Response, DirectusError> {
-    if admin_only_read(table) {
+    read_many_gate(state, table, acc, admin_only_read(table)).await
+}
+
+async fn read_many_gate(
+    state: &AppState,
+    table: &'static str,
+    acc: &Accountability,
+    admin_only: bool,
+) -> Result<Response, DirectusError> {
+    if admin_only {
         require_admin(acc, table)?;
     } else {
         require_admin_or_app(acc, table)?;
     }
-    let rows = fetch_all(state, table).await?;
-    Ok(data(Value::Array(
-        rows.into_iter()
-            .filter(|r| row_visible_to(table, r, acc))
-            .map(|r| shaped(state, table, r))
-            .collect(),
-    )))
+    let mut rows = fetch_capped(state, table, MANAGEMENT_LIST_MAX_ROWS).await?;
+    rows.truncate(MANAGEMENT_LIST_MAX_ROWS);
+    let mut out = Vec::new();
+    for r in rows.into_iter().filter(|r| row_visible_to(table, r, acc)) {
+        out.push(shaped_filled(state, table, r).await);
+    }
+    Ok(data(Value::Array(out)))
 }
 
 async fn read_one_impl(
@@ -666,7 +877,17 @@ async fn read_one_impl(
     id: &str,
     acc: &Accountability,
 ) -> Result<Response, DirectusError> {
-    if admin_only_read(table) {
+    read_one_gate(state, table, id, acc, admin_only_read(table)).await
+}
+
+async fn read_one_gate(
+    state: &AppState,
+    table: &'static str,
+    id: &str,
+    acc: &Accountability,
+    admin_only: bool,
+) -> Result<Response, DirectusError> {
+    if admin_only {
         require_admin(acc, table)?;
     } else {
         require_admin_or_app(acc, table)?;
@@ -675,7 +896,7 @@ async fn read_one_impl(
         .await?
         .filter(|r| row_visible_to(table, r, acc))
         .ok_or_else(|| forbidden_collection(table))?;
-    Ok(data(shaped(state, table, row)))
+    Ok(data(shaped_filled(state, table, row).await))
 }
 
 macro_rules! crud {
@@ -746,6 +967,31 @@ macro_rules! one {
     };
 }
 
+macro_rules! many_admin {
+    ($name:ident, $table:literal) => {
+        /// Management handler (admin-only read; see module docs).
+        pub async fn $name(State(state): State<AppState>, acc: Accountable) -> Response {
+            read_many_gate(&state, $table, &acc.0, true)
+                .await
+                .unwrap_or_else(|e| error_response(&e))
+        }
+    };
+}
+macro_rules! one_admin {
+    ($name:ident, $table:literal) => {
+        /// Management handler (admin-only read; see module docs).
+        pub async fn $name(
+            State(state): State<AppState>,
+            Path(id): Path<String>,
+            acc: Accountable,
+        ) -> Response {
+            read_one_gate(&state, $table, &id, &acc.0, true)
+                .await
+                .unwrap_or_else(|e| error_response(&e))
+        }
+    };
+}
+
 // Identity / policy writes (reads already routed in reads.rs).
 crud!(users_create, "directus_users");
 upd!(users_update, "directus_users");
@@ -771,7 +1017,31 @@ upd!(files_update, "directus_files");
 del!(files_delete, "directus_files");
 many!(flows_many, "directus_flows");
 one!(flows_one, "directus_flows");
-crud!(flows_create, "directus_flows");
+/// `POST /flows` — management create plus the labelled entitlement
+/// seam: when `ENTITLEMENT_FLOWS_LIMIT` is set (12.8 Core parity
+/// posture, e.g. 5), creation at/over the cap refuses 403
+/// `LIMIT_EXCEEDED` ("flows limit exceeded.", captured shape).
+/// Unset = no cap (11.17.4 parity; recorded divergence from 12.8
+/// Core, decision 2026-12-26 in `state.rs`).
+pub async fn flows_create(
+    State(state): State<AppState>,
+    acc: Accountable,
+    raw: axum::body::Bytes,
+) -> Response {
+    let run = async {
+        require_admin(&acc.0, "directus_flows")?;
+        if let Some(limit) = state.config.entitlement_flows_limit {
+            let existing = fetch_all(&state, "directus_flows").await?.len();
+            if existing >= limit {
+                return Err(DirectusError::LimitExceeded {
+                    category: "flows".into(),
+                });
+            }
+        }
+        create_impl(&state, "directus_flows", &acc.0, &raw).await
+    };
+    run.await.unwrap_or_else(|e| error_response(&e))
+}
 upd!(flows_update, "directus_flows");
 del!(flows_delete, "directus_flows");
 many!(operations_many, "directus_operations");
@@ -779,22 +1049,34 @@ one!(operations_one, "directus_operations");
 crud!(operations_create, "directus_operations");
 upd!(operations_update, "directus_operations");
 del!(operations_delete, "directus_operations");
-many!(presets_many, "directus_presets");
-one!(presets_one, "directus_presets");
-crud!(presets_create, "directus_presets");
-upd!(presets_update, "directus_presets");
-del!(presets_delete, "directus_presets");
+// presets: custom own-scoped handlers below (2026-12-26).
 many!(folders_many, "directus_folders");
 one!(folders_one, "directus_folders");
 crud!(folders_create, "directus_folders");
 upd!(folders_update, "directus_folders");
 del!(folders_delete, "directus_folders");
 many!(translations_many, "directus_translations");
-many!(dashboards_many, "directus_dashboards");
-many!(notifications_many, "directus_notifications");
-many!(shares_many, "directus_shares");
-many!(activity_many, "directus_activity");
-many!(revisions_many, "directus_revisions");
+one!(translations_one, "directus_translations");
+crud!(translations_create, "directus_translations");
+upd!(translations_update, "directus_translations");
+del!(translations_delete, "directus_translations");
+// Dashboards/panels: admin-only reads too (oracle app read 403).
+many_admin!(dashboards_many, "directus_dashboards");
+one_admin!(dashboards_one, "directus_dashboards");
+crud!(dashboards_create, "directus_dashboards");
+upd!(dashboards_update, "directus_dashboards");
+del!(dashboards_delete, "directus_dashboards");
+many_admin!(panels_many, "directus_panels");
+one_admin!(panels_one, "directus_panels");
+crud!(panels_create, "directus_panels");
+upd!(panels_update, "directus_panels");
+del!(panels_delete, "directus_panels");
+// notifications/shares/activity: custom scoped handlers below.
+upd!(shares_update, "directus_shares");
+del!(shares_delete, "directus_shares");
+// Revisions: admin-only read; oracle has no revert route (404).
+many_admin!(revisions_many, "directus_revisions");
+one_admin!(revisions_one, "directus_revisions");
 
 /// `PATCH /users/me` — self-service profile update, allowlisted.
 /// Privilege-bearing fields refuse typed; they are never dropped.
@@ -863,7 +1145,7 @@ pub async fn users_me_update(
         } else {
             payload.remove("current_password");
         }
-        hash_user_password(&mut payload)?;
+        hash_user_password(&mut payload).await?;
         let fields = pick(&state, "directus_users", &payload)?;
         if !fields.is_empty() {
             update_row(&state, "directus_users", &user_id, fields).await?;
@@ -887,7 +1169,13 @@ pub async fn settings_read(State(state): State<AppState>, acc: Accountable) -> R
         require_admin_or_app(&acc.0, "directus_settings")?;
         let rows = fetch_all(&state, "directus_settings").await?;
         match rows.into_iter().next() {
-            Some(row) => Ok(data(shaped(&state, "directus_settings", row))),
+            Some(row) => {
+                let mut shaped = shaped(&state, "directus_settings", row);
+                if !acc.0.admin {
+                    mask_settings_for_app(&mut shaped);
+                }
+                Ok(data(shaped))
+            }
             None => Ok(data(Value::Object(Map::new()))),
         }
     };
@@ -916,1133 +1204,22 @@ pub async fn settings_update(
             .unwrap_or_else(|| "1".into());
         let mut payload = parse_body(&raw)?;
         payload.remove("id");
+        // Directus 12.8.0: settings writes reject licence keys — they
+        // are not settings, and accepting them here would be a silent
+        // credential write. Refuse typed, never drop quietly.
+        for key in ["license_key", "license_token"] {
+            if payload.contains_key(key) {
+                return Err(DirectusError::InvalidPayload {
+                    reason: format!("\"{key}\" cannot be set through settings"),
+                });
+            }
+        }
         let fields = pick(&state, "directus_settings", &payload)?;
         update_row(&state, "directus_settings", &id, fields).await?;
         let row = fetch_one(&state, "directus_settings", &id)
             .await?
             .ok_or_else(|| forbidden_collection("directus_settings"))?;
         Ok(data(shaped(&state, "directus_settings", row)))
-    };
-    run.await
-        .unwrap_or_else(|e: DirectusError| error_response(&e))
-}
-
-/// `GET /schema/snapshot` — admin-only snapshot of collections/fields/
-/// relations meta (fork shape subset: version + collections/fields/
-/// relations arrays). System-data synthesis gaps ledgered in the pack.
-pub async fn schema_snapshot(State(state): State<AppState>, acc: Accountable) -> Response {
-    let run = async {
-        require_admin(&acc.0, "directus_collections")?;
-        let collections = fetch_all(&state, "directus_collections")
-            .await
-            .unwrap_or_default();
-        let fields = fetch_all(&state, "directus_fields")
-            .await
-            .unwrap_or_default();
-        let relations = fetch_all(&state, "directus_relations")
-            .await
-            .unwrap_or_default();
-        Ok(data(serde_json::json!({
-            "version": 1,
-            "directus": "11.17.4",
-            "vendor": match state.db.dialect() {
-                Dialect::Postgres | Dialect::CockroachDb => "postgres",
-                _ => "sqlite",
-            },
-            "collections": collections.into_iter().map(|r| shaped(&state, "directus_collections", r)).collect::<Vec<_>>(),
-            "fields": fields.into_iter().map(|r| shaped(&state, "directus_fields", r)).collect::<Vec<_>>(),
-            "systemFields": [
-                {"collection": "directus_activity", "field": "timestamp", "schema": {"is_indexed": true}},
-                {"collection": "directus_revisions", "field": "activity", "schema": {"is_indexed": true}},
-                {"collection": "directus_revisions", "field": "parent", "schema": {"is_indexed": true}}
-            ],
-            "relations": relations.into_iter().map(|r| shaped(&state, "directus_relations", r)).collect::<Vec<_>>(),
-        })))
-    };
-    run.await
-        .unwrap_or_else(|e: DirectusError| error_response(&e))
-}
-
-/// `POST /schema/diff` — admin-only; compares a posted snapshot's
-/// collection set against current meta and returns the collection-level
-/// diff. Field-level diff/apply is a later rung; an empty diff renders
-/// the fork's no-changes shape subset.
-pub async fn schema_diff(
-    State(state): State<AppState>,
-    acc: Accountable,
-    raw: axum::body::Bytes,
-) -> Response {
-    let run = async {
-        require_admin(&acc.0, "directus_collections")?;
-        let body = crate::body::strict_json_body(&raw)?;
-        if body.get("version").is_none() {
-            return Err(DirectusError::InvalidPayload {
-                reason: "\"version\" is required".into(),
-            });
-        }
-        let posted: Vec<String> = body
-            .get("collections")
-            .and_then(|c| c.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| {
-                        c.get("collection")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let current: Vec<String> = fetch_all(&state, "directus_collections")
-            .await
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|r| {
-                r.get("collection")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            })
-            .collect();
-        let added: Vec<&String> = posted.iter().filter(|c| !current.contains(c)).collect();
-        let removed: Vec<&String> = current.iter().filter(|c| !posted.contains(c)).collect();
-        Ok(data(serde_json::json!({
-            "collections": { "create": added, "delete": removed, "update": [] },
-            "fields": { "create": [], "delete": [], "update": [] },
-            "relations": { "create": [], "delete": [], "update": [] },
-        })))
-    };
-    run.await
-        .unwrap_or_else(|e: DirectusError| error_response(&e))
-}
-
-/// Permission-aware GraphQL rung (2026-12-25, replacing the THC-01
-/// admin-only stopgap). Non-admin reads are governed by the caller's
-/// `read` permission rows (field projection + row filter, evaluated
-/// per row so a field granted by one policy never rides a row only
-/// another policy admits). With no permission row, app-access
-/// callers get a scoped system fallback (own user/file rows, own
-/// policies/permissions, roles/collections meta; flows refuse);
-/// plain callers refuse. Selection, aliases, `filter`, `sort`,
-/// `limit`/`offset`/`page` and variables are honoured; unknown
-/// roots/fields/args/operators, fragments, directives, nested
-/// selections and mutations refuse typed — never silently ignored.
-/// Token/password masking is unconditional (see `mask_secrets`).
-#[derive(Debug, Clone, PartialEq)]
-struct GqlField {
-    alias: String,
-    name: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct GqlRoot {
-    alias: String,
-    name: String,
-    args: Map<String, Value>,
-    fields: Vec<GqlField>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Tok {
-    Name(String),
-    Str(String),
-    Num(Value),
-    Var(String),
-    Punct(char),
-}
-
-fn gql_tokenize(query: &str) -> Result<Vec<Tok>, String> {
-    let chars: Vec<char> = query.chars().collect();
-    let mut toks = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() || c == ',' {
-            i += 1;
-        } else if c == '#' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-        } else if c == '"' {
-            if chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') {
-                let mut j = i + 3;
-                let mut out = String::new();
-                loop {
-                    if j + 2 >= chars.len() {
-                        return Err("unterminated block string".into());
-                    }
-                    if chars[j] == '"' && chars[j + 1] == '"' && chars[j + 2] == '"' {
-                        break;
-                    }
-                    out.push(chars[j]);
-                    j += 1;
-                }
-                toks.push(Tok::Str(out));
-                i = j + 3;
-            } else {
-                let mut j = i + 1;
-                let mut out = String::new();
-                loop {
-                    match chars.get(j) {
-                        None | Some('\n') => return Err("unterminated string".into()),
-                        Some('"') => break,
-                        Some('\\') => {
-                            let esc = chars.get(j + 1).copied().unwrap_or_default();
-                            let decoded = match esc {
-                                '"' => '"',
-                                '\\' => '\\',
-                                '/' => '/',
-                                'b' => '\u{0008}',
-                                'f' => '\u{000c}',
-                                'n' => '\n',
-                                'r' => '\r',
-                                't' => '\t',
-                                'u' => {
-                                    let hex: String = chars.iter().skip(j + 2).take(4).collect();
-                                    let code = u32::from_str_radix(&hex, 16)
-                                        .map_err(|_| "bad unicode escape".to_string())?;
-                                    j += 4;
-                                    char::from_u32(code).unwrap_or('\u{fffd}')
-                                }
-                                _ => return Err("bad string escape".into()),
-                            };
-                            out.push(decoded);
-                            j += 2;
-                        }
-                        Some(other) => {
-                            out.push(*other);
-                            j += 1;
-                        }
-                    }
-                }
-                toks.push(Tok::Str(out));
-                i = j + 1;
-            }
-        } else if c == '$' {
-            let mut j = i + 1;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                j += 1;
-            }
-            if j == i + 1 {
-                return Err("bare $ in query".into());
-            }
-            toks.push(Tok::Var(chars[i + 1..j].iter().collect()));
-            i = j;
-        } else if c.is_ascii_alphabetic() || c == '_' {
-            let mut j = i;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                j += 1;
-            }
-            toks.push(Tok::Name(chars[i..j].iter().collect()));
-            i = j;
-        } else if c.is_ascii_digit()
-            || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
-        {
-            let mut j = i;
-            while j < chars.len()
-                && (chars[j].is_ascii_digit() || matches!(chars[j], '.' | 'e' | 'E' | '+' | '-'))
-            {
-                j += 1;
-            }
-            let raw: String = chars[i..j].iter().collect();
-            let value = raw
-                .parse::<i64>()
-                .map(|n| Value::Number(n.into()))
-                .or_else(|_| {
-                    raw.parse::<f64>()
-                        .ok()
-                        .and_then(serde_json::Number::from_f64)
-                        .map(Value::Number)
-                        .ok_or_else(|| format!("bad number {raw}"))
-                })?;
-            toks.push(Tok::Num(value));
-            i = j;
-        } else if "{}()[]:@!=|&".contains(c) {
-            toks.push(Tok::Punct(c));
-            i += 1;
-        } else {
-            // Fragments (...), directives handled at parse, anything
-            // else is refused rather than skipped.
-            return Err(format!("unexpected character {c:?} in query"));
-        }
-    }
-    Ok(toks)
-}
-
-struct GqlParser {
-    toks: Vec<Tok>,
-    pos: usize,
-    vars: Map<String, Value>,
-}
-
-impl GqlParser {
-    fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos)
-    }
-    fn next(&mut self) -> Option<Tok> {
-        let tok = self.toks.get(self.pos).cloned();
-        if tok.is_some() {
-            self.pos += 1;
-        }
-        tok
-    }
-    fn expect_punct(&mut self, want: char) -> Result<(), String> {
-        match self.next() {
-            Some(Tok::Punct(c)) if c == want => Ok(()),
-            other => Err(format!("expected {want:?}, found {other:?}")),
-        }
-    }
-    fn eat_punct(&mut self, want: char) -> bool {
-        if self.peek() == Some(&Tok::Punct(want)) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-    fn name(&mut self) -> Result<String, String> {
-        match self.next() {
-            Some(Tok::Name(n)) => Ok(n),
-            other => Err(format!("expected name, found {other:?}")),
-        }
-    }
-    fn refuse_directive(&mut self) -> Result<(), String> {
-        if self.peek() == Some(&Tok::Punct('@')) {
-            return Err("directives are not supported".into());
-        }
-        Ok(())
-    }
-    fn value(&mut self) -> Result<Value, String> {
-        match self.next() {
-            Some(Tok::Str(s)) => Ok(Value::String(s)),
-            Some(Tok::Num(n)) => Ok(n),
-            Some(Tok::Var(v)) => self
-                .vars
-                .get(&v)
-                .cloned()
-                .ok_or_else(|| format!("variable ${v} was not provided")),
-            Some(Tok::Name(n)) => Ok(match n.as_str() {
-                "true" => Value::Bool(true),
-                "false" => Value::Bool(false),
-                "null" => Value::Null,
-                // Enum literal rides as its name (filter values).
-                _ => Value::String(n),
-            }),
-            Some(Tok::Punct('[')) => {
-                let mut items = Vec::new();
-                while !self.eat_punct(']') {
-                    items.push(self.value()?);
-                }
-                Ok(Value::Array(items))
-            }
-            Some(Tok::Punct('{')) => {
-                let mut map = Map::new();
-                while !self.eat_punct('}') {
-                    let key = self.name()?;
-                    self.expect_punct(':')?;
-                    let val = self.value()?;
-                    map.insert(key, val);
-                }
-                Ok(Value::Object(map))
-            }
-            other => Err(format!("expected value, found {other:?}")),
-        }
-    }
-    fn args(&mut self) -> Result<Map<String, Value>, String> {
-        let mut map = Map::new();
-        if !self.eat_punct('(') {
-            return Ok(map);
-        }
-        while !self.eat_punct(')') {
-            let key = self.name()?;
-            self.expect_punct(':')?;
-            let val = self.value()?;
-            if map.insert(key.clone(), val).is_some() {
-                return Err(format!("duplicate argument {key}"));
-            }
-        }
-        Ok(map)
-    }
-    /// Skip a balanced selection set (introspection roots only).
-    fn skip_selection(&mut self) -> Result<(), String> {
-        if !self.eat_punct('{') {
-            return Ok(());
-        }
-        let mut depth = 1usize;
-        while depth > 0 {
-            match self.next() {
-                Some(Tok::Punct('{')) => depth += 1,
-                Some(Tok::Punct('}')) => depth -= 1,
-                Some(_) => {}
-                None => return Err("unterminated selection set".into()),
-            }
-        }
-        Ok(())
-    }
-    fn field_selection(&mut self) -> Result<Vec<GqlField>, String> {
-        self.expect_punct('{')?;
-        let mut fields = Vec::new();
-        while !self.eat_punct('}') {
-            let first = self.name()?;
-            let (alias, name) = if self.eat_punct(':') {
-                (first, self.name()?)
-            } else {
-                (first.clone(), first)
-            };
-            if self.peek() == Some(&Tok::Punct('(')) {
-                return Err(format!("arguments on field {name} are not supported"));
-            }
-            self.refuse_directive()?;
-            if self.peek() == Some(&Tok::Punct('{')) {
-                return Err(format!("nested selection on field {name} is not supported"));
-            }
-            fields.push(GqlField { alias, name });
-        }
-        if fields.is_empty() {
-            return Err("empty selection set".into());
-        }
-        Ok(fields)
-    }
-}
-
-fn parse_graphql(query: &str, vars: Map<String, Value>) -> Result<Vec<GqlRoot>, String> {
-    let mut parser = GqlParser {
-        toks: gql_tokenize(query)?,
-        pos: 0,
-        vars,
-    };
-    // Optional operation header; mutations/subscriptions/fragments
-    // refuse, never degrade to a query.
-    if let Some(Tok::Name(op)) = parser.peek().cloned() {
-        match op.as_str() {
-            "query" => {
-                parser.next();
-                if matches!(parser.peek(), Some(Tok::Name(_))) {
-                    parser.next();
-                }
-                if parser.eat_punct('(') {
-                    // Variable definitions; capture literal defaults.
-                    while !parser.eat_punct(')') {
-                        let var = match parser.next() {
-                            Some(Tok::Var(v)) => v,
-                            other => {
-                                return Err(format!(
-                                    "expected variable definition, found {other:?}"
-                                ));
-                            }
-                        };
-                        parser.expect_punct(':')?;
-                        // Type: name / [type] with ! suffixes.
-                        let mut bracket = 0usize;
-                        loop {
-                            match parser.next() {
-                                Some(Tok::Punct('[')) => bracket += 1,
-                                Some(Tok::Punct(']')) => bracket = bracket.saturating_sub(1),
-                                Some(Tok::Punct('!')) => {}
-                                Some(Tok::Name(_)) => {}
-                                other => {
-                                    return Err(format!("bad variable type, found {other:?}"));
-                                }
-                            }
-                            if bracket == 0
-                                && !matches!(parser.peek(), Some(Tok::Punct('!') | Tok::Punct(']')))
-                            {
-                                break;
-                            }
-                        }
-                        if parser.eat_punct('=') {
-                            let default = parser.value()?;
-                            parser.vars.entry(var).or_insert(default);
-                        }
-                        parser.refuse_directive()?;
-                    }
-                }
-                parser.refuse_directive()?;
-            }
-            "mutation" | "subscription" | "fragment" => {
-                return Err(format!("{op} operations are not supported"));
-            }
-            _ => {}
-        }
-    }
-    parser.expect_punct('{')?;
-    let mut roots = Vec::new();
-    while !parser.eat_punct('}') {
-        let first = parser.name()?;
-        let (alias, name) = if parser.eat_punct(':') {
-            (first, parser.name()?)
-        } else {
-            (first.clone(), first)
-        };
-        let args = parser.args()?;
-        parser.refuse_directive()?;
-        let fields = if matches!(name.as_str(), "__schema" | "__type" | "__typename") {
-            parser.skip_selection()?;
-            Vec::new()
-        } else {
-            parser.field_selection()?
-        };
-        roots.push(GqlRoot {
-            alias,
-            name,
-            args,
-            fields,
-        });
-    }
-    if roots.is_empty() {
-        return Err("empty query".into());
-    }
-    if parser.pos != parser.toks.len() {
-        return Err("trailing content after query (multiple operations refuse)".into());
-    }
-    Ok(roots)
-}
-
-const GQL_OPERATORS: &[&str] = &[
-    "_eq",
-    "_neq",
-    "_in",
-    "_nin",
-    "_gt",
-    "_gte",
-    "_lt",
-    "_lte",
-    "_null",
-    "_nnull",
-    "_empty",
-    "_nempty",
-    "_contains",
-    "_ncontains",
-    "_starts_with",
-    "_ends_with",
-    "_between",
-    "_nbetween",
-];
-
-fn gql_values_equal(a: &Value, b: &Value) -> bool {
-    if a == b {
-        return true;
-    }
-    // sqlite-shaped booleans ride as 1/0; numeric spellings unify.
-    let num = |v: &Value| match v {
-        Value::Number(n) => n.as_f64(),
-        Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
-        _ => None,
-    };
-    match (num(a), num(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => false,
-    }
-}
-
-fn gql_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
-        (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
-        _ => None,
-    }
-}
-
-fn gql_op_matches(op: &str, cell: Option<&Value>, want: &Value) -> Result<bool, String> {
-    let null = Value::Null;
-    let cell = cell.unwrap_or(&null);
-    Ok(match op {
-        "_eq" => gql_values_equal(cell, want),
-        "_neq" => !gql_values_equal(cell, want),
-        "_in" | "_nin" => {
-            let Value::Array(items) = want else {
-                return Err(format!("{op} needs a list"));
-            };
-            let hit = items.iter().any(|item| gql_values_equal(cell, item));
-            if op == "_in" { hit } else { !hit }
-        }
-        "_gt" | "_gte" | "_lt" | "_lte" => match gql_cmp(cell, want) {
-            Some(ord) => match op {
-                "_gt" => ord == std::cmp::Ordering::Greater,
-                "_gte" => ord != std::cmp::Ordering::Less,
-                "_lt" => ord == std::cmp::Ordering::Less,
-                _ => ord != std::cmp::Ordering::Greater,
-            },
-            None => false,
-        },
-        "_null" | "_nnull" => {
-            let is_null = cell.is_null();
-            let want_null = want.as_bool().unwrap_or(true);
-            if op == "_null" {
-                is_null == want_null
-            } else {
-                is_null != want_null
-            }
-        }
-        "_empty" | "_nempty" => {
-            let empty = cell.is_null() || cell.as_str() == Some("");
-            let want_empty = want.as_bool().unwrap_or(true);
-            if op == "_empty" {
-                empty == want_empty
-            } else {
-                empty != want_empty
-            }
-        }
-        "_contains" | "_ncontains" => {
-            let hit = match (cell, want) {
-                (Value::String(hay), Value::String(needle)) => hay.contains(needle.as_str()),
-                (Value::Array(items), _) => items.iter().any(|item| gql_values_equal(item, want)),
-                _ => false,
-            };
-            if op == "_contains" { hit } else { !hit }
-        }
-        "_starts_with" | "_ends_with" => match (cell.as_str(), want.as_str()) {
-            (Some(hay), Some(needle)) => {
-                if op == "_starts_with" {
-                    hay.starts_with(needle)
-                } else {
-                    hay.ends_with(needle)
-                }
-            }
-            _ => false,
-        },
-        "_between" | "_nbetween" => {
-            let Value::Array(bounds) = want else {
-                return Err(format!("{op} needs a two-item list"));
-            };
-            if bounds.len() != 2 {
-                return Err(format!("{op} needs a two-item list"));
-            }
-            let inside = matches!(gql_cmp(cell, &bounds[0]), Some(o) if o != std::cmp::Ordering::Less)
-                && matches!(gql_cmp(cell, &bounds[1]), Some(o) if o != std::cmp::Ordering::Greater);
-            if op == "_between" { inside } else { !inside }
-        }
-        _ => return Err(format!("unknown filter operator {op}")),
-    })
-}
-
-/// Evaluate a Directus filter object against a raw row. Unknown
-/// fields/operators/shapes are `Err` — the caller refuses (user
-/// filter) or hides the row (permission filter), never matches.
-fn gql_filter_matches(
-    filter: &Value,
-    row: &Map<String, Value>,
-    known: &[String],
-) -> Result<bool, String> {
-    match filter {
-        Value::Null => Ok(true),
-        Value::Object(map) => {
-            for (key, cond) in map {
-                let ok = match key.as_str() {
-                    "_and" => {
-                        let Value::Array(items) = cond else {
-                            return Err("_and needs a list".into());
-                        };
-                        let mut all = true;
-                        for item in items {
-                            all &= gql_filter_matches(item, row, known)?;
-                        }
-                        all
-                    }
-                    "_or" => {
-                        let Value::Array(items) = cond else {
-                            return Err("_or needs a list".into());
-                        };
-                        let mut any = false;
-                        for item in items {
-                            any |= gql_filter_matches(item, row, known)?;
-                        }
-                        any
-                    }
-                    "_not" => !gql_filter_matches(cond, row, known)?,
-                    field if field.starts_with('_') => {
-                        return Err(format!("unknown filter operator {field}"));
-                    }
-                    field => {
-                        if !known.iter().any(|k| k == field) {
-                            return Err(format!("unknown filter field {field}"));
-                        }
-                        match cond {
-                            Value::Object(ops) => {
-                                let mut all = true;
-                                for (op, want) in ops {
-                                    if !GQL_OPERATORS.contains(&op.as_str()) {
-                                        return Err(format!(
-                                            "unknown or nested filter key {op} on {field}"
-                                        ));
-                                    }
-                                    all &= gql_op_matches(op, row.get(field), want)?;
-                                }
-                                all
-                            }
-                            scalar => gql_op_matches("_eq", row.get(field), scalar)?,
-                        }
-                    }
-                };
-                if !ok {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        _ => Err("filter must be an object".into()),
-    }
-}
-
-/// Field names a filter touches (for the permitted-field check:
-/// filtering on an ungranted field is an oracle, so it refuses).
-fn gql_filter_fields(filter: &Value, out: &mut Vec<String>) {
-    if let Value::Object(map) = filter {
-        for (key, cond) in map {
-            match key.as_str() {
-                "_and" | "_or" => {
-                    if let Value::Array(items) = cond {
-                        items.iter().for_each(|item| gql_filter_fields(item, out));
-                    }
-                }
-                "_not" => gql_filter_fields(cond, out),
-                field if !field.starts_with('_') => out.push(field.to_owned()),
-                _ => {}
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct GqlGrant {
-    fields: Option<Vec<String>>,
-    filter: Option<Value>,
-}
-
-impl GqlGrant {
-    fn allows(&self, field: &str) -> bool {
-        match &self.fields {
-            None => false,
-            Some(fields) => fields
-                .iter()
-                .any(|f| f == "*" || f == field || f.split('.').next() == Some(field)),
-        }
-    }
-    fn row_matches(&self, row: &Map<String, Value>, known: &[String]) -> bool {
-        match &self.filter {
-            None => true,
-            // A permission filter that cannot be evaluated hides the
-            // row (fail closed), it never widens to all rows.
-            Some(filter) => gql_filter_matches(filter, row, known).unwrap_or(false),
-        }
-    }
-}
-
-/// App-access fallback row scope (no permission row for the table).
-/// Explicit tables only; everything else refuses.
-fn gql_app_row_visible(
-    table: &str,
-    row: &Map<String, Value>,
-    acc: &Accountability,
-    own_policies: &[String],
-) -> bool {
-    if !acc.app || acc.admin {
-        return false;
-    }
-    let me = acc.user.as_deref();
-    let col = |name: &str| row.get(name).and_then(Value::as_str);
-    match table {
-        "directus_users" => me.is_some() && col("id") == me,
-        "directus_files" => me.is_some() && col("uploaded_by") == me,
-        "directus_roles" | "directus_collections" => true,
-        "directus_policies" => col("id").is_some_and(|id| own_policies.iter().any(|p| p == id)),
-        "directus_permissions" => {
-            col("policy").is_some_and(|id| own_policies.iter().any(|p| p == id))
-        }
-        _ => false,
-    }
-}
-
-fn gql_app_fallback(table: &str) -> bool {
-    matches!(
-        table,
-        "directus_users"
-            | "directus_files"
-            | "directus_roles"
-            | "directus_collections"
-            | "directus_policies"
-            | "directus_permissions"
-    )
-}
-
-fn gql_error(status: StatusCode, message: &str, code: &str) -> Response {
-    (
-        status,
-        Json(serde_json::json!({"errors":[{"message":message,"extensions":{"code":code}}]})),
-    )
-        .into_response()
-}
-
-fn gql_validation_error(message: String) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({"errors":[{"message":"GraphQL validation error.","extensions":{"errors":[{"message":message}],"code":"GRAPHQL_VALIDATION"}}]})),
-    )
-        .into_response()
-}
-
-/// GraphQL endpoint (permission-aware; see module docs above).
-pub async fn graphql(
-    State(state): State<AppState>,
-    uri: axum::http::Uri,
-    acc: Accountable,
-    raw: axum::body::Bytes,
-) -> Response {
-    let system = uri.path().ends_with("/system");
-    let run = async {
-        if acc.0.user.is_none() && !acc.0.admin {
-            return Ok(gql_error(
-                StatusCode::FORBIDDEN,
-                "You don't have permission to access this.",
-                "FORBIDDEN",
-            ));
-        }
-        let body = crate::body::strict_json_body(&raw)?;
-        let query = body.get("query").and_then(Value::as_str).unwrap_or("");
-        let vars = body
-            .get("variables")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let roots = match parse_graphql(query, vars) {
-            Ok(roots) => roots,
-            Err(reason) => return Ok(gql_validation_error(reason)),
-        };
-        let mut data = Map::new();
-        for root in &roots {
-            // Oracle: /graphql is the items schema (system roots
-            // invalid); /graphql/system roots are bare system names.
-            let table: Option<String> = match (system, root.name.as_str()) {
-                (true, "users") => Some("directus_users".into()),
-                (true, "roles") => Some("directus_roles".into()),
-                (true, "policies") => Some("directus_policies".into()),
-                (true, "permissions") => Some("directus_permissions".into()),
-                (true, "files") => Some("directus_files".into()),
-                (true, "flows") => Some("directus_flows".into()),
-                (true, "collections") => Some("directus_collections".into()),
-                (_, "__schema" | "__type" | "__typename") => None,
-                (false, other) if !other.starts_with("directus_") => {
-                    let (registry, _) = state.schema.schema();
-                    if registry.collection(other).is_some() {
-                        Some(other.to_owned())
-                    } else {
-                        return Ok(gql_validation_error(format!(
-                            "Cannot query field \"{}\" on type \"Query\".",
-                            root.name
-                        )));
-                    }
-                }
-                _ => {
-                    return Ok(gql_validation_error(format!(
-                        "Cannot query field \"{}\" on type \"Query\".",
-                        root.name
-                    )));
-                }
-            };
-            let Some(table) = table else {
-                let value = if root.name == "__typename" {
-                    Value::String("Query".into())
-                } else {
-                    serde_json::json!({"queryType":{"name":"Query"}})
-                };
-                data.insert(root.alias.clone(), value);
-                continue;
-            };
-            for arg in root.args.keys() {
-                if !matches!(
-                    arg.as_str(),
-                    "filter" | "sort" | "limit" | "offset" | "page"
-                ) {
-                    return Ok(gql_validation_error(format!(
-                        "Unknown argument \"{arg}\" on field \"{}\".",
-                        root.name
-                    )));
-                }
-            }
-            // Permission rows govern non-admins; app fallback only
-            // when no read row exists for this table.
-            let mut grants: Vec<GqlGrant> = Vec::new();
-            let mut own_policies: Vec<String> = Vec::new();
-            let mut app_fallback = false;
-            if !acc.0.admin {
-                own_policies = directus_permissions::policy::fetch_policies(&state.db, &acc.0)
-                    .await
-                    .map_err(translate_db_error)?;
-                let permissions = directus_permissions::policy::fetch_permissions(
-                    &state.db,
-                    &acc.0,
-                    &own_policies,
-                    "read",
-                    Some(std::slice::from_ref(&table)),
-                )
-                .await
-                .map_err(translate_db_error)?;
-                grants = permissions
-                    .into_iter()
-                    .filter(|row| row.collection == table)
-                    .map(|row| GqlGrant {
-                        fields: row.fields,
-                        filter: row.permissions,
-                    })
-                    .collect();
-                if grants.is_empty() {
-                    if acc.0.app && gql_app_fallback(&table) {
-                        app_fallback = true;
-                    } else {
-                        return Ok(gql_error(
-                            StatusCode::FORBIDDEN,
-                            &format!(
-                                "You don't have permission to access collection \"{table}\" or it does not exist. Queried in root."
-                            ),
-                            "FORBIDDEN",
-                        ));
-                    }
-                }
-            }
-            let rows = fetch_all(&state, &table).await?;
-            // Known fields: registry columns + shaped relation arrays
-            // + keys actually present. Anything else refuses.
-            let mut known = columns(&state, &table);
-            let arrays: &[&str] = match table.as_str() {
-                "directus_users" => &["policies"],
-                "directus_roles" => &["children", "policies", "users"],
-                "directus_policies" => &["users", "roles"],
-                "directus_flows" => &["operations"],
-                _ => &[],
-            };
-            for key in arrays {
-                if !known.iter().any(|k| k == key) {
-                    known.push((*key).to_owned());
-                }
-            }
-            for row in &rows {
-                for key in row.keys() {
-                    if !known.contains(key) {
-                        known.push(key.clone());
-                    }
-                }
-            }
-            if known.is_empty() {
-                known.push("id".into());
-            }
-            let field_permitted =
-                |field: &str| acc.0.admin || app_fallback || grants.iter().any(|g| g.allows(field));
-            for field in &root.fields {
-                if field.name == "__typename" {
-                    continue;
-                }
-                if !known.contains(&field.name) {
-                    return Ok(gql_validation_error(format!(
-                        "Cannot query field \"{}\" on type \"{}\".",
-                        field.name, root.name
-                    )));
-                }
-                if !field_permitted(&field.name) {
-                    return Ok(gql_error(
-                        StatusCode::FORBIDDEN,
-                        &format!(
-                            "You don't have permission to access field \"{}\" in collection \"{table}\" or it does not exist. Queried in root.",
-                            field.name
-                        ),
-                        "FORBIDDEN",
-                    ));
-                }
-            }
-            // User filter: known + permitted fields only, evaluated
-            // (unknown operator/shape refuses, never ignored).
-            let user_filter = root.args.get("filter").cloned();
-            if let Some(filter) = &user_filter {
-                let mut touched = Vec::new();
-                gql_filter_fields(filter, &mut touched);
-                for field in &touched {
-                    if !known.contains(field) {
-                        return Ok(gql_validation_error(format!(
-                            "Unknown filter field \"{field}\" on collection \"{table}\"."
-                        )));
-                    }
-                    if !field_permitted(field) {
-                        return Ok(gql_error(
-                            StatusCode::FORBIDDEN,
-                            &format!(
-                                "You don't have permission to access field \"{field}\" in collection \"{table}\" or it does not exist. Queried in root."
-                            ),
-                            "FORBIDDEN",
-                        ));
-                    }
-                }
-                // Structural check against an empty row surfaces
-                // unknown operators even when no row would match.
-                if let Err(reason) = gql_filter_matches(filter, &Map::new(), &known) {
-                    return Ok(gql_validation_error(reason));
-                }
-            }
-            // Sort: string or list, `-field` descending.
-            let mut sort: Vec<(String, bool)> = Vec::new();
-            if let Some(raw_sort) = root.args.get("sort") {
-                let items: Vec<String> = match raw_sort {
-                    Value::String(one) => vec![one.clone()],
-                    Value::Array(list) => {
-                        let mut out = Vec::new();
-                        for item in list {
-                            match item.as_str() {
-                                Some(s) => out.push(s.to_owned()),
-                                None => {
-                                    return Ok(gql_validation_error(
-                                        "sort entries must be strings".into(),
-                                    ));
-                                }
-                            }
-                        }
-                        out
-                    }
-                    _ => {
-                        return Ok(gql_validation_error(
-                            "sort must be a string or list of strings".into(),
-                        ));
-                    }
-                };
-                for item in items {
-                    let (field, desc) = match item.strip_prefix('-') {
-                        Some(rest) => (rest.to_owned(), true),
-                        None => (item, false),
-                    };
-                    if !known.contains(&field) || !field_permitted(&field) {
-                        return Ok(gql_validation_error(format!(
-                            "Cannot sort by field \"{field}\" on collection \"{table}\"."
-                        )));
-                    }
-                    sort.push((field, desc));
-                }
-            }
-            let int_arg = |name: &str| -> Result<Option<usize>, Response> {
-                match root.args.get(name) {
-                    None => Ok(None),
-                    Some(Value::Number(n)) => match n.as_u64() {
-                        Some(v) => Ok(Some(v as usize)),
-                        None => Err(gql_validation_error(format!(
-                            "{name} must be a non-negative integer"
-                        ))),
-                    },
-                    Some(_) => Err(gql_validation_error(format!(
-                        "{name} must be a non-negative integer"
-                    ))),
-                }
-            };
-            let limit = match int_arg("limit") {
-                Ok(v) => v,
-                Err(resp) => return Ok(resp),
-            };
-            let offset = match int_arg("offset") {
-                Ok(v) => v.unwrap_or(0),
-                Err(resp) => return Ok(resp),
-            };
-            let page = match int_arg("page") {
-                Ok(v) => v,
-                Err(resp) => return Ok(resp),
-            };
-            let (limit, offset) = match page {
-                Some(0) => {
-                    return Ok(gql_validation_error("page must be at least 1".into()));
-                }
-                Some(page) => {
-                    let limit = limit.unwrap_or(100);
-                    (Some(limit), (page - 1) * limit)
-                }
-                None => (limit, offset),
-            };
-            // Row gate + per-row field projection.
-            let mut visible: Vec<(Map<String, Value>, Vec<String>)> = Vec::new();
-            for row in rows {
-                let allowed: Vec<String> = if acc.0.admin || app_fallback {
-                    if app_fallback && !gql_app_row_visible(&table, &row, &acc.0, &own_policies) {
-                        continue;
-                    }
-                    known.clone()
-                } else {
-                    let matching: Vec<&GqlGrant> = grants
-                        .iter()
-                        .filter(|g| g.row_matches(&row, &known))
-                        .collect();
-                    if matching.is_empty() {
-                        continue;
-                    }
-                    known
-                        .iter()
-                        .filter(|f| matching.iter().any(|g| g.allows(f)))
-                        .cloned()
-                        .collect()
-                };
-                if let Some(filter) = &user_filter {
-                    match gql_filter_matches(filter, &row, &known) {
-                        Ok(true) => {}
-                        Ok(false) => continue,
-                        Err(reason) => return Ok(gql_validation_error(reason)),
-                    }
-                }
-                visible.push((row, allowed));
-            }
-            if !sort.is_empty() {
-                visible.sort_by(|a, b| {
-                    for (field, desc) in &sort {
-                        let ord = match (a.0.get(field), b.0.get(field)) {
-                            (Some(x), Some(y)) => {
-                                gql_cmp(x, y).unwrap_or_else(|| x.to_string().cmp(&y.to_string()))
-                            }
-                            (None, Some(_)) => std::cmp::Ordering::Less,
-                            (Some(_), None) => std::cmp::Ordering::Greater,
-                            (None, None) => std::cmp::Ordering::Equal,
-                        };
-                        if ord != std::cmp::Ordering::Equal {
-                            return if *desc { ord.reverse() } else { ord };
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-            }
-            let shaped_rows: Vec<Value> = visible
-                .into_iter()
-                .skip(offset)
-                .take(limit.unwrap_or(usize::MAX))
-                .map(|(row, allowed)| {
-                    let shaped = shaped(&state, &table, row);
-                    let mut out = Map::new();
-                    for field in &root.fields {
-                        let value = if field.name == "__typename" {
-                            Value::String(table.clone())
-                        } else if allowed.contains(&field.name) {
-                            shaped.get(&field.name).cloned().unwrap_or(Value::Null)
-                        } else {
-                            // Granted by some policy, not by one
-                            // admitting this row: null, never value.
-                            Value::Null
-                        };
-                        out.insert(field.alias.clone(), value);
-                    }
-                    let mut projected = Value::Object(out);
-                    mask_secrets(&table, &mut projected);
-                    // Aliased credential fields mask by source name.
-                    if let Value::Object(map) = &mut projected {
-                        for field in &root.fields {
-                            if matches!(
-                                field.name.as_str(),
-                                "password" | "token" | "tfa_secret" | "auth_data"
-                            ) && map.contains_key(&field.alias)
-                            {
-                                let masked =
-                                    if field.name == "password" && table == "directus_users" {
-                                        Value::String("**********".into())
-                                    } else {
-                                        Value::Null
-                                    };
-                                map.insert(field.alias.clone(), masked);
-                            }
-                        }
-                    }
-                    projected
-                })
-                .collect();
-            data.insert(root.alias.clone(), Value::Array(shaped_rows));
-        }
-        Ok(Json(serde_json::json!({"data": Value::Object(data)})).into_response())
     };
     run.await
         .unwrap_or_else(|e: DirectusError| error_response(&e))
@@ -2055,6 +1232,665 @@ pub(crate) async fn delete_row_pub(
     id: &str,
 ) -> Result<(), DirectusError> {
     delete_row(state, table, id).await
+}
+
+// ── Management writes completion (2026-12-26) ──────────────────────
+// Oracle-probed privilege posture (Node 11.17.4, differential pack):
+// translations read admin/app, write admin; dashboards/panels admin
+// only (app read 403); notifications recipient-own read + status-only
+// update, admin create/delete; presets app own CRUD (create for
+// another user = FAILED_VALIDATION), role/global read; shares admin
+// CRUD, app list own-created, share auth at POST /shares/auth
+// {share, password} + GET /shares/info/{id}; activity own-scoped
+// app read; revisions admin-only read, no revert route in oracle
+// (404 matched absence — never invent a divergent route).
+
+fn row_str(row: &Map<String, Value>, key: &str) -> Option<String> {
+    match row.get(key) {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// ISO-8601 UTC now without a chrono dependency (civil-from-days).
+fn now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (h, mi, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{sec:02}.000Z")
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(i64::MAX)
+}
+
+/// Fill `panels: [ids]` on a shaped dashboard row.
+async fn fill_dashboard_panels(state: &AppState, shaped: &mut Value) {
+    let Some(id) = shaped
+        .as_object()
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    if let Ok(rows) = fetch_all(state, "directus_panels").await {
+        let ids: Vec<Value> = rows
+            .iter()
+            .filter(|r| row_str(r, "dashboard").as_deref() == Some(id.as_str()))
+            .filter_map(|r| r.get("id").cloned())
+            .collect();
+        if let Value::Object(map) = shaped {
+            map.insert("panels".into(), Value::Array(ids));
+        }
+    }
+}
+
+async fn shaped_filled(state: &AppState, table: &str, row: Map<String, Value>) -> Value {
+    let mut v = shaped(state, table, row);
+    if table == "directus_dashboards" {
+        fill_dashboard_panels(state, &mut v).await;
+    }
+    v
+}
+
+// Notifications: recipient-own scoping.
+/// Management handler (scoped; see section docs above).
+pub async fn notifications_many(State(state): State<AppState>, acc: Accountable) -> Response {
+    let run = async {
+        require_admin_or_app(&acc.0, "directus_notifications")?;
+        let rows = fetch_all(&state, "directus_notifications").await?;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|r| acc.0.admin || row_str(r, "recipient").as_deref() == acc.0.user.as_deref())
+            .collect();
+        Ok(data(Value::Array(
+            rows.into_iter()
+                .map(|r| shaped(&state, "directus_notifications", r))
+                .collect(),
+        )))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn notifications_one(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    acc: Accountable,
+) -> Response {
+    let run = async {
+        require_admin_or_app(&acc.0, "directus_notifications")?;
+        let row = fetch_one(&state, "directus_notifications", &id)
+            .await?
+            .ok_or_else(|| forbidden_collection("directus_notifications"))?;
+        if !acc.0.admin && row_str(&row, "recipient").as_deref() != acc.0.user.as_deref() {
+            // Oracle bytes for another recipient's notification.
+            return Err(DirectusError::Forbidden { reason: None });
+        }
+        Ok(data(shaped(&state, "directus_notifications", row)))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn notifications_create(
+    State(state): State<AppState>,
+    acc: Accountable,
+    raw: axum::body::Bytes,
+) -> Response {
+    create_impl(&state, "directus_notifications", &acc.0, &raw)
+        .await
+        .unwrap_or_else(|e| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn notifications_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    acc: Accountable,
+    raw: axum::body::Bytes,
+) -> Response {
+    let run = async {
+        if acc.0.admin {
+            return update_impl(&state, "directus_notifications", &id, &acc.0, &raw).await;
+        }
+        require_admin_or_app(&acc.0, "directus_notifications")?;
+        let row = fetch_one(&state, "directus_notifications", &id)
+            .await?
+            .ok_or_else(|| forbidden_collection("directus_notifications"))?;
+        let payload = parse_body(&raw)?;
+        // Field gate first (oracle): non-status fields refuse naming
+        // the field, even for another recipient's row.
+        for key in payload.keys() {
+            if key != "status" {
+                return Err(DirectusError::Forbidden {
+                    reason: Some(format!(
+                        "You don't have permission to access field \"{key}\" in collection \"directus_notifications\" or it does not exist. Queried in root."
+                    )),
+                });
+            }
+        }
+        if row_str(&row, "recipient").as_deref() != acc.0.user.as_deref() {
+            return Err(DirectusError::Forbidden {
+                reason: Some(
+                    "You don't have permissions to perform \"update\" for the field(s) \"status\" in collection \"directus_notifications\" or it does not exist."
+                        .into(),
+                ),
+            });
+        }
+        let fields = pick(&state, "directus_notifications", &payload)?;
+        update_row(&state, "directus_notifications", &id, fields).await?;
+        let row = fetch_one(&state, "directus_notifications", &id)
+            .await?
+            .ok_or_else(|| forbidden_collection("directus_notifications"))?;
+        Ok(data(shaped(&state, "directus_notifications", row)))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn notifications_delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    acc: Accountable,
+) -> Response {
+    delete_impl(&state, "directus_notifications", &id, &acc.0)
+        .await
+        .unwrap_or_else(|e| error_response(&e))
+}
+
+// Presets: app own CRUD, role/global read, admin full.
+fn preset_visible(acc: &Accountability, row: &Map<String, Value>) -> bool {
+    if acc.admin {
+        return true;
+    }
+    let user = row_str(row, "user");
+    let role = row_str(row, "role");
+    match (user.as_deref(), role.as_deref()) {
+        (Some(u), _) => Some(u) == acc.user.as_deref(),
+        (None, Some(r)) => acc.role.as_deref() == Some(r) || acc.roles.iter().any(|x| x == r),
+        (None, None) => true,
+    }
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn presets_many(State(state): State<AppState>, acc: Accountable) -> Response {
+    let run = async {
+        require_admin_or_app(&acc.0, "directus_presets")?;
+        let rows = fetch_all(&state, "directus_presets").await?;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|r| preset_visible(&acc.0, r))
+            .collect();
+        Ok(data(Value::Array(
+            rows.into_iter()
+                .map(|r| shaped(&state, "directus_presets", r))
+                .collect(),
+        )))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn presets_one(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    acc: Accountable,
+) -> Response {
+    let run = async {
+        require_admin_or_app(&acc.0, "directus_presets")?;
+        let row = fetch_one(&state, "directus_presets", &id)
+            .await?
+            .filter(|r| preset_visible(&acc.0, r))
+            .ok_or_else(|| forbidden_collection("directus_presets"))?;
+        Ok(data(shaped(&state, "directus_presets", row)))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn presets_create(
+    State(state): State<AppState>,
+    acc: Accountable,
+    raw: axum::body::Bytes,
+) -> Response {
+    let run = async {
+        if acc.0.admin {
+            return create_impl(&state, "directus_presets", &acc.0, &raw).await;
+        }
+        require_admin_or_app(&acc.0, "directus_presets")?;
+        let mut payload = parse_body(&raw)?;
+        // System validation: user must equal $CURRENT_USER (oracle
+        // FAILED_VALIDATION bytes); absent user defaults to caller.
+        match payload.get("user").and_then(Value::as_str) {
+            Some(u) if Some(u) != acc.0.user.as_deref() => {
+                return Err(DirectusError::FailedValidation(Box::new(
+                    directus_core::error::FailedValidationExt {
+                        field: "user".into(),
+                        path: Vec::new(),
+                        r#type: "eq".into(),
+                        valid: acc.0.user.clone().map(Value::String),
+                        invalid: None,
+                        substring: None,
+                    },
+                )));
+            }
+            None => {
+                if let Some(u) = &acc.0.user {
+                    payload.insert("user".into(), Value::String(u.clone()));
+                }
+            }
+            _ => {}
+        }
+        // Role presets are admin territory for app users: a role
+        // value that is not the caller's own refuses the same way.
+        if let Some(r) = payload.get("role").and_then(Value::as_str)
+            && acc.0.role.as_deref() != Some(r)
+        {
+            return Err(forbidden_collection("directus_presets"));
+        }
+        apply_create_defaults(&state, "directus_presets", &acc.0, &mut payload);
+        let fields = pick(&state, "directus_presets", &payload)?;
+        insert_row(&state, "directus_presets", fields).await?;
+        let rows = fetch_all(&state, "directus_presets").await?;
+        match rows.into_iter().last() {
+            Some(row) => Ok(data(shaped(&state, "directus_presets", row))),
+            None => Err(DirectusError::NotImplemented),
+        }
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn presets_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    acc: Accountable,
+    raw: axum::body::Bytes,
+) -> Response {
+    let run = async {
+        if acc.0.admin {
+            return update_impl(&state, "directus_presets", &id, &acc.0, &raw).await;
+        }
+        require_admin_or_app(&acc.0, "directus_presets")?;
+        let row = fetch_one(&state, "directus_presets", &id)
+            .await?
+            .ok_or_else(|| forbidden_collection("directus_presets"))?;
+        let mut payload = parse_body(&raw)?;
+        payload.remove("id");
+        if row_str(&row, "user").as_deref() != acc.0.user.as_deref() {
+            let field = payload.keys().next().cloned().unwrap_or_default();
+            return Err(DirectusError::Forbidden {
+                reason: Some(format!(
+                    "You don't have permissions to perform \"update\" for the field(s) \"{field}\" in collection \"directus_presets\" or it does not exist."
+                )),
+            });
+        }
+        if let Some(u) = payload.get("user").and_then(Value::as_str)
+            && Some(u) != acc.0.user.as_deref()
+        {
+            return Err(forbidden_collection("directus_presets"));
+        }
+        let fields = pick(&state, "directus_presets", &payload)?;
+        update_row(&state, "directus_presets", &id, fields).await?;
+        let row = fetch_one(&state, "directus_presets", &id)
+            .await?
+            .ok_or_else(|| forbidden_collection("directus_presets"))?;
+        Ok(data(shaped(&state, "directus_presets", row)))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn presets_delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    acc: Accountable,
+) -> Response {
+    let run = async {
+        if acc.0.admin {
+            return delete_impl(&state, "directus_presets", &id, &acc.0).await;
+        }
+        require_admin_or_app(&acc.0, "directus_presets")?;
+        let row = fetch_one(&state, "directus_presets", &id)
+            .await?
+            .ok_or_else(|| forbidden_collection("directus_presets"))?;
+        if row_str(&row, "user").as_deref() != acc.0.user.as_deref() {
+            return Err(DirectusError::Forbidden {
+                reason: Some(
+                    "You don't have permission to perform \"delete\" for collection \"directus_presets\" or it does not exist."
+                        .into(),
+                ),
+            });
+        }
+        delete_row(&state, "directus_presets", &id).await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+// Shares: admin CRUD, app own-created list, info + auth.
+/// Management handler (scoped; see section docs above).
+pub async fn shares_many(State(state): State<AppState>, acc: Accountable) -> Response {
+    let run = async {
+        require_admin_or_app(&acc.0, "directus_shares")?;
+        let rows = fetch_all(&state, "directus_shares").await?;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|r| {
+                acc.0.admin || row_str(r, "user_created").as_deref() == acc.0.user.as_deref()
+            })
+            .collect();
+        Ok(data(Value::Array(
+            rows.into_iter()
+                .map(|r| shaped(&state, "directus_shares", r))
+                .collect(),
+        )))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn shares_one(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    acc: Accountable,
+) -> Response {
+    let run = async {
+        require_admin_or_app(&acc.0, "directus_shares")?;
+        let row = fetch_one(&state, "directus_shares", &id)
+            .await?
+            .filter(|r| {
+                acc.0.admin || row_str(r, "user_created").as_deref() == acc.0.user.as_deref()
+            })
+            .ok_or_else(|| forbidden_collection("directus_shares"))?;
+        Ok(data(shaped(&state, "directus_shares", row)))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn shares_create(
+    State(state): State<AppState>,
+    acc: Accountable,
+    raw: axum::body::Bytes,
+) -> Response {
+    let run = async {
+        if !acc.0.admin {
+            // Oracle: app share-create refuses naming the target
+            // collection (share service collection gate).
+            let payload = parse_body(&raw).unwrap_or_default();
+            let coll = payload
+                .get("collection")
+                .and_then(Value::as_str)
+                .unwrap_or("directus_shares");
+            return Err(forbidden_collection(coll));
+        }
+        create_impl(&state, "directus_shares", &acc.0, &raw).await
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// `GET /shares/info/{id}` — public share metadata (oracle shape:
+/// id/collection/item/password-mask/max_uses/times_used/dates only).
+/// Management handler (scoped; see section docs above).
+pub async fn shares_info(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let run = async {
+        let row = fetch_one(&state, "directus_shares", &id)
+            .await?
+            .ok_or_else(|| forbidden_collection("directus_shares"))?;
+        let mut out = Map::new();
+        for key in [
+            "id",
+            "collection",
+            "item",
+            "password",
+            "max_uses",
+            "times_used",
+            "date_start",
+            "date_end",
+        ] {
+            let mut v = row.get(key).cloned().unwrap_or(Value::Null);
+            if key == "password" && !v.is_null() {
+                v = Value::String("**********".into());
+            }
+            out.insert(key.into(), v);
+        }
+        Ok(data(Value::Object(out)))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// `POST /shares/auth` {share, password} — mint a share session.
+/// Fail-closed: unknown/expired/exhausted/wrong-password all refuse
+/// InvalidCredentials; window + max_uses checked before minting;
+/// times_used increments exactly once per successful auth.
+/// Management handler (scoped; see section docs above).
+pub async fn shares_auth(
+    State(state): State<AppState>,
+    acc: Accountable,
+    raw: axum::body::Bytes,
+) -> Response {
+    let run = async {
+        let payload = parse_body(&raw)?;
+        let Some(share_id) = payload.get("share").and_then(Value::as_str) else {
+            return Err(DirectusError::InvalidPayload {
+                reason: "\"share\" is required".into(),
+            });
+        };
+        let share_id = share_id.to_owned();
+        let password = payload
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let row = fetch_one(&state, "directus_shares", &share_id)
+            .await?
+            .ok_or(DirectusError::InvalidCredentials)?;
+        // Date window (ISO strings compare lexicographically).
+        let now = now_iso();
+        if let Some(start) = row_str(&row, "date_start")
+            && start > now
+        {
+            return Err(DirectusError::InvalidCredentials);
+        }
+        if let Some(end) = row_str(&row, "date_end")
+            && end < now
+        {
+            return Err(DirectusError::InvalidCredentials);
+        }
+        let times_used = row.get("times_used").and_then(Value::as_i64).unwrap_or(0);
+        if let Some(max) = row.get("max_uses").and_then(Value::as_i64)
+            && times_used >= max
+        {
+            return Err(DirectusError::InvalidCredentials);
+        }
+        if let Some(stored) = row_str(&row, "password")
+            && !stored.is_empty()
+        {
+            directus_auth::verify_password(&password, &stored)
+                .map_err(|_| DirectusError::InvalidCredentials)?;
+        }
+        if state.config.secret.is_empty() {
+            return Err(DirectusError::ServiceUnavailable {
+                service: "jwt".into(),
+                reason: "Couldn't verify token.".into(),
+            });
+        }
+        // Increment use count + write session row, then mint JWT.
+        update_row(
+            &state,
+            "directus_shares",
+            &share_id,
+            vec![("times_used".into(), Value::Number((times_used + 1).into()))],
+        )
+        .await?;
+        let refresh_token = directus_auth::nanoid64();
+        let expires_ms = now_unix_ms() + state.config.refresh_token_ttl_ms;
+        let d = state.db.dialect();
+        let mut sql = Sql::raw(format!(
+            "INSERT INTO {} ({}, {}, {}, {}, {}) VALUES (?, NULL, ?, ?, ?)",
+            d.quote_identifier("directus_sessions"),
+            d.quote_identifier("token"),
+            d.quote_identifier("user"),
+            d.quote_identifier("expires"),
+            d.quote_identifier("ip"),
+            d.quote_identifier("share"),
+        ));
+        sql.binds = vec![
+            Value::String(refresh_token.clone()),
+            Value::Number(expires_ms.into()),
+            Value::String(acc.0.ip.clone()),
+            Value::String(share_id.clone()),
+        ];
+        state
+            .db
+            .execute_in_transaction(&[sql])
+            .await
+            .map_err(translate_db_error)?;
+        let issued = now_unix_ms() / 1000;
+        let ttl_s = state.config.access_token_ttl_ms / 1000;
+        let mut claims = Map::new();
+        claims.insert("id".into(), Value::Null);
+        claims.insert(
+            "role".into(),
+            row_str(&row, "role")
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        claims.insert("share".into(), Value::String(share_id));
+        claims.insert("app_access".into(), Value::Bool(false));
+        claims.insert("admin_access".into(), Value::Bool(false));
+        claims.insert("iat".into(), Value::Number(issued.into()));
+        claims.insert("exp".into(), Value::Number((issued + ttl_s).into()));
+        claims.insert("iss".into(), Value::String("directus".into()));
+        let access_token = directus_auth::sign_access_jwt(&claims, &state.config.secret);
+        Ok(data(serde_json::json!({
+            "expires": state.config.access_token_ttl_ms,
+            "refresh_token": refresh_token,
+            "access_token": access_token,
+        })))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+// Activity: own-scoped app read, admin full. Revisions: admin only.
+/// Management handler (scoped; see section docs above).
+pub async fn activity_many(State(state): State<AppState>, acc: Accountable) -> Response {
+    let run = async {
+        require_admin_or_app(&acc.0, "directus_activity")?;
+        let rows = fetch_all(&state, "directus_activity").await?;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|r| acc.0.admin || row_str(r, "user").as_deref() == acc.0.user.as_deref())
+            .collect();
+        Ok(data(Value::Array(
+            rows.into_iter()
+                .map(|r| shaped(&state, "directus_activity", r))
+                .collect(),
+        )))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Management handler (scoped; see section docs above).
+pub async fn activity_one(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    acc: Accountable,
+) -> Response {
+    let run = async {
+        require_admin_or_app(&acc.0, "directus_activity")?;
+        let row = fetch_one(&state, "directus_activity", &id)
+            .await?
+            .filter(|r| acc.0.admin || row_str(r, "user").as_deref() == acc.0.user.as_deref())
+            .ok_or_else(|| forbidden_collection("directus_activity"))?;
+        Ok(data(shaped(&state, "directus_activity", row)))
+    };
+    run.await
+        .unwrap_or_else(|e: DirectusError| error_response(&e))
+}
+
+/// Activity + revision capture for item mutations (oracle side
+/// effect): one `directus_activity` row + one `directus_revisions`
+/// row per written key, post-commit. Capture failure is loud
+/// (stderr) but does not roll back the committed write — same
+/// posture as WS publish; ledgered divergence from fork's
+/// in-transaction capture.
+pub(crate) async fn record_activity_revision(
+    state: &AppState,
+    acc: &Accountability,
+    action: &str,
+    collection: &str,
+    key: &str,
+    data: Option<Value>,
+    delta: Option<Value>,
+) {
+    let run = async {
+        let mut fields = vec![
+            ("action".into(), Value::String(action.into())),
+            ("timestamp".into(), Value::String(now_iso())),
+            ("ip".into(), Value::String(acc.ip.clone())),
+            ("collection".into(), Value::String(collection.into())),
+            ("item".into(), Value::String(key.into())),
+        ];
+        if let Some(u) = &acc.user {
+            fields.push(("user".into(), Value::String(u.clone())));
+        }
+        insert_row(state, "directus_activity", fields).await?;
+        let rows = fetch_all(state, "directus_activity").await?;
+        let activity_id = rows.last().and_then(|r| r.get("id").cloned());
+        let mut rev = vec![
+            ("collection".into(), Value::String(collection.into())),
+            ("item".into(), Value::String(key.into())),
+        ];
+        if let Some(id) = activity_id {
+            rev.push(("activity".into(), id));
+        }
+        if let Some(d) = data {
+            rev.push(("data".into(), Value::String(d.to_string())));
+        }
+        if let Some(d) = delta {
+            rev.push(("delta".into(), Value::String(d.to_string())));
+        }
+        insert_row(state, "directus_revisions", rev).await
+    };
+    if let Err(e) = run.await {
+        eprintln!("activity/revision capture failed for {collection}/{key}: {e:?}");
+    }
 }
 
 #[cfg(test)]
@@ -2071,6 +1907,40 @@ mod tests {
     }
 
     #[test]
+    fn now_iso_shape_is_iso8601_utc() {
+        let v = now_iso();
+        assert_eq!(v.len(), 24, "{v}");
+        assert!(v.ends_with(".000Z"), "{v}");
+        assert_eq!(&v[4..5], "-");
+        assert_eq!(&v[10..11], "T");
+    }
+
+    #[test]
+    fn preset_visibility_own_role_global_only() {
+        let mut acc = Accountability::public("127.0.0.1");
+        acc.app = true;
+        acc.user = Some("u1".into());
+        acc.role = Some("r1".into());
+        let row = |u: Option<&str>, r: Option<&str>| {
+            let mut m = Map::new();
+            m.insert(
+                "user".into(),
+                u.map(|x| Value::String(x.into())).unwrap_or(Value::Null),
+            );
+            m.insert(
+                "role".into(),
+                r.map(|x| Value::String(x.into())).unwrap_or(Value::Null),
+            );
+            m
+        };
+        assert!(preset_visible(&acc, &row(Some("u1"), None)));
+        assert!(!preset_visible(&acc, &row(Some("u2"), None)));
+        assert!(preset_visible(&acc, &row(None, Some("r1"))));
+        assert!(!preset_visible(&acc, &row(None, Some("r2"))));
+        assert!(preset_visible(&acc, &row(None, None)));
+    }
+
+    #[test]
     fn forbidden_reason_names_collection() {
         let e = forbidden_collection("directus_users");
         assert_eq!(e.status(), 403);
@@ -2082,6 +1952,7 @@ mod tests {
             vec!["role1".into()],
             admin,
             app,
+            None,
             None,
             "127.0.0.1",
         )
@@ -2147,16 +2018,41 @@ mod tests {
         assert_eq!(u["token"], Value::Null);
     }
     #[test]
+    fn settings_credentials_masked_for_all_headers_hidden_from_app() {
+        // NODECVE-02/03: 12.8-shaped settings row, fake canaries.
+        let mut v = serde_json::json!({
+            "project_name": "demo",
+            "ai_openai_api_key": "canary-key",
+            "ai_openai_compatible_headers": "{\"Authorization\":\"canary-hdr\"}",
+            "license_key": "canary-lic",
+            "license_token": "canary-tok",
+            "mcp_oauth_enabled": true
+        });
+        mask_secrets("directus_settings", &mut v);
+        let text = v.to_string();
+        assert!(!text.contains("canary-key") && !text.contains("canary-lic"));
+        assert!(!text.contains("canary-tok"));
+        // Admin-shaped read keeps headers (admin set them) and
+        // non-credential values/flags untouched.
+        assert!(text.contains("canary-hdr"));
+        assert_eq!(v["project_name"], "demo");
+        assert_eq!(v["mcp_oauth_enabled"], true);
+        // App read additionally nulls headers.
+        mask_settings_for_app(&mut v);
+        assert_eq!(v["ai_openai_compatible_headers"], Value::Null);
+        assert!(!v.to_string().contains("canary"));
+    }
+    #[test]
     fn defensive_static_token_payload_hashes_at_rest() {
         let mut payload = Map::new();
         payload.insert("token".into(), Value::String("plain-token".into()));
         hash_static_token_payload(&mut payload);
-        let stored = payload["token"].as_str().expect("stored");
-        assert!(directus_auth::is_hashed_static_token(stored));
+        let stored = payload["token"].as_str().expect("stored").to_owned();
+        assert!(directus_auth::is_hashed_static_token(&stored));
         assert!(!stored.contains("plain-token"));
         // Idempotent: re-saving the stored form does not double-hash.
         hash_static_token_payload(&mut payload);
-        assert_eq!(payload["token"].as_str(), Some(stored));
+        assert_eq!(payload["token"].as_str(), Some(stored.as_str()));
         // Empty clears to NULL; absent/null untouched.
         payload.insert("token".into(), Value::String(String::new()));
         hash_static_token_payload(&mut payload);
@@ -2198,147 +2094,10 @@ mod tests {
             &a
         ));
     }
-    #[test]
-    fn gql_selection_filter_alias_variables_honoured() {
-        let mut vars = Map::new();
-        vars.insert("min".into(), Value::from(10));
-        let roots = parse_graphql(
-            "query Q($min: Int = 1) { posts(filter: {views: {_gte: $min}, _or: [{title: {_contains: \"a\"}}]}, sort: [\"-views\"], limit: 2) { id headline: title } }",
-            vars,
-        )
-        .expect("parse");
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].fields[1].alias, "headline");
-        assert_eq!(roots[0].args["limit"], Value::from(2));
-        let known = vec!["id".to_string(), "title".to_string(), "views".to_string()];
-        let mut row = Map::new();
-        row.insert("views".into(), Value::from(12));
-        row.insert("title".into(), Value::String("alpha".into()));
-        assert!(gql_filter_matches(&roots[0].args["filter"], &row, &known).expect("eval"));
-        row.insert("views".into(), Value::from(3));
-        assert!(!gql_filter_matches(&roots[0].args["filter"], &row, &known).expect("eval"));
-    }
-    #[test]
-    fn gql_unknown_and_unsupported_refuse() {
-        for q in [
-            "mutation { posts { id } }",
-            "{ posts { author { name } } }",
-            "{ posts { ...frag } }",
-            "{ posts @include(if: true) { id } }",
-            "{ posts }",
-            "{ posts { id } } { posts { id } }",
-            "query Q($x: Int) { posts(limit: $x) { id } }",
-        ] {
-            assert!(parse_graphql(q, Map::new()).is_err(), "{q}");
-        }
-        let known = vec!["id".to_string()];
-        assert!(
-            gql_filter_matches(
-                &serde_json::json!({"nope": {"_eq": 1}}),
-                &Map::new(),
-                &known
-            )
-            .is_err()
-        );
-        assert!(
-            gql_filter_matches(
-                &serde_json::json!({"id": {"_regex": "x"}}),
-                &Map::new(),
-                &known
-            )
-            .is_err()
-        );
-    }
-    #[test]
-    fn gql_grant_field_and_row_filter_per_row() {
-        let known = vec![
-            "id".into(),
-            "title".into(),
-            "secret_note".into(),
-            "status".into(),
-        ];
-        let a = GqlGrant {
-            fields: Some(vec!["id".into(), "title".into()]),
-            filter: Some(serde_json::json!({"status": {"_eq": "published"}})),
-        };
-        let b = GqlGrant {
-            fields: Some(vec!["secret_note".into()]),
-            filter: Some(serde_json::json!({"status": {"_eq": "draft"}})),
-        };
-        let mut row = Map::new();
-        row.insert("status".into(), Value::String("published".into()));
-        assert!(a.row_matches(&row, &known) && !b.row_matches(&row, &known));
-        assert!(a.allows("title") && !a.allows("secret_note"));
-        // Unevaluable permission filter hides, never widens.
-        let bad = GqlGrant {
-            fields: Some(vec!["*".into()]),
-            filter: Some(serde_json::json!({"ghost": {"_eq": 1}})),
-        };
-        assert!(!bad.row_matches(&row, &known));
-        let none = GqlGrant {
-            fields: None,
-            filter: None,
-        };
-        assert!(!none.allows("id"));
-    }
-    #[test]
-    fn gql_token_password_masked_always_any_table() {
-        for table in ["directus_users", "directus_shares", "posts"] {
-            let mut v = serde_json::json!({"password": "hash", "token": "live", "tfa_secret": "s"});
-            mask_secrets(table, &mut v);
-            assert_ne!(v["password"], Value::String("hash".into()), "{table}");
-            assert_eq!(v["token"], Value::Null, "{table}");
-            assert_eq!(v["tfa_secret"], Value::Null, "{table}");
-        }
-    }
-    #[test]
-    fn gql_app_fallback_scoped() {
-        let a = acc(true, false);
-        let own = vec!["pol1".to_string()];
-        assert!(gql_app_row_visible(
-            "directus_users",
-            &row(&[("id", Some("me"))]),
-            &a,
-            &own
-        ));
-        assert!(!gql_app_row_visible(
-            "directus_users",
-            &row(&[("id", Some("other"))]),
-            &a,
-            &own
-        ));
-        assert!(gql_app_row_visible(
-            "directus_files",
-            &row(&[("uploaded_by", Some("me"))]),
-            &a,
-            &own
-        ));
-        assert!(!gql_app_row_visible(
-            "directus_files",
-            &row(&[("uploaded_by", Some("x"))]),
-            &a,
-            &own
-        ));
-        assert!(gql_app_row_visible(
-            "directus_permissions",
-            &row(&[("policy", Some("pol1"))]),
-            &a,
-            &own
-        ));
-        assert!(!gql_app_row_visible(
-            "directus_permissions",
-            &row(&[("policy", Some("pol2"))]),
-            &a,
-            &own
-        ));
-        assert!(!gql_app_row_visible("directus_flows", &row(&[]), &a, &own));
-        assert!(!gql_app_fallback("posts") && !gql_app_fallback("directus_flows"));
-        // Plain (non-app) gets no fallback.
-        assert!(!gql_app_row_visible(
-            "directus_roles",
-            &row(&[]),
-            &acc(false, false),
-            &own
-        ));
-    }
+    // The permission-aware management.rs GraphQL variant and its
+    // gql_* unit tests were superseded in the 2026-12-26 union
+    // merge by the full GraphQL rung in graphql.rs (permission-
+    // filtered schema, REST-handler reuse). Its materialisation
+    // cap and per-row grant tests are ledgered as owed re-proof
+    // against graphql.rs, not silently carried.
 }

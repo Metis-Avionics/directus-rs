@@ -270,6 +270,68 @@ fn confined_path(state: &AppState, filename_disk: &str) -> Result<PathBuf, Direc
     Ok(path)
 }
 
+/// Resolve a storage location by row/config name.
+fn location_named<'a>(
+    state: &'a AppState,
+    name: Option<&str>,
+) -> Option<&'a crate::storage::StorageLocation> {
+    match name {
+        Some(name) => state
+            .config
+            .storage_locations
+            .iter()
+            .find(|l| l.name == name),
+        None => state.config.storage_locations.first(),
+    }
+}
+
+/// One SigV4 S3 operation. Errors are typed and carry no
+/// credential or signed-URL material.
+async fn s3_operation(
+    config: &crate::storage::S3Config,
+    method: &str,
+    filename_disk: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, DirectusError> {
+    let object_key = config
+        .object_key(filename_disk)
+        .ok_or_else(|| forbidden_collection(TABLE))?;
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
+    let signed = crate::storage::sign_s3_request(config, method, &object_key, payload, unix_secs);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| DirectusError::NotImplemented)?;
+    let mut request = match method {
+        "PUT" => client.put(&signed.url).body(payload.to_vec()),
+        "GET" => client.get(&signed.url),
+        "DELETE" => client.delete(&signed.url),
+        _ => return Err(DirectusError::NotImplemented),
+    };
+    for (name, value) in &signed.headers {
+        request = request.header(name, value);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| DirectusError::NotImplemented)?;
+    if !response.status().is_success() {
+        return Err(DirectusError::NotImplemented);
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| DirectusError::NotImplemented)?;
+    if bytes.len() > 256 * 1024 * 1024 {
+        return Err(DirectusError::NotImplemented);
+    }
+    Ok(bytes.to_vec())
+}
+
 struct Upload {
     meta: Map<String, Value>,
     filename: String,
@@ -340,12 +402,37 @@ fn parse_upload(
     })
 }
 
+/// Lane C race hunt: file byte+row mutation is one critical
+/// section. Concurrent replace/delete of the same id previously
+/// shared a deterministic tmp path (rename theft -> 501s) and could
+/// unlink a just-replaced blob or orphan bytes behind a deleted
+/// row. One process-wide mutex serializes store/delete; uploads
+/// are admin/app and bounded, so contention is acceptable.
+fn file_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 async fn store_upload(
     state: &AppState,
     acc: &directus_permissions::Accountability,
     upload: Upload,
     existing_id: Option<&str>,
 ) -> Result<Response, DirectusError> {
+    let _guard = file_write_lock().lock().await;
+    // Storage-driver valve: an upload naming a non-local or
+    // unconfigured location refuses typed; it must never silently
+    // land on local disk under a "local" row (see crate::storage).
+    let requested_storage = upload
+        .meta
+        .get("storage")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let storage_name = crate::storage::check_upload_location(
+        &state.config.storage_locations,
+        requested_storage.as_deref(),
+    )
+    .map_err(invalid)?;
     let ext = extension_of(&upload.filename);
     let id = existing_id
         .map(str::to_owned)
@@ -355,17 +442,62 @@ async fn store_upload(
     } else {
         format!("{id}.{ext}")
     };
+    let location = location_named(state, Some(&storage_name)).cloned();
+    let s3_config = location.as_ref().and_then(|l| l.s3.clone());
     let root = storage_root(state);
-    std::fs::create_dir_all(&root).map_err(|_| DirectusError::NotImplemented)?;
     let path = confined_path(state, &filename_disk)?;
-    // Write-then-rename so a crash never leaves a partial asset.
-    let tmp = root.join(format!(".upload-{id}.tmp"));
-    std::fs::write(&tmp, &upload.bytes).map_err(|_| DirectusError::NotImplemented)?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = e;
-        return Err(DirectusError::NotImplemented);
+    // DOS-B-01 (threat hunt 2026-12-25): a replacement must not orphan
+    // the previous blob. The disk name embeds the attacker-chosen
+    // extension, so varying it per PATCH previously leaked one
+    // full-size file per replacement (row count stayed 1, DELETE
+    // removed only the current name). Resolve the previous name
+    // BEFORE writing; delete it after the DB update lands, and keep
+    // a backup of a same-name blob so a DB failure restores the
+    // original bytes instead of deleting the only copy.
+    let previous_row = match existing_id {
+        Some(existing) => fetch_one(state, TABLE, existing).await?,
+        None => None,
+    };
+    let previous_disk = previous_row.as_ref().and_then(|r| {
+        r.get("filename_disk")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    });
+    let previous_storage = previous_row
+        .as_ref()
+        .and_then(|r| r.get("storage").and_then(|v| v.as_str()).map(str::to_owned));
+    // Write-then-rename so a crash never leaves a partial asset. The
+    // tmp name is unique per upload (deterministic per-id names let
+    // concurrent replacements of one file clobber each other).
+    if let Some(config) = &s3_config {
+        s3_operation(config, "PUT", &filename_disk, &upload.bytes).await?;
     }
+    let backup = if s3_config.is_some() {
+        None
+    } else {
+        std::fs::create_dir_all(&root).map_err(|_| DirectusError::NotImplemented)?;
+        let tmp = root.join(format!(".upload-{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, &upload.bytes).map_err(|_| DirectusError::NotImplemented)?;
+        let backup = if path.exists() {
+            let backup = root.join(format!(".upload-{}.bak", uuid::Uuid::new_v4()));
+            if std::fs::rename(&path, &backup).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(DirectusError::NotImplemented);
+            }
+            Some(backup)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            if let Some(backup) = &backup {
+                let _ = std::fs::rename(backup, &path);
+            }
+            let _ = e;
+            return Err(DirectusError::NotImplemented);
+        }
+        backup
+    };
     let mime = sniff_type(&upload.bytes)
         .map(str::to_owned)
         .or(upload.declared_type.clone())
@@ -397,8 +529,8 @@ async fn store_upload(
             }
         });
     payload.insert("id".into(), Value::String(id.clone()));
-    payload.insert("storage".into(), Value::String("local".into()));
-    payload.insert("filename_disk".into(), Value::String(filename_disk));
+    payload.insert("storage".into(), Value::String(storage_name));
+    payload.insert("filename_disk".into(), Value::String(filename_disk.clone()));
     payload.insert(
         "filename_download".into(),
         Value::String(upload.filename.clone()),
@@ -433,16 +565,47 @@ async fn store_upload(
     let cols = columns(state, TABLE);
     payload.retain(|k, _| cols.contains(k));
     let fields = pick(state, TABLE, &payload)?;
-    let write = if existing_id.is_some() {
+    let write: Result<(), DirectusError> = if existing_id.is_some() {
         let mut fields = fields;
         fields.retain(|(k, _)| k != "id");
-        update_row(state, TABLE, &id, fields).await
+        match update_row(state, TABLE, &id, fields).await {
+            // Row deleted between the existence check and the write:
+            // refuse and remove the blob instead of orphaning it.
+            Ok(0) => Err(forbidden_collection(TABLE)),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
     } else {
-        insert_row(state, TABLE, fields).await
+        insert_row(state, TABLE, fields).await.map(|_| ())
     };
     if let Err(e) = write {
-        let _ = std::fs::remove_file(&path);
+        // Roll the blob back: remove the new bytes, restore the
+        // same-name backup when there was one. The previous row
+        // (and its blob) stay authoritative.
+        if let Some(config) = &s3_config {
+            let _ = s3_operation(config, "DELETE", &filename_disk, &[]).await;
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Some(backup) = &backup {
+            let _ = std::fs::rename(backup, &path);
+        }
         return Err(e);
+    }
+    // DB landed: the backup and any differently-named previous blob
+    // are now orphans — remove both so disk state tracks row state.
+    if let Some(backup) = &backup {
+        let _ = std::fs::remove_file(backup);
+    }
+    if let Some(previous) = &previous_disk
+        && *previous != filename_disk
+    {
+        let prev_s3 = location_named(state, previous_storage.as_deref()).and_then(|l| l.s3.clone());
+        if let Some(config) = prev_s3 {
+            let _ = s3_operation(&config, "DELETE", previous, &[]).await;
+        } else if let Ok(previous_path) = confined_path(state, previous) {
+            let _ = std::fs::remove_file(previous_path);
+        }
     }
     let row = fetch_one(state, TABLE, &id)
         .await?
@@ -506,6 +669,7 @@ pub async fn files_delete(
     acc: Accountable,
 ) -> Response {
     let run = async {
+        let _guard = file_write_lock().lock().await;
         require_admin_or_app(&acc.0, TABLE)?;
         let row = fetch_one(&state, TABLE, &id)
             .await?
@@ -514,11 +678,18 @@ pub async fn files_delete(
             .get("filename_disk")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
+        let storage = row
+            .get("storage")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
         crate::management::delete_row_pub(&state, TABLE, &id).await?;
-        if let Some(disk) = disk
-            && let Ok(path) = confined_path(&state, &disk)
-        {
-            let _ = std::fs::remove_file(path);
+        if let Some(disk) = disk {
+            let s3 = location_named(&state, storage.as_deref()).and_then(|l| l.s3.clone());
+            if let Some(config) = s3 {
+                let _ = s3_operation(&config, "DELETE", &disk, &[]).await;
+            } else if let Ok(path) = confined_path(&state, &disk) {
+                let _ = std::fs::remove_file(path);
+            }
         }
         Ok::<_, DirectusError>(StatusCode::NO_CONTENT.into_response())
     };
@@ -531,7 +702,23 @@ pub async fn files_delete(
         .unwrap_or_else(|e: DirectusError| error_response(&e))
 }
 
-#[derive(Debug, Default)]
+/// Transform resource bounds (lane A): per-dimension bounds already
+/// existed (10 000), but the pixel product did not — cover-fit
+/// 10000x10000 upscales any thumbnail to 100 Mpx — and the decoder
+/// ran with image-crate defaults (no dimension limit, 512 MiB alloc)
+/// synchronously on the async worker with no concurrency gate.
+pub(crate) const MAX_TRANSFORM_PIXELS: u64 = 25_000_000;
+const MAX_SOURCE_DIMENSION: u32 = 10_000;
+const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
+const MAX_CONCURRENT_TRANSFORMS: usize = 2;
+
+fn transform_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRANSFORMS)))
+}
+
+#[derive(Debug, Default, Clone)]
 struct Transform {
     width: Option<u32>,
     height: Option<u32>,
@@ -582,9 +769,16 @@ fn parse_transform(q: &HashMap<String, String>) -> Result<Transform, DirectusErr
             Some(n as u8)
         }
     };
+    let width = dim("width")?;
+    let height = dim("height")?;
+    if let (Some(w), Some(h)) = (width, height)
+        && u64::from(w) * u64::from(h) > MAX_TRANSFORM_PIXELS
+    {
+        return Err(invalid("Invalid \"width\" parameter"));
+    }
     Ok(Transform {
-        width: dim("width")?,
-        height: dim("height")?,
+        width,
+        height,
         fit,
         format,
         quality,
@@ -592,9 +786,68 @@ fn parse_transform(q: &HashMap<String, String>) -> Result<Transform, DirectusErr
     })
 }
 
+/// DOS-B-02 (threat hunt 2026-12-25): pixel budgets for asset
+/// transforms. Per-dimension caps (10_000) alone allowed a
+/// 100-megapixel output — and `fit=outside` on a skewed source
+/// requested astronomically more — recomputed on every request
+/// (no transform cache). Input is capped before decode where the
+/// header carries dimensions, output is capped before resize.
+// Input cap reconciled to lane A's MAX_TRANSFORM_PIXELS (25 Mpx).
+const MAX_TRANSFORM_OUTPUT_PIXELS: u64 = 16_777_216; // 4096 x 4096
+
 fn transform_image(bytes: &[u8], t: &Transform) -> Result<(Vec<u8>, &'static str), DirectusError> {
-    let img = image::load_from_memory(bytes).map_err(|_| invalid("Unsupported image data"))?;
+    // Reconciled 2026-12-25 (A+B): header sniff refuses oversize
+    // before decode (B), decoder limits bound allocation (A),
+    // input cap is A's stricter 25 Mpx, output cap is B's stricter
+    // 16.7 Mpx exact-geometry check before resize allocation.
+    if let Some(mime) = sniff_type(bytes)
+        && let Some((w, h)) = image_dimensions(bytes, mime)
+        && u64::from(w) * u64::from(h) > MAX_TRANSFORM_PIXELS
+    {
+        return Err(invalid("Image dimensions too large to transform"));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    reader = reader
+        .with_guessed_format()
+        .map_err(|_| invalid("Unsupported image data"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
+    limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|_| invalid("Unsupported image data"))?;
     let (ow, oh) = (img.width(), img.height());
+    if u64::from(ow) * u64::from(oh) > MAX_TRANSFORM_PIXELS {
+        return Err(invalid("Image dimensions too large to transform"));
+    }
+    let (out_w, out_h) = match (t.width, t.height) {
+        (None, None) => (ow, oh),
+        (w, h) => {
+            let (tw, th) = (w.unwrap_or(ow), h.unwrap_or(oh));
+            match t.fit.as_deref() {
+                Some("cover") => (tw, th),
+                Some("outside") => {
+                    let scale = (tw as f64 / ow as f64).max(th as f64 / oh as f64);
+                    (
+                        ((ow as f64 * scale) as u32).max(1),
+                        ((oh as f64 * scale) as u32).max(1),
+                    )
+                }
+                _ => {
+                    let scale = (tw as f64 / ow as f64).min(th as f64 / oh as f64);
+                    (
+                        ((ow as f64 * scale) as u32).max(1),
+                        ((oh as f64 * scale) as u32).max(1),
+                    )
+                }
+            }
+        }
+    };
+    if u64::from(out_w) * u64::from(out_h) > MAX_TRANSFORM_OUTPUT_PIXELS {
+        return Err(invalid("Requested transform dimensions too large"));
+    }
     let img = match (t.width, t.height) {
         (None, None) => img,
         (w, h) => {
@@ -653,8 +906,16 @@ pub async fn assets_one(
             .get("filename_disk")
             .and_then(|v| v.as_str())
             .ok_or_else(asset_forbidden)?;
-        let path = confined_path(&state, disk).map_err(|_| asset_forbidden())?;
-        let bytes = std::fs::read(&path).map_err(|_| asset_forbidden())?;
+        let storage = row.get("storage").and_then(|v| v.as_str());
+        let s3 = location_named(&state, storage).and_then(|l| l.s3.clone());
+        let bytes = if let Some(config) = s3 {
+            s3_operation(&config, "GET", disk, &[])
+                .await
+                .map_err(|_| asset_forbidden())?
+        } else {
+            let path = confined_path(&state, disk).map_err(|_| asset_forbidden())?;
+            std::fs::read(&path).map_err(|_| asset_forbidden())?
+        };
         let stored_type = row
             .get("type")
             .and_then(|v| v.as_str())
@@ -672,7 +933,20 @@ pub async fn assets_one(
             if !stored_type.starts_with("image/") || stored_type == "image/svg+xml" {
                 return Err(invalid("Transforms are only supported for raster images"));
             }
-            transform_image(&bytes, &t)?
+            {
+                let _permit = transform_gate().clone().try_acquire_owned().map_err(|_| {
+                    let reset = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or_default()
+                        + 1_000;
+                    DirectusError::hit_rate_limit(MAX_CONCURRENT_TRANSFORMS as u32, reset)
+                })?;
+                let transform = t.clone();
+                tokio::task::spawn_blocking(move || transform_image(&bytes, &transform))
+                    .await
+                    .map_err(|_| DirectusError::NotImplemented)??
+            }
         } else {
             (bytes, stored_type.as_str())
         };
@@ -760,6 +1034,59 @@ mod tests {
         assert!(parse_transform(&q).is_err());
         let q: HashMap<String, String> = [("quality".into(), "0".into())].into();
         assert!(parse_transform(&q).is_err());
+    }
+
+    #[test]
+    fn transform_pixel_product_bounded() {
+        // 10000x10000 passes per-dimension bounds but is 100 Mpx.
+        let q: HashMap<String, String> = [
+            ("width".into(), "10000".into()),
+            ("height".into(), "10000".into()),
+        ]
+        .into();
+        assert!(parse_transform(&q).is_err());
+        let q: HashMap<String, String> = [
+            ("width".into(), "5000".into()),
+            ("height".into(), "5000".into()),
+        ]
+        .into();
+        assert!(parse_transform(&q).is_ok());
+    }
+
+    #[test]
+    fn transform_refuses_upscale_beyond_pixel_budget() {
+        // DOS-B-02: 8x4 source, cover/outside/contain upscales past
+        // the output budget refuse typed before allocation.
+        let img = image::RgbaImage::from_pixel(8, 4, image::Rgba([255, 0, 0, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        for fit in [Some("cover"), Some("outside"), None] {
+            let t = Transform {
+                width: Some(10_000),
+                height: Some(10_000),
+                fit: fit.map(str::to_owned),
+                ..Default::default()
+            };
+            assert!(transform_image(&png, &t).is_err(), "fit={fit:?} refused");
+        }
+        // Header-claimed huge raster refuses before decode.
+        let mut huge = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+        huge.extend(13u32.to_be_bytes());
+        huge.extend(b"IHDR");
+        huge.extend(20_000u32.to_be_bytes());
+        huge.extend(20_000u32.to_be_bytes());
+        let t = Transform {
+            width: Some(100),
+            ..Default::default()
+        };
+        let err = transform_image(&huge, &t).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("too large"),
+            "input cap named: {err:?}"
+        );
     }
 
     #[test]
