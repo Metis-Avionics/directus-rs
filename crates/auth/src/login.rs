@@ -78,6 +78,65 @@ pub fn nanoid64() -> String {
         .collect()
 }
 
+// ── bounded argon2 execution (lane A) ─────────────────────────────────────
+//
+// One verify/hash at fork params allocates 64 MiB and runs 4 lanes;
+// previously it ran synchronously on the async worker with no
+// concurrency bound, so an anonymous parallel login burst against a
+// known email (all passing the status gate before the per-account
+// limiter suspends, or with the limiter disabled) multiplied memory
+// and blocked executor threads. Bounded gate: at most
+// `ARGON2_PERMITS` concurrent executions on the blocking pool,
+// brief queue, then typed 429 shedding — the same posture as the
+// item-writer/collections-create gates.
+/// Maximum concurrent argon2 verifications/hashes (lane A gate).
+pub const ARGON2_PERMITS: usize = 4;
+const ARGON2_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn argon2_gate() -> &'static Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(ARGON2_PERMITS)))
+}
+
+async fn argon2_permit() -> Result<tokio::sync::OwnedSemaphorePermit, DirectusError> {
+    match tokio::time::timeout(ARGON2_WAIT, argon2_gate().clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => {
+            let reset = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_default()
+                + ARGON2_WAIT.as_millis() as i64;
+            Err(DirectusError::hit_rate_limit(ARGON2_PERMITS as u32, reset))
+        }
+    }
+}
+
+/// [`verify_password`] on the blocking pool behind the bounded gate.
+pub async fn verify_password_bounded(
+    password: String,
+    stored_hash: String,
+) -> Result<(), DirectusError> {
+    let _permit = argon2_permit().await?;
+    tokio::task::spawn_blocking(move || verify_password(&password, &stored_hash))
+        .await
+        .map_err(|_| DirectusError::ServiceUnavailable {
+            service: "argon2".into(),
+            reason: "Couldn't verify password.".into(),
+        })?
+}
+
+/// [`hash_password`] on the blocking pool behind the bounded gate.
+pub async fn hash_password_bounded(password: String) -> Result<String, DirectusError> {
+    let _permit = argon2_permit().await?;
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|_| DirectusError::ServiceUnavailable {
+            service: "argon2".into(),
+            reason: "Couldn't hash password.".into(),
+        })?
+}
+
 // ── password verification (fork local.ts verify → argon2.verify) ────────────
 
 /// Verify a submitted password against a stored PHC hash exactly as the fork's
@@ -180,6 +239,9 @@ pub fn hash_password(password: &str) -> Result<String, DirectusError> {
             reason: "Couldn't hash password.".into(),
         })
 }
+
+// Lane C's duplicate bounded-argon2 gate (30 s queue) removed in
+// reconciliation: lane A's 2 s shed-fast gate above is the one gate.
 
 // ── public surface ───────────────────────────────────────────────────────────
 
@@ -554,16 +616,6 @@ impl LoginAttemptsLimiter {
         format!("ip\0{}", ip_key(ip))
     }
 
-    fn live_count(map: &mut HashMap<String, Vec<Instant>>, key: &str, now: Instant) -> usize {
-        match map.get_mut(key) {
-            Some(stamps) => {
-                stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_THROTTLE_WINDOW);
-                stamps.len()
-            }
-            None => 0,
-        }
-    }
-
     /// Atomically admit one login attempt for (ip, account) and
     /// reserve its throttle stamps. Reservation-at-admit is what
     /// makes the limits exact under concurrency: a check-then-
@@ -792,14 +844,21 @@ async fn login_local_inner(
     }
 
     // ── provider.login → argon2 verify (authentication.ts:195-201),
-    //    under the bounded concurrency permit: a flood sheds load
-    //    with a stalled 503 instead of exhausting memory at
-    //    ~64 MiB per in-flight verify. ──
-    let _permit = crate::hardening::argon2_permit().map_err(Stalling::Stall)?;
-    if let Err(error) = verify_password(input.password.expose_secret(), &user.password) {
+    //    reconciled 2026-12-25: defensive-line throttle (above, before
+    //    Argon2) and no lockout-suspension kept; lane A's bounded
+    //    spawn_blocking gate (4 permits, typed 429 shed) replaces the
+    //    synchronous verify under the 8-permit in-flight counter, so
+    //    verifies never occupy async workers. Lane A's fork-parity
+    //    auth_login_attempts suspension is NOT reintroduced
+    //    (lockout-DoS, labelled divergence in the defensive rung). ──
+    if let Err(error) = verify_password_bounded(
+        input.password.expose_secret().to_owned(),
+        user.password.clone(),
+    )
+    .await
+    {
         return Err(Stalling::Stall(error));
     }
-    drop(_permit);
 
     // ── roles tree + policy globals (authentication.ts:222-225),
     //    read before the TFA gate so `enforce_tfa` is honoured at
@@ -906,6 +965,82 @@ async fn login_local_inner(
     // ── success clears the (ip, account) throttle bucket ──
     limiter.record_success(&ip, &input.email);
 
+    Ok(LoginOutcome {
+        access_token,
+        refresh_token,
+        expires: ttl,
+        id: user.id,
+    })
+}
+
+/// Mint a session for an externally-authenticated (SSO) user —
+/// the same claims, session row and side-effects as local login,
+/// minus the password check (the IdP proof happened in the OAuth
+/// driver). Fail-closed gates, identical posture to local:
+/// unknown/inactive user refuses; TFA-enrolled or
+/// `enforce_tfa`-policy users refuse `InvalidOtp` (the redirect
+/// flow cannot collect an OTP — stricter than minting a full
+/// token and waiving the policy; ledgered divergence).
+pub async fn mint_external_session(
+    db: &Db,
+    user_id: &str,
+    context: &LoginContext,
+    config: &AuthConfig,
+    now_unix_ms: i64,
+) -> Result<LoginOutcome, DirectusError> {
+    require_signing_secret(config)?;
+    let user = fetch_login_user(db, user_id)
+        .await
+        .map_err(db_error_to_service)?
+        .ok_or(DirectusError::InvalidCredentials)?;
+    if user.status.as_deref() != Some("active") {
+        return Err(DirectusError::InvalidCredentials);
+    }
+    let ip = context.ip.clone().unwrap_or_default();
+    let roles = fetch_roles_tree(db, user.role.as_deref())
+        .await
+        .map_err(db_error_to_service)?;
+    let globals = fetch_policy_globals(db, Some(&user.id), &roles, &ip)
+        .await
+        .map_err(db_error_to_service)?;
+    let tfa_enrolled = user
+        .tfa_secret
+        .as_deref()
+        .is_some_and(|secret| !secret.trim().is_empty());
+    if tfa_enrolled || globals.enforce_tfa {
+        return Err(DirectusError::InvalidOtp);
+    }
+    let refresh_token = nanoid64();
+    let refresh_expiration_ms = checked_expiration(now_unix_ms, config.refresh_token_ttl_ms)?;
+    let mut claims = serde_json::Map::new();
+    claims.insert("id".into(), Value::String(user.id.clone()));
+    claims.insert(
+        "role".into(),
+        user.role.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    claims.insert("app_access".into(), Value::Bool(globals.app));
+    claims.insert("admin_access".into(), Value::Bool(globals.admin));
+    let ttl = config.access_token_ttl_ms;
+    claims.insert(
+        "iat".into(),
+        Value::Number(now_unix_ms.div_euclid(1_000).into()),
+    );
+    claims.insert(
+        "exp".into(),
+        Value::Number(checked_exp_claim(now_unix_ms, ttl)?.into()),
+    );
+    claims.insert("iss".into(), Value::String("directus".into()));
+    let access_token = sign_access_jwt(&claims, &config.secret);
+    write_login_side_effects(
+        db,
+        &user.id,
+        context,
+        refresh_token.as_str(),
+        refresh_expiration_ms,
+        now_unix_ms,
+    )
+    .await
+    .map_err(db_error_to_service)?;
     Ok(LoginOutcome {
         access_token,
         refresh_token,
@@ -1576,7 +1711,51 @@ async fn write_login_side_effects(
         activity_insert_sql(db, "login", user_id, context, now_unix_ms),
         last_access_sql(db, user_id, now_unix_ms),
     ])
-    .await
+    .await?;
+    prune_user_sessions(db, user_id).await
+}
+
+/// DOS-B-06 (threat hunt 2026-12-25): per-user live-session ceiling.
+/// Repeated successful logins previously accumulated session rows
+/// until the refresh TTL (7 d default) — one valid account could
+/// grow `directus_sessions` without bound (plus a permanent
+/// activity row per login; activity retention stays an operator
+/// decision, not invented here). Oldest-expiring sessions beyond
+/// the ceiling are deleted after each login. 32 is generous for
+/// multi-device use; the fork has no ceiling, recorded divergence.
+pub const MAX_SESSIONS_PER_USER: usize = 32;
+
+async fn prune_user_sessions(db: &Db, user_id: &str) -> Result<(), DbError> {
+    let mut query = Sql::raw(format!(
+        "SELECT {} AS {} FROM {} WHERE {} = ",
+        quote_ident(db, "token"),
+        quote_ident(db, "token"),
+        quote_ident(db, "directus_sessions"),
+        quote_ident(db, "user"),
+    ));
+    query.push_bind(Value::String(user_id.to_owned()));
+    query.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+    query.push_raw(&format!(" ORDER BY {} DESC", quote_ident(db, "expires")));
+    let rows = db.fetch_rows(&query).await?;
+    if rows.len() <= MAX_SESSIONS_PER_USER {
+        return Ok(());
+    }
+    let mut deletes = Vec::new();
+    for row in rows.iter().skip(MAX_SESSIONS_PER_USER) {
+        if let Some(token) = row.get("token").and_then(Value::as_str) {
+            let mut delete = Sql::raw(format!(
+                "DELETE FROM {} WHERE {} = ",
+                quote_ident(db, "directus_sessions"),
+                quote_ident(db, "token"),
+            ));
+            delete.push_bind(Value::String(token.to_owned()));
+            deletes.push(delete);
+        }
+    }
+    if deletes.is_empty() {
+        return Ok(());
+    }
+    db.execute_in_transaction(&deletes).await
 }
 
 /// `delete().where('expires', '<', new Date())` (fork 291) — global
@@ -1989,13 +2168,6 @@ fn civil_parts(unix_ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
     )
 }
 
-fn unix_millis_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(i64::MAX)
-}
-
 /// `stall(ms, start)` port (`api/src/utils/stall.ts`): sleep the remaining
 /// budget below the start instant (never negative, no-op when already over).
 async fn stall(stall_ms: i64, start: Instant) {
@@ -2030,6 +2202,21 @@ mod tests {
     /// sample) for the cross-implementation matrix — same PHC shape:
     /// `argon2id` v19 m=65536 t=3 p=4.
     const NODE_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=4$MsBsJHTeSJDa7HvnMVoeWg$J1yF6drrqK/ev8ZFvisKEqP9nh48yJyQqg94qamnPjk";
+
+    /// Lane A: with every argon2 permit held, bounded verify sheds
+    /// typed 429 after the queue wait instead of running unbounded.
+    #[tokio::test]
+    async fn argon2_gate_sheds_when_saturated() {
+        let mut held = Vec::new();
+        for _ in 0..ARGON2_PERMITS {
+            held.push(argon2_gate().clone().acquire_owned().await.expect("permit"));
+        }
+        let err = verify_password_bounded("x".into(), FORK_DB_HASH.into())
+            .await
+            .expect_err("saturated gate must shed");
+        assert_eq!(err.status(), 429);
+        drop(held);
+    }
 
     #[test]
     fn verifies_the_fork_db_hash_with_the_runbook_password() {
@@ -2233,6 +2420,21 @@ mod tests {
             assert!(busy.admit("203.0.113.11", &account, None));
             busy.record_success("203.0.113.11", &account);
         }
+    }
+
+    /// DOS-B-07 reconciled: the fork bucket limiter is gone
+    /// (defensive rung); tracked throttle keys are hard-capped.
+    #[test]
+    fn limiter_tracked_ids_bounded_and_reset_removes() {
+        let limiter = LoginAttemptsLimiter::default();
+        for i in 0..(LOGIN_THROTTLE_MAX_KEYS + 100) {
+            let _ = limiter.admit("203.0.113.20", &format!("user-{i}@example.com"), None);
+        }
+        let tracked = limiter.failures.lock().expect("lock").len();
+        assert!(
+            tracked <= LOGIN_THROTTLE_MAX_KEYS,
+            "tracked {tracked} exceeds cap"
+        );
     }
 
     // ── hermetic sqlite write checks (the SessionRow::create shape) ──

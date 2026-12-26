@@ -34,21 +34,209 @@ use crate::permissions;
 use crate::reads;
 use crate::relations;
 use crate::state::AppState;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::header;
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, head, patch, post};
 use axum::{Json, Router};
 use directus_core::envelope::ErrorEnvelope;
 use directus_core::error::DirectusError;
 use directus_permissions::Accountability;
 use directus_query::qs::parse_qs;
 
+/// `GET /graphql` serves two fork surfaces on one path: HTTP
+/// GraphQL (`graphql_get`) and the graphql-ws upgrade
+/// (`websocket::ws_graphql`, default WEBSOCKETS_GRAPHQL_PATH).
+/// Dispatch on the Upgrade header; a non-upgrade GET never reaches
+/// the WS controller and an upgrade never reaches HTTP GraphQL.
+#[allow(clippy::too_many_arguments)] // axum extractors, one per surface need
+async fn graphql_get_or_ws(
+    state: axum::extract::State<AppState>,
+    peer: auth::PeerIp,
+    query: axum::extract::Query<std::collections::HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
+    uri: Uri,
+    raw_query: axum::extract::RawQuery,
+    acc: items::Accountable,
+    upgrade: Result<
+        axum::extract::ws::WebSocketUpgrade,
+        axum::extract::ws::rejection::WebSocketUpgradeRejection,
+    >,
+) -> Response {
+    let is_upgrade = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if is_upgrade {
+        crate::websocket::ws_graphql(state, peer, query, headers, upgrade).await
+    } else {
+        crate::graphql::graphql_get(state, uri, raw_query, acc).await
+    }
+}
+
+/// Request-plane resource bounds (threat hunt lane A, 2026-12-25).
+/// Previously the only body bound was axum's implicit 2 MiB extractor
+/// default (unpinned in code, and it silently made the configured
+/// 100 MiB upload cap unreachable), in-flight concurrency was
+/// unbounded (buffered-body memory scaled with connections), and no
+/// request timeout existed (slow body drip held a handler forever).
+/// Bounded-gate posture, explicitly NOT fork parity.
+pub const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// In-flight api requests; excess sheds typed 429 immediately.
+pub const MAX_IN_FLIGHT: usize = 128;
+/// Whole-request budget (auth + body read + handler).
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Concurrent multipart uploads (each may buffer the upload cap).
+pub const MAX_CONCURRENT_UPLOADS: usize = 2;
+/// Accepted TCP connections; excess sockets drop immediately.
+pub const MAX_CONNECTIONS: usize = 512;
+/// Header-read budget per connection (slowloris bound).
+pub const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn in_flight_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)))
+}
+
+fn upload_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS)))
+}
+
+fn shed_429(limit: usize) -> Response {
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+        + 1_000;
+    items::error_response(&DirectusError::hit_rate_limit(limit as u32, reset))
+}
+
+/// Outermost api guard: in-flight cap + whole-request timeout.
+/// Sheds before auth/DB work; a timeout drops the handler future
+/// (transactions roll back on drop) and renders the typed 408.
+async fn request_guard(request: Request, next: Next) -> Response {
+    let Ok(_permit) = in_flight_gate().clone().try_acquire_owned() else {
+        return shed_429(MAX_IN_FLIGHT);
+    };
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(request)).await {
+        Ok(response) => response,
+        Err(_elapsed) => items::error_response(&DirectusError::Timeout {
+            category: "request".into(),
+            duration_ms: REQUEST_TIMEOUT.as_millis() as i64,
+        }),
+    }
+}
+
+/// Pre-body gate for file writes: authorisation and the upload
+/// concurrency cap run BEFORE the body extractor buffers up to the
+/// upload cap, so anonymous/non-admin callers never make the server
+/// buffer a large body. The handler re-checks (defense in depth).
+async fn files_write_gate(request: Request, next: Next) -> Response {
+    let is_write = matches!(
+        *request.method(),
+        axum::http::Method::POST | axum::http::Method::PATCH
+    );
+    if !is_write {
+        return next.run(request).await;
+    }
+    let authorised = request
+        .extensions()
+        .get::<Accountability>()
+        .is_some_and(|acc| acc.admin || acc.app);
+    if !authorised {
+        return items::error_response(&DirectusError::Forbidden {
+            reason: Some(
+                "You don't have permission to access collection \"directus_files\" or it does not exist. Queried in root."
+                    .into(),
+            ),
+        });
+    }
+    let Ok(_permit) = upload_gate().clone().try_acquire_owned() else {
+        return shed_429(MAX_CONCURRENT_UPLOADS);
+    };
+    next.run(request).await
+}
+
+/// Bounded serve loop replacing bare `axum::serve` (lane A):
+/// connection cap, explicit header-read timeout + header count,
+/// HTTP/2 stream cap. Excess connections drop immediately
+/// (fail closed); accept errors back off briefly.
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    serve_with_limits(listener, app, HEADER_READ_TIMEOUT, MAX_CONNECTIONS).await
+}
+
+/// [`serve`] with explicit limits (tests drive short timeouts).
+pub async fn serve_with_limits(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    header_read_timeout: std::time::Duration,
+    max_connections: usize,
+) -> std::io::Result<()> {
+    use tower::ServiceExt as _;
+    let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(%error, "accept failed; backing off");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let service = hyper::service::service_fn(
+                move |request: axum::http::Request<hyper::body::Incoming>| {
+                    let app = app.clone();
+                    async move {
+                        let (mut parts, body) = request.into_parts();
+                        parts.extensions.insert(ConnectInfo(peer));
+                        let request =
+                            axum::http::Request::from_parts(parts, axum::body::Body::new(body));
+                        let response = app
+                            .oneshot(request)
+                            .await
+                            .unwrap_or_else(|error| match error {});
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
+                },
+            );
+            let mut builder =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+            builder
+                .http1()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(header_read_timeout)
+                .max_headers(100);
+            builder.http2().max_concurrent_streams(64_u32);
+            let io = hyper_util::rt::TokioIo::new(stream);
+            if let Err(error) = builder.serve_connection_with_upgrades(io, service).await {
+                tracing::debug!(%error, "connection closed with error");
+            }
+        });
+    }
+}
+
+fn upload_cap_bytes(state: &AppState) -> usize {
+    usize::try_from(state.config.files_max_upload_bytes).unwrap_or(usize::MAX)
+}
+
 /// The api's router: the read-slice routes plus the console mount (feature
 /// `console`, default on), built on the shared app state.
 pub fn router(state: AppState) -> Router {
+    let ws_rest_path = state.config.ws_rest_path.clone();
+    let ws_graphql_path = state.config.ws_graphql_path.clone();
     let app = Router::new()
         .route("/server/ping", get(ping))
         .route("/server/info", get(info))
@@ -72,9 +260,37 @@ pub fn router(state: AppState) -> Router {
         // the M4 auth routes (fork `app.use('/auth', authRouter)` +
         // `router.use('/login', createLocalAuthRouter(...))` — local always
         // registered): POST /auth/login · /auth/refresh · /auth/logout
+        .route("/auth", get(auth::surfaces::providers))
         .route("/auth/login", post(auth::login))
+        .route("/auth/login/{provider}", get(auth::oauth::provider_login))
+        .route(
+            "/auth/login/{provider}/callback",
+            get(auth::oauth::provider_callback),
+        )
+        .route(
+            "/auth/password/request",
+            post(auth::surfaces::password_request),
+        )
+        .route("/auth/password/reset", post(auth::surfaces::password_reset))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
+        .route("/users/invite", post(auth::surfaces::users_invite))
+        .route(
+            "/users/invite/accept",
+            post(auth::surfaces::users_invite_accept),
+        )
+        .route("/users/register", post(auth::surfaces::users_register))
+        .route(
+            "/users/register/verify-email",
+            get(auth::surfaces::register_verify_email),
+        )
+        .route("/users/me/tfa/generate", post(auth::surfaces::tfa_generate))
+        .route("/users/me/tfa/enable", post(auth::surfaces::tfa_enable))
+        .route("/users/me/tfa/disable", post(auth::surfaces::tfa_disable))
+        .route(
+            "/users/{id}/tfa/disable",
+            post(auth::surfaces::admin_tfa_disable),
+        )
         // ── the schema-apply rung (fork `app.use('/collections',
         // collectionsRouter)` etc.): the application path POST /collections,
         // /relations, /permissions (+ /policies) — real DDL + meta writes in
@@ -154,13 +370,18 @@ pub fn router(state: AppState) -> Router {
         // minimal GraphQL, assets valve, read-only management lists.
         .route(
             "/files",
-            get(crate::management::files_many).post(crate::files::files_create),
+            get(crate::management::files_many)
+                .post(crate::files::files_create)
+                .layer(DefaultBodyLimit::max(upload_cap_bytes(&state)))
+                .layer(middleware::from_fn(files_write_gate)),
         )
         .route(
             "/files/{id}",
             get(crate::management::files_one)
                 .patch(crate::files::files_update)
-                .delete(crate::files::files_delete),
+                .delete(crate::files::files_delete)
+                .layer(DefaultBodyLimit::max(upload_cap_bytes(&state)))
+                .layer(middleware::from_fn(files_write_gate)),
         )
         .route("/assets/{id}", get(crate::files::assets_one))
         .route(
@@ -207,16 +428,171 @@ pub fn router(state: AppState) -> Router {
             "/settings",
             get(crate::management::settings_read).patch(crate::management::settings_update),
         )
-        .route("/schema/snapshot", get(crate::management::schema_snapshot))
-        .route("/schema/diff", post(crate::management::schema_diff))
-        .route("/graphql", post(crate::management::graphql))
-        .route("/graphql/system", post(crate::management::graphql))
-        .route("/translations", get(crate::management::translations_many))
-        .route("/dashboards", get(crate::management::dashboards_many))
-        .route("/notifications", get(crate::management::notifications_many))
-        .route("/shares", get(crate::management::shares_many))
+        // 12.8.0 licence-status surface (directus-rs's own state,
+        // divergence-labelled, admin-only; see license_status.rs).
+        .route(
+            "/license/status",
+            get(crate::license_status::license_status),
+        )
+        .route("/schema/snapshot", get(crate::schema_diff::schema_snapshot))
+        .route("/schema/diff", post(crate::schema_diff::schema_diff))
+        .route("/schema/apply", post(crate::schema_diff::schema_apply))
+        .route(
+            "/graphql",
+            post(crate::graphql::graphql).get(graphql_get_or_ws),
+        )
+        .route(
+            "/graphql/system",
+            post(crate::graphql::graphql).get(crate::graphql::graphql_get),
+        )
+        // Import/export + utils + tus rung (2026-12-25). Tus routes
+        // mount unconditionally but refuse ROUTE_NOT_FOUND unless
+        // TUS_ENABLED (oracle default posture, tus.rs).
+        .route(
+            "/utils/random/string",
+            get(crate::utils::random_string_handler),
+        )
+        .route("/utils/hash/generate", post(crate::utils::hash_generate))
+        .route("/utils/hash/verify", post(crate::utils::hash_verify))
+        .route("/utils/cache/clear", post(crate::utils::cache_clear))
+        .route(
+            "/utils/sort/{collection}",
+            post(crate::utils::sort_collection),
+        )
+        .route(
+            "/utils/export/{collection}",
+            post(crate::utils::export_collection),
+        )
+        .route(
+            "/utils/import/{collection}",
+            post(crate::utils::import_collection),
+        )
+        .route("/utils/revert/{id}", post(crate::utils::revert))
+        .route(
+            "/files/tus",
+            post(crate::tus::tus_create)
+                .get(crate::tus::tus_get)
+                .options(crate::tus::tus_options),
+        )
+        .route(
+            "/files/tus/{id}",
+            head(crate::tus::tus_head)
+                .patch(crate::tus::tus_patch)
+                .delete(crate::tus::tus_delete),
+        )
+        // Extensions/flows execution + Studio shell slice (2026-12-25):
+        // allowlisted flow trigger, registry read surface, auth-gated
+        // static shell + module manifest (shell-not-parity).
+        .route(
+            "/flows/trigger/{id}",
+            post(crate::extensions_studio::flows_trigger)
+                .get(crate::extensions_studio::flows_trigger),
+        )
+        .route(
+            "/extensions",
+            get(crate::extensions_studio::extensions_many),
+        )
+        .route("/admin", get(crate::extensions_studio::admin_shell))
+        .route("/admin/{*path}", get(crate::extensions_studio::admin_shell))
+        .route("/studio", get(crate::extensions_studio::studio_shell))
+        .route(
+            "/studio/modules.json",
+            get(crate::extensions_studio::studio_manifest),
+        )
+        .route(
+            "/studio/{*path}",
+            get(crate::extensions_studio::studio_shell),
+        )
+        // Management writes completion (2026-12-26): translations/
+        // dashboards/panels/notifications/shares CRUD with oracle
+        // privilege posture; activity/revisions scoped reads.
+        .route(
+            "/translations",
+            get(crate::management::translations_many).post(crate::management::translations_create),
+        )
+        .route(
+            "/translations/{id}",
+            get(crate::management::translations_one)
+                .patch(crate::management::translations_update)
+                .delete(crate::management::translations_delete),
+        )
+        .route(
+            "/dashboards",
+            get(crate::management::dashboards_many).post(crate::management::dashboards_create),
+        )
+        .route(
+            "/dashboards/{id}",
+            get(crate::management::dashboards_one)
+                .patch(crate::management::dashboards_update)
+                .delete(crate::management::dashboards_delete),
+        )
+        .route(
+            "/panels",
+            get(crate::management::panels_many).post(crate::management::panels_create),
+        )
+        .route(
+            "/panels/{id}",
+            get(crate::management::panels_one)
+                .patch(crate::management::panels_update)
+                .delete(crate::management::panels_delete),
+        )
+        .route(
+            "/notifications",
+            get(crate::management::notifications_many)
+                .post(crate::management::notifications_create),
+        )
+        .route(
+            "/notifications/{id}",
+            get(crate::management::notifications_one)
+                .patch(crate::management::notifications_update)
+                .delete(crate::management::notifications_delete),
+        )
+        .route(
+            "/shares",
+            get(crate::management::shares_many).post(crate::management::shares_create),
+        )
+        .route("/shares/auth", post(crate::management::shares_auth))
+        .route("/shares/info/{id}", get(crate::management::shares_info))
+        .route(
+            "/shares/{id}",
+            get(crate::management::shares_one)
+                .patch(crate::management::shares_update)
+                .delete(crate::management::shares_delete),
+        )
+        .route(
+            "/versions",
+            get(crate::versions::versions_many).post(crate::versions::versions_create),
+        )
+        .route(
+            "/versions/{id}",
+            get(crate::versions::versions_one)
+                .patch(crate::versions::versions_update)
+                .delete(crate::versions::versions_delete),
+        )
+        .route(
+            "/versions/{id}/promote",
+            post(crate::versions::versions_promote),
+        )
         .route("/activity", get(crate::management::activity_many))
+        .route("/activity/{id}", get(crate::management::activity_one))
         .route("/revisions", get(crate::management::revisions_many))
+        .route("/revisions/{id}", get(crate::management::revisions_one));
+    // WebSocket controllers mount at their configured paths
+    // (fork WEBSOCKETS_REST_PATH / WEBSOCKETS_GRAPHQL_PATH). The
+    // GraphQL default path already carries the upgrade GET above;
+    // a custom GraphQL path mounts its own GET. Handlers refuse
+    // typed 404 while WEBSOCKETS_ENABLED is off (fork unmounted).
+    let app = if ws_rest_path == "/graphql" {
+        app
+    } else {
+        app.route(&ws_rest_path, get(crate::websocket::ws_rest))
+    };
+    let app = if ws_graphql_path == "/graphql" || ws_graphql_path == ws_rest_path {
+        app
+    } else {
+        app.route(&ws_graphql_path, get(crate::websocket::ws_graphql))
+    };
+    let app = app
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
@@ -229,6 +605,11 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             security_headers,
         ))
+        // Lane A bounds: explicit body cap (route-level upload cap
+        // above overrides for /files), then the outermost
+        // in-flight/timeout guard.
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
+        .layer(middleware::from_fn(request_guard))
         .with_state(state.clone());
 
     // ── Track C console seam (router-seam integration point) ──────────
@@ -315,16 +696,42 @@ async fn method_not_allowed(method: axum::http::Method, uri: Uri) -> Response {
     let path = uri.path();
     let allowed: &[&str] = match path {
         "/server/ping" | "/server/info" | "/server/health" => &["GET"],
-        "/auth/login" | "/auth/refresh" | "/auth/logout" => &["POST"],
+        "/auth/login"
+        | "/auth/refresh"
+        | "/auth/logout"
+        | "/auth/password/request"
+        | "/auth/password/reset"
+        | "/users/invite"
+        | "/users/invite/accept"
+        | "/users/register"
+        | "/users/me/tfa/generate"
+        | "/users/me/tfa/enable"
+        | "/users/me/tfa/disable" => &["POST"],
+        "/auth" | "/users/register/verify-email" => &["GET"],
+        _ if path.starts_with("/auth/login/") => &["GET"],
+        _ if path.starts_with("/users/") && path.ends_with("/tfa/disable") => &["POST"],
         "/collections" | "/relations" | "/permissions" | "/policies" | "/users" | "/roles"
-        | "/access" | "/files" | "/flows" | "/operations" | "/presets" | "/folders" => {
+        | "/access" | "/files" | "/flows" | "/operations" | "/presets" | "/folders"
+        | "/translations" | "/dashboards" | "/panels" | "/notifications" | "/shares" => {
             &["GET", "POST"]
         }
         "/users/me" | "/settings" => &["GET", "PATCH"],
-        "/schema/snapshot" => &["GET"],
-        "/schema/diff" | "/graphql" | "/graphql/system" => &["POST"],
-        "/fields" | "/translations" | "/dashboards" | "/notifications" | "/shares"
-        | "/activity" | "/revisions" => &["GET"],
+        "/schema/snapshot" | "/extensions" | "/studio" | "/studio/modules.json" => &["GET"],
+        "/flows/trigger/{id}" => &["GET", "POST"],
+        "/schema/diff"
+        | "/schema/apply"
+        | "/utils/hash/generate"
+        | "/utils/hash/verify"
+        | "/utils/cache/clear" => &["POST"],
+        "/utils/random/string" => &["GET"],
+        "/files/tus" => &["GET", "POST", "OPTIONS"],
+        "/graphql" | "/graphql/system" => &["GET", "POST"],
+        "/websocket" => &["GET"],
+        "/fields" | "/activity" | "/revisions" => &["GET"],
+        "/shares/auth" => &["POST"],
+        "/license/status" => &["GET"],
+        _ if path.starts_with("/flows/trigger/") => &["GET", "POST"],
+        _ if path.starts_with("/studio/") => &["GET"],
         _ if path.starts_with("/items/") => &["GET", "POST", "PATCH", "DELETE"],
         _ if path.starts_with("/collections/")
             || path.starts_with("/fields/")
@@ -341,10 +748,23 @@ async fn method_not_allowed(method: axum::http::Method, uri: Uri) -> Response {
             || path.starts_with("/flows/")
             || path.starts_with("/operations/")
             || path.starts_with("/presets/")
-            || path.starts_with("/folders/") =>
+            || path.starts_with("/folders/")
+            || path.starts_with("/translations/")
+            || path.starts_with("/dashboards/")
+            || path.starts_with("/panels/")
+            || path.starts_with("/notifications/")
+            || path.starts_with("/shares/") =>
         {
             &["GET", "PATCH", "DELETE"]
         }
+        _ if path.starts_with("/utils/sort/")
+            || path.starts_with("/utils/export/")
+            || path.starts_with("/utils/import/")
+            || path.starts_with("/utils/revert/") =>
+        {
+            &["POST"]
+        }
+        _ if path.starts_with("/files/tus/") => &["HEAD", "PATCH", "DELETE"],
         _ if path.starts_with("/assets/") => &["GET"],
         _ => &[],
     };
@@ -394,6 +814,23 @@ async fn auth_layer(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // WebSocket upgrade GETs authenticate inside the controllers
+    // (handshake message / connection_init / strict token), with
+    // fork-shaped refusals; the HTTP auth layer must not pre-empt
+    // them with JSON taxonomy errors.
+    if *request.method() == axum::http::Method::GET
+        && (request.uri().path() == state.config.ws_rest_path
+            || request.uri().path() == state.config.ws_graphql_path)
+    {
+        let ip = request
+            .extensions()
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0.ip().to_string())
+            .unwrap_or_default();
+        request.extensions_mut().insert(Accountability::public(&ip));
+        return next.run(request).await;
+    }
+
     let raw_query = request.uri().query().map(str::to_owned);
 
     let query_token = raw_query
@@ -472,6 +909,7 @@ async fn auth_layer(
         identity.admin,
         identity.app,
         identity.session,
+        identity.share,
         ip,
     );
 
@@ -480,38 +918,36 @@ async fn auth_layer(
     let path = request.uri().path().to_owned();
     let response = next.run(request).await;
     // Identity-affecting mutations invalidate the identity cache
-    // immediately (next read rechecks, no TTL wait) — defensive
-    // rung widened this from exact `/permissions|/policies` to
-    // every identity surface incl. `/users/me`, role/access/share
-    // writes and logout, on success only (a refused mutation
-    // changed nothing). Management handlers also invalidate
-    // directly; this is the belt to that braces for routes that
-    // bypass them.
-    let identity_mutation = !is_read
-        && response.status().is_success()
-        && (matches!(
-            path.as_str(),
-            "/users"
-                | "/roles"
-                | "/policies"
-                | "/permissions"
-                | "/access"
-                | "/shares"
-                | "/auth/logout"
-        ) || [
-            "/users/",
-            "/roles/",
-            "/policies/",
-            "/permissions/",
-            "/access/",
-            "/shares/",
-        ]
-        .iter()
-        .any(|prefix| path.starts_with(prefix)));
-    if identity_mutation {
+    // immediately (next read rechecks, no TTL wait): DOS-B-05
+    // prefix planes (incl. `/{id}` forms) + defensive-rung widening
+    // (/shares, /users/me via /users prefix), on success only (a
+    // refused mutation changed nothing).
+    if !is_read && response.status().is_success() && invalidates_identity_cache(&path) {
         directus_auth::invalidate_identity_cache(None);
     }
     response
+}
+
+/// Whether a mutation path can change who a principal is or what
+/// they may do (DOS-B-05): identity/policy planes plus logout.
+/// Prefix match so `/{id}` forms count; the planes are top-level
+/// route roots, so no user collection can shadow them here.
+fn invalidates_identity_cache(path: &str) -> bool {
+    const PLANES: &[&str] = &[
+        "/permissions",
+        "/policies",
+        "/access",
+        "/users",
+        "/roles",
+        "/auth/logout",
+        "/shares",
+    ];
+    PLANES.iter().any(|plane| {
+        path == *plane
+            || path
+                .strip_prefix(plane)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 /// Baseline headers + TLS-proxy posture (Leo decision 2026-12-25).
@@ -572,6 +1008,43 @@ async fn security_headers(
     };
 
     let headers = response.headers_mut();
+    // DOS-B-04 (threat hunt 2026-12-25): authenticated API responses
+    // must never be shared-cacheable. Only the auth routes set
+    // Cache-Control; items/files/assets/users responses rode with
+    // none, so a shared cache keying on URL alone could serve one
+    // principal's (cookie-auth) response to another. Default every
+    // API response to `private, no-cache` + credential Vary unless
+    // the handler already set a policy.
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("private, no-cache"),
+        );
+    }
+    {
+        let existing_vary = headers
+            .get(header::VARY)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mut vary: Vec<&str> = Vec::new();
+        if !existing_vary.contains("authorization") {
+            vary.push("Authorization");
+        }
+        if !existing_vary.contains("cookie") {
+            vary.push("Cookie");
+        }
+        if !vary.is_empty() {
+            let joined = if existing_vary.is_empty() {
+                vary.join(", ")
+            } else {
+                format!("{}, {}", existing_vary, vary.join(", "))
+            };
+            if let Ok(value) = header::HeaderValue::from_str(&joined) {
+                headers.insert(header::VARY, value);
+            }
+        }
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
@@ -622,7 +1095,16 @@ async fn security_headers(
             header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
             header::HeaderValue::from_static("true"),
         );
-        headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+        // Append Origin to the credential Vary set above (DOS-B-04),
+        // never replace it.
+        let vary = headers
+            .get(header::VARY)
+            .and_then(|value| value.to_str().ok())
+            .map(|existing| format!("{existing}, Origin"))
+            .unwrap_or_else(|| "Origin".to_owned());
+        if let Ok(value) = header::HeaderValue::from_str(&vary) {
+            headers.insert(header::VARY, value);
+        }
         if is_preflight {
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_METHODS,
@@ -791,6 +1273,38 @@ mod tests {
                 .contains("Secure"),
             "proxy drift must not issue an insecure cookie"
         );
+    }
+
+    /// DOS-B-05: every privilege-plane mutation path invalidates the
+    /// identity cache, including `/{id}` forms; lookalike prefixes
+    /// and content planes do not.
+    #[test]
+    fn identity_invalidation_covers_privilege_planes() {
+        for path in [
+            "/permissions",
+            "/permissions/42",
+            "/policies",
+            "/policies/abc",
+            "/access",
+            "/access/abc",
+            "/users",
+            "/users/user-victim",
+            "/users/me",
+            "/roles",
+            "/roles/abc",
+            "/auth/logout",
+        ] {
+            assert!(invalidates_identity_cache(path), "{path} invalidates");
+        }
+        for path in [
+            "/items/posts",
+            "/usersx",
+            "/policiesx/1",
+            "/auth/login",
+            "/files",
+        ] {
+            assert!(!invalidates_identity_cache(path), "{path} does not");
+        }
     }
 
     /// Campaign 2026-12-25: wrong-method on a known route must render the

@@ -146,11 +146,27 @@ async fn handle(
     // 'create', collection)` — the same `processAst` gate the items route
     // runs, against the system table itself.
     if let Some(payloads) = body.as_array() {
-        let mut keys = Vec::with_capacity(payloads.len());
-
-        for payload in payloads {
-            keys.push(create_row(state, &registry_schema, table, payload, &accountability).await?);
+        // Lane A batch cap: per-row create + read-back amplification.
+        if payloads.len() > crate::items::MAX_BATCH_KEYS {
+            return Err(DirectusError::InvalidPayload {
+                reason: format!(
+                    "Batch size {} exceeds the maximum of {} items per request",
+                    payloads.len(),
+                    crate::items::MAX_BATCH_KEYS
+                ),
+            });
         }
+        // Lane C race hunt: prepare (gate + validation) every row
+        // first, then insert the whole batch in ONE transaction with
+        // ONE schema invalidate. Previously each row committed and
+        // full-invalidated separately: a later failure left earlier
+        // rows stored, and N rows cost N full schema rebuilds.
+        let mut prepared = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            prepared
+                .push(prepare_row(state, &registry_schema, table, payload, &accountability).await?);
+        }
+        let keys = execute_prepared(state, table, prepared).await?;
 
         if read_back {
             return Ok(StatusCode::NO_CONTENT.into_response());
@@ -160,7 +176,12 @@ async fn handle(
         return Ok((StatusCode::OK, Json(serde_json::json!({ "data": rows }))).into_response());
     }
 
-    let key = create_row(state, &registry_schema, table, body, &accountability).await?;
+    let prepared = prepare_row(state, &registry_schema, table, body, &accountability).await?;
+    let key = execute_prepared(state, table, vec![prepared])
+        .await?
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null);
 
     if read_back {
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -201,20 +222,144 @@ async fn read_granted(
     })
 }
 
-/// One `ItemsService.createOne` against the table: pick-and-insert →
-/// read-back key.
-async fn create_row(
+/// One prepared insert: statement plus the key when already known
+/// (provided / generated uuid); otherwise the key is reported by
+/// the insert statement itself at execute time.
+struct PreparedRow {
+    statement: Sql,
+    known_key: Option<Value>,
+    primary: String,
+}
+
+/// Execute prepared inserts atomically (one transaction, writer
+/// gate, one schema invalidate) and return their keys in order.
+/// Auto-increment keys come from RETURNING / LAST_INSERT_ID inside
+/// the scope — never max(pk), which crosses concurrent creators.
+async fn execute_prepared(
+    state: &AppState,
+    table: &str,
+    prepared: Vec<PreparedRow>,
+) -> Result<Vec<Value>, DirectusError> {
+    let _writer_permit = crate::items::acquire_item_writer().await?;
+    let dialect = state.db.dialect();
+    let mut tx = state
+        .db
+        .begin_transaction()
+        .await
+        .map_err(translate_db_error)?;
+    let mut keys = Vec::with_capacity(prepared.len());
+    for row in prepared {
+        let PreparedRow {
+            mut statement,
+            known_key,
+            primary,
+        } = row;
+        let key = match known_key {
+            Some(key) => {
+                if let Err(error) = tx.execute(&statement).await {
+                    tx.rollback().await;
+                    return Err(translate_db_error(error));
+                }
+                key
+            }
+            None => match dialect {
+                directus_db::Dialect::Postgres
+                | directus_db::Dialect::CockroachDb
+                | directus_db::Dialect::Sqlite => {
+                    statement.text.push_str(" RETURNING ");
+                    statement.text.push_str(&dialect.quote_identifier(&primary));
+                    statement.text.push_str(" AS ");
+                    statement
+                        .text
+                        .push_str(&dialect.quote_identifier("__created_pk"));
+                    match tx.fetch_rows(&statement).await {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .next()
+                            .and_then(|row| row.get("__created_pk").cloned())
+                            .unwrap_or(Value::Null),
+                        Err(error) => {
+                            tx.rollback().await;
+                            return Err(translate_db_error(error));
+                        }
+                    }
+                }
+                directus_db::Dialect::MySql => {
+                    if let Err(error) = tx.execute(&statement).await {
+                        tx.rollback().await;
+                        return Err(translate_db_error(error));
+                    }
+                    match tx
+                        .fetch_rows(&Sql::raw("SELECT LAST_INSERT_ID() AS __created_pk"))
+                        .await
+                    {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .next()
+                            .and_then(|row| row.get("__created_pk").cloned())
+                            .unwrap_or(Value::Null),
+                        Err(error) => {
+                            tx.rollback().await;
+                            return Err(translate_db_error(error));
+                        }
+                    }
+                }
+                _ => {
+                    // mssql/oracle residual: in-scope max(pk) probe.
+                    if let Err(error) = tx.execute(&statement).await {
+                        tx.rollback().await;
+                        return Err(translate_db_error(error));
+                    }
+                    let mut probe = Sql::empty();
+                    probe.text.push_str("SELECT max(");
+                    probe.text.push_str(&dialect.quote_identifier(&primary));
+                    probe.text.push_str(") AS __created_pk FROM ");
+                    probe.text.push_str(&dialect.quote_identifier(table));
+                    match tx.fetch_rows(&probe).await {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .next()
+                            .and_then(|row| row.get("__created_pk").cloned())
+                            .unwrap_or(Value::Null),
+                        Err(error) => {
+                            tx.rollback().await;
+                            return Err(translate_db_error(error));
+                        }
+                    }
+                }
+            },
+        };
+        keys.push(key);
+    }
+    tx.commit().await.map_err(translate_db_error)?;
+    // Fork: cache clears + action events; the registry re-seals —
+    // once per request, not once per row.
+    state
+        .schema
+        .invalidate(&state.db)
+        .await
+        .map_err(translate_db_error)?;
+    Ok(keys)
+}
+
+/// One `ItemsService.createOne` against the table: gate + validation
+/// + statement preparation (execution rides [`execute_prepared`]).
+async fn prepare_row(
     state: &AppState,
     registry_schema: &RegistrySchema,
     table: &str,
     payload: &Value,
     accountability: &Accountability,
-) -> Result<Value, DirectusError> {
+) -> Result<PreparedRow, DirectusError> {
     // Fork createOne opens with `assertCollectionActive('create')` — active
     // fixture system tables ride 'active' by default (no directus_collections
     // meta row); the inactive branch errors out with the fork's reasons.
     let table_meta = match registry_schema.collection(table) {
-        Some(table_meta) if table_meta.status != "inactive" => table_meta,
+        Some(table_meta)
+            if !directus_permissions::gate::collection_status_is_inactive(&table_meta.status) =>
+        {
+            table_meta
+        }
         Some(_) => {
             // fork assertCollectionActive: the create miss renders the active
             // gate's forbidden shape.
@@ -377,47 +522,18 @@ async fn create_row(
         registry_schema,
     )?;
 
-    state
-        .db
-        .execute_in_transaction(&[statement])
-        .await
-        .map_err(translate_db_error)?;
-
-    // Fork: cache clears + action events; the registry re-seals.
-    state
-        .schema
-        .invalidate(&state.db)
-        .await
-        .map_err(translate_db_error)?;
-
-    // The read-back key: provided, generated, or the fork's max(pk) fetch.
-    if let Some(pk) = generated_pk {
-        return Ok(Value::String(pk));
-    }
-
-    if provided_pk {
-        return Ok(object.get(&primary).cloned().unwrap_or(Value::Null));
-    }
-
-    let mut max_select = Sql::empty();
-    max_select.text.push_str("SELECT max(");
-    max_select
-        .text
-        .push_str(&dialect.quote_identifier(&primary));
-    max_select.text.push_str(") AS key FROM ");
-    max_select.text.push_str(&dialect.quote_identifier(table));
-
-    let rows = state
-        .db
-        .fetch_rows(&max_select)
-        .await
-        .map_err(translate_db_error)?;
-
-    Ok(rows
-        .into_iter()
-        .next()
-        .and_then(|row| row.get("key").cloned())
-        .unwrap_or(Value::Null))
+    let known_key = if let Some(pk) = generated_pk {
+        Some(Value::String(pk))
+    } else if provided_pk {
+        Some(object.get(&primary).cloned().unwrap_or(Value::Null))
+    } else {
+        None
+    };
+    Ok(PreparedRow {
+        statement,
+        known_key,
+        primary,
+    })
 }
 
 /// The fork's `validateAccess` (validate-access.ts): the collection-exists

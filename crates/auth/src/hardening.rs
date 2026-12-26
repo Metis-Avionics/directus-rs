@@ -396,7 +396,7 @@ mod tests {
         }
         // 64-char hex (the scan-target per-boot shape) passes.
         assert!(validate_secret(&"0123456789abcdef".repeat(4)).is_ok());
-        assert!(validate_secret("kX9$mQ2!vR7#nL4@pW8&zT5^yH3*jF6").is_ok());
+        assert!(validate_secret("kX9$mQ2!vR7#nL4@pW8&zT5^yH3*jF6s").is_ok());
     }
 
     #[test]

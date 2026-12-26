@@ -255,6 +255,10 @@ async fn create_payload(
         body,
     )?;
 
+    // Lane C race hunt: schema writes ride the shared writer gate
+    // so they cannot hold every pool connection queueing on the
+    // database writer lock while readers starve.
+    let _writer_permit = crate::items::acquire_item_writer().await?;
     let mut tx = state
         .db
         .begin_transaction()
@@ -404,7 +408,7 @@ fn relations_meta_insert(
 /// INSIDE the transaction scope (knex's statementsProducer shape) and returns
 /// the rebuild statements (create temp / insert select / drop / rename /
 /// re-create indices) the caller executes on the same scope.
-async fn sqlite_rebuild_from_tx(
+pub(crate) async fn sqlite_rebuild_from_tx(
     tx: &mut directus_db::Transaction<'_>,
     plan: &ForeignKeyPlan,
 ) -> Result<Vec<Sql>, DirectusError> {
