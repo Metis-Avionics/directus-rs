@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>COMPATIBILITY — parity target, divergences, announced breaking changes</title>
+<style>
+body{font-family:ui-monospace,monospace;max-width:80ch;margin:1rem auto;padding:0 1rem;line-height:1.5;color:#1a1a1a;background:#fbfbfb}
+header h1{margin:.2rem 0}
+nav a{margin-right:.6rem}
+code{background:#eee;padding:.1em .3em}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ccc;padding:.3em .5em;text-align:left;vertical-align:top}
+footer{margin-top:2rem;border-top:1px solid #ccc;padding-top:.8rem;font-size:.85em;color:#555}
+</style>
+</head>
+<body>
+<header><h1>directus-rs</h1>
+<nav><a href="index.html">Architecture</a> · <a href="compatibility.html">Compatibility &amp; quirk ledger</a> · <a href="m5-progress.html">M5 checklist progress</a></nav></header>
+<main>
+<h1>COMPATIBILITY.md — parity target, divergences, and announced breaking changes</h1>
+<p>Downstream-facing statement of what directus-rs is behaviorally compatible with, where it
+knowingly diverges, and what is announced to break. Divergences are stated here before they
+ship, not after. This document is the seed of the M4 breaking-changes announcement; it is
+distilled from the conformance record, not from marketing intent.</p>
+<p><strong>Last updated:</strong> 2026-12-15
+<strong>Status markers</strong> (every claim in this document carries one):</p>
+<table><thead><tr><th>Marker</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>verified</code></td><td>demonstrated against evidence committed in this repository</td></tr>
+<tr><td><code>enforced</code></td><td>a machine-checked gate fails on drift (test/contract/CI)</td></tr>
+<tr><td><code>in-progress</code></td><td>landed in part; remaining scope is named</td></tr>
+<tr><td><code>pending</code></td><td>announced, not landed</td></tr>
+</tbody></table>
+<p><strong>Licensing story:</strong> the behavioral-reference, derivative-compliance, and trademark positions
+are recorded in <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/THIRD_PARTY_LICENSES.md">THIRD_PARTY_LICENSES.md</a> (summarized in §6).
+<strong>Quirk ledger (public extract):</strong> <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/quirk-ledger-public.md">docs/quirk-ledger-public.md</a>.</p>
+<hr />
+<h2>1. Parity target and verification method</h2>
+<p><strong>Behavioral reference: the REBORN fork of Directus</strong> (Node/TypeScript), pinned at a fixed
+reference commit and used strictly as a behavioral oracle — it is never a shipped artifact.
+This implementation matches the fork, not upstream <code>directus/directus</code>: where the fork itself
+differs from upstream, the fork's byte behavior is the target, and those deltas are preserved
+as parity rather than presented as our changes (<code>enforced</code> — see §3 and
+<a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/CONFORMANCE.md">docs/CONFORMANCE.md</a>).</p>
+<p><strong>Verification method</strong> (<code>enforced</code> as a CI/capture discipline, <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/CONFORMANCE.md">docs/CONFORMANCE.md</a> §6):</p>
+<ul>
+<li><em>Byte matrix</em> — a canonical request matrix of 56 byte-captured fixtures per dialect,
+replayed against the candidate comparing status + a declared header subset + body bytes.
+One normalization is applied, documented and audited (dev-mode <code>extensions.stack</code> strip);
+nothing else is normalized.</li>
+<li><em>Cross-boot</em> — credentials issued by the fork are resolved by the Rust side (and verified
+against fork-written identity schema) per dialect, proving the two implementations read the
+same database truth (<code>crates/auth/tests/cross_boot.rs</code>).</li>
+<li><em>Divergence ledger per dialect</em> — every fixture that differs between dialects is classified
+into named byte families, per dialect, in
+<a href="https://github.com/Metis-Avionics/directus-rs/blob/main/crates/api/tests/goldens/pg/DIALECT_DELTA.md">crates/api/tests/goldens/*/DIALECT_DELTA.md</a>
+and <code>[rung.*]</code> rows of <a href="crates/db/CONTRACT.toml">crates/db/CONTRACT.toml</a>.</li>
+</ul>
+<p><strong>Current rung table</strong> (<code>verified</code> rows carry committed goldens + replay tests):</p>
+<table><thead><tr><th>Dialect</th><th>Parity</th><th>Divergence ledger</th><th>Status</th></tr></thead><tbody>
+<tr><td>PostgreSQL</td><td>56/56 byte-match vs live fork (captured 2026-12-15)</td><td>12/56 two families (boolean typing; int8-as-string)</td><td><code>verified</code></td></tr>
+<tr><td>MySQL 9.x</td><td>56/56 byte-match vs live fork (MySQL 9.7.4)</td><td>10/56 two families (alphabetical introspection order; decimal-as-string)</td><td><code>verified</code></td></tr>
+<tr><td>CockroachDB</td><td>56/56 byte-match vs live fork (v25.4, fork-native <code>cockroachdb</code> client)</td><td>two-way Node deltas recorded (54/56 vs pg; 43/56 vs sqlite), incl. the NUMERIC dscale family</td><td><code>verified</code></td></tr>
+<tr><td>SQLite</td><td>hermetic baseline matrix (56 captures), in-process replay</td><td>baseline for all family tables</td><td><code>verified</code></td></tr>
+<tr><td>MariaDB</td><td>rides the MySQL dialect per the fork's own client mapping (fork side: 48/56 rider capture)</td><td>order family flips to DDL-ordinal</td><td><code>pending</code> (dedicated rung)</td></tr>
+<tr><td>MS SQL Server</td><td>—</td><td>—</td><td><code>pending</code> (feasibility wave; rung/mssql branch carries a 56/56 rung over the sqlx-mssql-rs TDS bridge, not yet merged)</td></tr>
+<tr><td>Oracle</td><td>56/56 byte-match vs live fork (23.26.4 Free, fork <code>oracledb</code> client, engine over Oracle's own <code>oracledb 26.0.0-beta.6</code> pure-Rust TNS driver, <code>--features oracle</code>)</td><td>8/56 one oracle family (field order rides the fork's oracledb overview() plan order) + the sibling dev-stack posture (15/56 everywhere) and the client-label row</td><td><code>verified</code></td></tr>
+</tbody></table>
+<hr />
+<h2>2. Extensions — the honest break (announced for M4)</h2>
+<p>The fork's extension host has two classes, and we do not pretend one behavior covers both.
+Doctrine of record: the extension-host rulings (2026-12-15) recorded in the program governance
+repository (<code>metis-program</code>, <code>evidence/extension-host-doctrine.md</code>).</p>
+<table><thead><tr><th>Extension class</th><th>Fork behavior</th><th>directus-rs behavior</th><th>Status</th></tr></thead><tbody>
+<tr><td><strong>Sandbox-class</strong> (fork: isolated-VM copy boundary; SDK limited to <code>log</code>/<code>sleep</code>/<code>request</code>; <code>directus:api</code> imports only)</td><td>runs in a Node-hosted isolated VM</td><td>runs on <strong>embedded Rust JS engines</strong>: the sandbox host is deno_core-embedded (<code>directus-ext-host</code>), the flows <code>exec</code> op is rquickjs-embedded. Error bytes and execution limits may diverge from the fork's VM; every such divergence is ledgered, not hidden (ledger: <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/quirk-ledger-public.md">docs/quirk-ledger-public.md</a> §5). The <code>directus:api</code> surface is fork-parity exactly (<code>log</code>/<code>sleep</code>/<code>request</code>, fork-exact strings, case-sensitive method grants)</td><td><code>in-progress</code> (M4 — host skeleton landed, sandbox scope + import policy machine-checked)</td></tr>
+<tr><td><strong>Unrestricted / unsandboxed</strong> (fork: plain Node ESM imports with full runtime — services, live DB transactions)</td><td>full Node access</td><td><strong>HARD BREAK at M4 — loud, not silent.</strong> No Node dependency ships, ever. Extensions in this class stop working at M4; the fork's <code>EXTENSIONS_MUST_LOAD</code> semantics govern what <em>can</em> load, not what cannot</td><td><code>pending</code> (announced here; lands at M4)</td></tr>
+<tr><td>npm / <code>node_modules</code> imports</td><td>resolved by Node</td><td><strong>vendor-only</strong>: import resolution accepts exactly <code>directus:api</code> and relative vendored specifiers; npm specifiers and bare Node builtins are rejected with typed errors (no silent fallback, no registry fetch)</td><td><code>enforced</code> (proptest-fuzzed import policy, <code>directus-ext-host</code>)</td></tr>
+<tr><td>Filter-phase hook failure</td><td>fail-closed; catastrophic hook errors abort the whole API process</td><td>per-collection failure matrix: each collection's rung is governed policy (<code>fail-closed</code> loud 5xx default; optional <code>fail-open</code> skip + header). The matrix itself is GRC-governed surface. The fork's abort-the-process defect is retired by design (no shared process to abort)</td><td><code>pending</code> (matrix types landed; application at the M4 GRC port)</td></tr>
+<tr><td>Action hooks</td><td>fire-and-forget; lost on crash</td><td><strong>durable by default</strong> (<code>parity.actions_durable = on</code>): at-least-once sealed-envelope dispatch with dedupe keys and dead-letter. This is an improvement <em>and</em> a behavior change: actions may run at-least-once instead of exactly-once-fire-and-forget; ledgered as a deliberate divergence</td><td><code>in-progress</code> (sealed dispatch machine-checked in <code>directus-ext-host</code>)</td></tr>
+<tr><td>Hook <code>context.database</code></td><td>the caller's live transaction is shared with hooks</td><td>hooks get their <strong>own connection/transaction</strong>; hook writes survive a caller rollback. Divergence ledgered</td><td><code>pending</code> (doctrine resolved; lands with the flows port at M4)</td></tr>
+<tr><td>Marketplace</td><td>hosted registry with npm-package distribution</td><td>native <code>/extensions</code> REST port in M4 (no Node marketplace runtime)</td><td><code>pending</code> (M4)</td></tr>
+</tbody></table>
+<p><strong>Corpus-audit sizing: <code>pending-this-week</code>.</strong> The registry corpus audit (sandbox-class vs
+unrestricted-class shares, npm-dependency share, api-version spread across the marketplace
+listings) lands as a machine-readable artifact (<code>marketplace-corpus-audit.json</code>) in the
+program governance repository. The class-size numbers in this section are populated from that
+artifact when the audit finalizes; until then no share percentage is claimed.</p>
+<p><strong>Fork binary posture:</strong> the fork runs only in the conformance lane as a test oracle; it is
+never packaged or shipped by this project (<code>enforced</code> at the dependency level — the crate
+graph cannot include Node artifacts).</p>
+<hr />
+<h2>3. Behavioral divergences (ledger-provenanced)</h2>
+<p>The ledger stance, stated plainly (<code>enforced</code> — machine-checked in the conformance contract
+and named proof tests):</p>
+<ol>
+<li><strong>Fork bugs are replicated by default, with the fix behind a named flag.</strong> Where the fork
+has a defect, the default candidate behavior is the fork's exact bytes (harness decision:
+replicate byte-exact). The corrected behavior ships behind an explicit flag so the choice
+is a deployment decision, never an accident.</li>
+<li><strong>Deliberate improvements are flagged as divergences.</strong> Where a behavior change was ruled
+(durable actions, hook-own-transaction, no-process-abort), it is ledgered as a divergence
+from the fork in §2 above, with its provenance.</li>
+<li><strong>Fork-vs-upstream deltas are preserved as parity.</strong> Removed routes and restricted surfaces
+of the fork are matched byte-for-byte and are listed here so downstream clients of <em>this</em>
+implementation are not surprised by the fork's own upstream differences.</li>
+</ol>
+<table><thead><tr><th>Behavior</th><th>Fork bytes</th><th>directus-rs</th><th>Mode / flag</th><th>Provenance</th><th>Status</th></tr></thead><tbody>
+<tr><td>Aggregate crash replication</td><td><code>GET</code> map-form aggregates crash the fork with <code>500 INTERNAL_SERVER_ERROR</code> (<code>"fields is not iterable"</code>)</td><td><strong>Both, mode-flagged.</strong> Default byte-replicates the fork's crash bytes; the correct aggregate behavior ships as the engine's primary path behind <code>parity.crash_replication</code> — flag ON (default) = fork bytes, flag OFF = typed correct aggregates. The harness diffs both modes and names the mode in divergence reports; both modes carry named proof tests</td><td><code>parity.crash_replication</code> (default <strong>ON</strong>)</td><td>fork defect at <code>api/src/permissions/modules/process-ast/utils/extract-paths-from-query.ts:61</code>; contract rule <code>[contract.xtest.aggregate_parity]</code> in <code>living.toml</code></td><td><code>enforced</code></td></tr>
+<tr><td><code>/server/health</code> gating</td><td><code>403 FORBIDDEN</code> anonymously (upstream leaves it open)</td><td>preserved identically (this is fork parity, not a divergence of ours)</td><td>—</td><td>quirk ledger: <code>server_health_gated</code>; byte-pinned in the negative matrix</td><td><code>enforced</code></td></tr>
+<tr><td><code>meta</code> query values</td><td>restricted to <code>total_count</code>, <code>filter_count</code>; others → <code>400 INVALID_QUERY</code></td><td>preserved identically (fork-parity; upstream accepts more) — stated so downstream clients do not report it to us as a bug</td><td>—</td><td>quirk ledger: <code>meta_restricted</code>; byte-pinned</td><td><code>enforced</code></td></tr>
+<tr><td><code>POST /items/:collection/query</code></td><td>removed by the fork → <code>404 ROUTE_NOT_FOUND</code> (upstream has the route)</td><td>not implemented; the removed-route 404 shape is byte-preserved</td><td>—</td><td>quirk ledger: <code>post_items_query_removed</code>; byte-pinned</td><td><code>enforced</code></td></tr>
+<tr><td>System collections via <code>/items/:collection</code></td><td><code>403 FORBIDDEN</code> even for admin tokens (fork policy-model gate)</td><td>preserved identically</td><td>—</td><td>quirk ledger: <code>system_items_denied</code></td><td><code>enforced</code></td></tr>
+<tr><td>m2m through-filter</td><td><code>403 FORBIDDEN</code> for relational filter paths (fork field-existence validation)</td><td>preserved identically</td><td>—</td><td>quirk ledger: <code>m2m_through_filter_denied</code></td><td><code>enforced</code></td></tr>
+<tr><td>Error envelope</td><td><code>{ errors: [{ message, extensions }] }</code> with <code>code</code> last; <code>stack</code> only in development</td><td>byte-identical envelope construction; dev <code>stack</code> stripped by the audited normalizer on both sides of comparisons</td><td>—</td><td>conformance contract §1, table-tested</td><td><code>enforced</code></td></tr>
+</tbody></table>
+<p><strong>Dialect byte families</strong> (differences the fork itself exhibits between drivers — the engine
+reproduces each, with zero dialect branches where possible) are ledgered per dialect in
+<a href="https://github.com/Metis-Avionics/directus-rs/blob/main/crates/api/tests/goldens/pg/DIALECT_DELTA.md">crates/api/tests/goldens/*/DIALECT_DELTA.md</a>;
+summary table there, status <code>enforced</code> by the replay batteries.</p>
+<hr />
+<h2>4. Security posture (summary)</h2>
+<table><thead><tr><th>Control</th><th>Statement</th><th>Status</th></tr></thead><tbody>
+<tr><td>Edge transport</td><td>TLS 1.3-only (TLS 1.2 compiled out) with post-quantum-hybrid-first key agreement (X25519MLKEM768-class) on the Rust edge</td><td><code>in-progress</code> (component-complete in the platform crates; edge deployment lands with the M3 router)</td></tr>
+<tr><td>Internal fabric</td><td>ML-DSA (post-quantum signature) mTLS identity between internal rungs/services</td><td><code>in-progress</code> (same wave)</td></tr>
+<tr><td>Cache integrity</td><td>sealed cache tiers — <strong>every tier</strong> seals (sign + verify-before-serve; stale/mismatched entries reject loudly, never serve stale)</td><td><code>in-progress</code> (platform-side complete; integration at the <code>crates/cache</code> seam pending)</td></tr>
+<tr><td>Dynamic scanning (DAST)</td><td>CI runs continuously: ZAP passive baseline on PRs + full active weekly against a strict committed baseline-diff; Nuclei on PRs + weekly with pinned engine/template sha256s; SQLMap weekly-only on a throwaway seeded target. Every finding normalizes to a versioned findings schema (<code>mitred.findings/v1</code>) carrying CWE/CAPEC/ATT&amp;CK mappings</td><td><code>enforced</code> (first full-pipeline verdict on record: zero high-risk alerts, zero confirmed SQL injections, one informational finding) — <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/SECURITY_SCANNING.md">docs/SECURITY_SCANNING.md</a>, <a href=".scanning/findings-schema.json"><code>.scanning/findings-schema.json</code></a></td></tr>
+<tr><td>Attack-surface readout</td><td>the scanned surface is itself evidence: a hypergraph interchange (<code>mitred.interchange/v1</code>) emitted from the SAME seeded registry the scanners hit (golden-parity proved on every run), ingested by the pinned mitred consumer into the ontology and rendered as the deterministic attack-surface report. The live readout is published per commit at <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/reports/latest.md">reports/latest.md</a> (policy: <a href="living.toml">living.toml</a> <code>[watching]</code>; runner: <a href=".github/workflows/mitred-watch.yml"><code>.github/workflows/mitred-watch.yml</code></a>)</td><td><code>enforced</code> (posture table machine-recorded; report commit rule inside)</td></tr>
+<tr><td>Threat ontology</td><td>findings and surfaces map to MITRE ATT&amp;CK/CAPEC/CWE/D3FEND; D3FEND coverage figures are computed from the mapping, not asserted. Control mappings to NIST SP 800-53 and other frameworks are registry rows in the living records (this repo's <code>living.toml</code>; program <code>metis-program/living.toml</code>)</td><td><code>in-progress</code></td></tr>
+<tr><td>Honest caveats</td><td>the public edge certificate is classical ECDSA (ecosystem compatibility); API token signatures stay classical until Node retires at M5 (fork JWT parity is a functional requirement). Both are recorded deliberately, not overlooked</td><td><code>enforced</code> (on the record)</td></tr>
+</tbody></table>
+<hr />
+<h2>5. Platform surfaces status</h2>
+<table><thead><tr><th>Surface</th><th>Statement</th><th>Status</th></tr></thead><tbody>
+<tr><td><code>directus:workers</code></td><td>sealed job lanes over the platform worker substrate (sealed envelopes, dedupe, dead-letter, per-worker breakers)</td><td><code>in-progress</code> (M4; typed seams landed in <code>directus-ext-host</code>)</td></tr>
+<tr><td><code>directus:ai</code></td><td>model/rig-based agent tools over the gated data-access layer</td><td><code>in-progress</code> (M4)</td></tr>
+<tr><td><code>directus:evidence</code></td><td>evidence-plane access rides the permission-gated data-access repositories</td><td><code>in-progress</code> (M4)</td></tr>
+<tr><td>SDK invariant</td><td>platform SDK surfaces never take a database client; data reaches extensions only through the gated store; imports outside <code>directus:api</code> + vendored files are typed-rejected</td><td><code>enforced</code></td></tr>
+<tr><td>MCP endpoint</td><td>parity/compatibility surface only (ecosystem clients expect it); it never gates internal capability and is served behind the same permission gate; graduates through the M4 conformance gate</td><td><code>in-progress</code></td></tr>
+<tr><td><code>/console</code> (operator console)</td><td>feature-gated mount (default-on in dev builds; API-only builds compile it out byte-identical); rides no API auth middleware, mirroring the fork's Studio-outside-the-authed-router posture; browser error-surface parity battery green (chromium + webkit); login/content flows land at M4; the Ladybird primary driver is pending acquisition (recorded honestly, never faked)</td><td><code>in-progress</code></td></tr>
+<tr><td>Rust API docs</td><td>rustdoc builds with warnings-as-errors across all features inside the CI gate — the docs.rs posture. Crate publications are batched on a cadence separate from code waves; unpublished crates carry in-repo version tables</td><td><code>enforced</code> (gate) / <code>pending</code> (publish batches)</td></tr>
+</tbody></table>
+<hr />
+<h2>6. Provenance and licensing</h2>
+<ul>
+<li><strong>This document</strong> distills, and always defers to, the machine-checked record:
+<a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/CONFORMANCE.md">docs/CONFORMANCE.md</a> (method), <code>living.toml</code> (claims + evidence),
+<a href="crates/db/CONTRACT.toml">crates/db/CONTRACT.toml</a> and
+<a href="crates/ext-host/CONTRACT.toml">crates/ext-host/CONTRACT.toml</a> (quirk and rung rows),
+<a href="https://github.com/Metis-Avionics/directus-rs/blob/main/docs/quirk-ledger-public.md">docs/quirk-ledger-public.md</a> (public quirk ledger extract).</li>
+<li><strong>Licensing:</strong> this repository is licensed <strong>MIT</strong> (root <code>LICENSE</code>) as an
+MSCL-1.0-GPL product derivative — owner decision of record 2026-12-16.
+Built against behavioral contracts (goldens, differential conformance); no
+reference source file is copied. The reference-implementation notice and the
+per-crate-path <strong>derived-code mapping</strong> (which paths carry the MSCL-1.0-GPL
+lineage; unmodified vendoring = none; acknowledged future GPL-3.0 grant;
+trademark nominative use; no-fee commitment) live in
+<a href="https://github.com/Metis-Avionics/directus-rs/blob/main/THIRD_PARTY_LICENSES.md">THIRD_PARTY_LICENSES.md</a>.
+The license review is engineering-grade; a formal legal pass is recommended before first
+external users. Dependency carriers are reviewed in CI (<code>deny.toml</code>).</li>
+<li><strong>Where divergences get their provenance:</strong> every ledger row in this document names the
+fork source location, the committed golden/contract evidence in this repository, and — for
+program-level rulings — the governing record in the <code>metis-program</code> repository
+(program governance + evidence: <code>Metis-Avionics/metis-program</code>).</li>
+</ul>
+<p><strong>M4 announcements on this page</strong> (current state, re-checked at last-updated date):
+the unrestricted/unsandboxed extension class breaks at M4; npm/node_modules imports are
+vendor-only; hook transactions are per-hook; actions are durable by default; the marketplace
+is a native port. These rows graduate from <code>pending</code> to <code>in-progress</code>/<code>enforced</code> in this
+document in the same commit as the landing code, per the repo's evidence rule.</p>
+
+<hr>
+<h2>Quirk ledger — public extract</h2>
+<h1>Quirk ledger — public extract</h1>
+<p>The parity quirk ledger records the behavioral quirks of the REBORN fork of Directus
+(Node/TypeScript) and of every database driver it supports, because byte-level conformance
+to the fork means preserving fork quirks — including its bugs — unless a divergence is
+ruled and ledgered (see <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/COMPATIBILITY.md">COMPATIBILITY.md</a> §3 for the stance).</p>
+<p><strong>Last updated:</strong> 2026-12-15
+<strong>What this file is:</strong> the downstream-facing extract. The source of truth is the reference-local
+runbook ledger in the fork's documentation (<code>docs/PARITY_HARNESS.md</code> §3, fork working copy) plus
+the machine-checked mirrors in this repository. Rows here carry only committed, in-repo evidence;
+fork source locations are named relatively so they can be checked against any upstream copy.</p>
+<h2>1. Fork behavioral quirks — conformance rows (11)</h2>
+<p>Machine-checked mirror: <code>[quirk_ledger]</code> in <a href="../crates/db/CONTRACT.toml">crates/db/CONTRACT.toml</a>
+(count pinned; drift fails the crate's contract test).</p>
+<table><thead><tr><th>#</th><th>Quirk</th><th>Observed fork behavior</th><th>Fork reference location</th><th>Handling + evidence in this repository</th><th>Status</th></tr></thead><tbody>
+<tr><td>1</td><td><code>server_health_gated</code></td><td><code>GET /server/health</code> → <code>403 FORBIDDEN</code> anonymously (upstream leaves health open)</td><td>permission middleware (REBORN policy layer)</td><td>gating + error shape replicated; byte-pinned in the negative matrix (<code>crates/xtest</code>, <code>[contract.xtest.error_codes]</code> in <code>living.toml</code>)</td><td><code>enforced</code></td></tr>
+<tr><td>2</td><td><code>server_ping_anonymous</code></td><td><code>GET /server/ping</code> → <code>pong</code>, 200, <code>text/html; charset=utf-8</code></td><td>app root</td><td>byte-exact handler, oneshot-tested (<code>crates/api/src/server.rs</code>)</td><td><code>enforced</code></td></tr>
+<tr><td>3</td><td><code>meta_restricted</code></td><td><code>?meta=</code> restricted to <code>total_count</code>, <code>filter_count</code>; anything else → <code>400 INVALID_QUERY</code></td><td>query-flag validation (<code>api/src/utils/validate-query.ts</code> family)</td><td>validation set encoded exactly; byte-pinned (<code>crates/xtest</code> negative matrix)</td><td><code>enforced</code></td></tr>
+<tr><td>4</td><td><code>post_items_query_removed</code></td><td><code>POST /items/:collection/query</code> → <code>404 ROUTE_NOT_FOUND</code> (upstream implements it)</td><td>router (fork removed the route)</td><td>route intentionally NOT implemented; the 404 envelope (with <code>extensions.path</code>) is byte-pinned</td><td><code>enforced</code></td></tr>
+<tr><td>5</td><td><code>get_aggregate_crash</code></td><td>map-form aggregates crash with <code>500 INTERNAL_SERVER_ERROR</code> <code>"fields is not iterable"</code></td><td><code>api/src/permissions/modules/process-ast/utils/extract-paths-from-query.ts:61</code></td><td><strong>mode-flagged</strong>: crash bytes replicated by default (<code>parity.crash_replication = on</code>, default); correct aggregate behavior behind the flag-off mode; both modes carry named proof tests</td><td><code>enforced</code></td></tr>
+<tr><td>6</td><td><code>system_items_denied</code></td><td><code>directus_users</code> etc. via <code>/items/:collection</code> → <code>403 FORBIDDEN</code> even for admin tokens</td><td><code>api/src/controllers/items.ts</code> read handler (system-collection gate)</td><td>permission gate parity; byte-pinned in the negative matrix</td><td><code>enforced</code></td></tr>
+<tr><td>7</td><td><code>bootstrap_env_only</code></td><td>admin creation only during fresh-install bootstrap via env vars; CLI flags silently ignored</td><td>CLI bootstrap</td><td>recorded as reference-operational only (conforms to fork; no Rust CLI behavior claimed)</td><td><code>verified</code> (harness-observed)</td></tr>
+<tr><td>8</td><td><code>duplicate_id_field</code></td><td><code>POST /collections</code> with an explicit <code>id</code> field → <code>500 duplicate column name: id</code> (fork auto-adds the integer PK)</td><td>schema apply path</td><td>fixture policy never defines <code>id</code> explicitly; recorded so schema users know the fork shape being matched</td><td><code>verified</code> (harness-observed)</td></tr>
+<tr><td>9</td><td><code>m2m_through_filter_denied</code></td><td>relational through-filters (<code>?filter[tags.tag][_in]=…</code>) → <code>403 FORBIDDEN</code> for admin</td><td>path-existence validation (<code>api/src/…/validate-path-existence.ts</code> family)</td><td>permission gate parity; byte-pinned</td><td><code>enforced</code></td></tr>
+<tr><td>10</td><td><code>m2o_nested_reads</code></td><td><code>?fields=title,author.name</code> resolves nested objects correctly (positive path)</td><td>field grammar (<code>apply-query</code> lowering)</td><td>exercised as the deep-read fixtures; byte-matched in the dialect matrices</td><td><code>enforced</code></td></tr>
+<tr><td>11</td><td><code>valve_exhaustion</code></td><td>(engine convention, not a fork quirk) un-migrated mechanisms must never surface as client errors</td><td>— —</td><td>ladder exhaustion degrades <strong>loudly</strong> to <code>503 SERVICE_UNAVAILABLE</code>; <code>501 NOT_IMPLEMENTED</code> is internal ladder control flow only (<code>crates/router</code> dispatch contract)</td><td><code>enforced</code></td></tr>
+</tbody></table>
+<p>Runbook-only rows from the reference ledger (operational, not wire behavior): <code>mariadb</code> has no
+<code>DB_CLIENT</code> mapping in the fork (it must ride the <code>mysql</code> client); the bind port comes from the
+<code>PORT</code> env only; the error envelope carries <code>stack</code> only under <code>NODE_ENV=development</code> (the
+capture normalizer strips it symmetrically; JSON key order is never normalized).</p>
+<h2>2. Dialect byte-family ledgers (56-fixture matrices)</h2>
+<p>Full per-fixture tables: <a href="https://github.com/Metis-Avionics/directus-rs/blob/main/crates/api/tests/goldens/pg/DIALECT_DELTA.md">crates/api/tests/goldens/*/DIALECT_DELTA.md</a>;
+machine-checked <code>[rung.*]</code> rows: <a href="../crates/db/CONTRACT.toml">crates/db/CONTRACT.toml</a>.</p>
+<h3>Postgres — 12/56 diverge from the sqlite baseline (<code>verified</code>)</h3>
+<ul>
+<li><strong>Family P1 — boolean typing</strong> (8 fixtures): pg stores the field as <code>BOOLEAN</code> and the fork
+surfaces JSON <code>true/false</code>; sqlite emits <code>1/0</code>. The engine mirrors both per dialect.</li>
+<li><strong>Family P2 — int8-as-string</strong> (3 fixtures): node-pg hands bigint back as text, so aggregate
+<code>count</code>/<code>sum</code> ride as JSON strings; <code>meta</code> counts alone are converted back.</li>
+<li><code>post_create</code> id offset = capture-time sequence artifact, recorded, not a family.</li>
+<li>pg-only surface: <code>avg(int)</code> rides NUMERIC → <code>numeric_out</code> canonical text with full dscale
+zeros; sqlite rides bare float. The binary-wire decode reproduces the canonical string.</li>
+<li>pg prepared statements reject multi-command text where sqlite <code>exec</code> allows it — write paths
+split statements inside the transaction scope (ledgered as an engine requirement).</li>
+</ul>
+<h3>MySQL 9.x — 10/56 diverge (<code>verified</code>)</h3>
+<ul>
+<li><strong>Family M1 — alphabetical introspection order</strong> (8 fixtures): the MySQL 9.x data dictionary
+hands the fork's inspector alphabetical column order, so <code>*</code>-expansion / single-read /
+create-read-back field order changes. The engine pins the fork's <code>ORDER BY COLUMN_NAME</code>.</li>
+<li><strong>Family M2 — decimal-as-string</strong> (2 fixtures): <code>SUM(int)</code> rides DECIMAL and the driver keeps
+it as text.</li>
+<li>Recorded non-families (engine reproduces sqlite-equal shapes): <code>TINYINT(1)</code> booleans stay
+<code>1/0</code> numbers; bigint stays a JS number; <code>GROUP BY</code> ordering is fork-injected, not engine
+default; backtick identifiers are load-bearing on mysql.</li>
+<li>MariaDB rider: the fork-on-maria capture is 48/56 — family M1 flips to DDL-ordinal order.
+Ledgered; a dedicated mariadb rung needs only its own introspection ordering (<code>pending</code>).</li>
+</ul>
+<h3>CockroachDB — two-way Node deltas (<code>verified</code>)</h3>
+<ul>
+<li>The fork boots on cockroach only via <code>DB_CLIENT=cockroachdb</code>; the pg-wire route fails at
+connect AND at DDL (<code>knex</code> version-string parsing null-deref, then <code>DROP CONSTRAINT</code> vs
+<code>DROP INDEX CASCADE</code>). Ledgered as-is: we match the fork's <code>Client_CockroachDB</code>
+(extends <code>Client_PostgreSQL</code>) by driving the pg-wire pool under the cockroach client name.</li>
+<li>Node-vs-Node deltas: cockroach vs pg = 54/56 (health body client-label family + sequence
+artifact); cockroach vs sqlite = 43/56 (pg families P1/P2 reproduce, plus the above).</li>
+<li>Beyond-matrix family: <code>avg(int)</code> prints dscale 18 on cockroach vs 16 on pg — the numeric
+wire decode reproduces both with zero dialect branches.</li>
+<li><code>DB_CLIENT</code> env resolution = knex's supported-clients ∪ aliases (engine matches; <code>pg</code>
+alias included, <code>mariadb</code> rejected per the fork).</li>
+</ul>
+<h3>SQLite — hermetic baseline (<code>verified</code>)</h3>
+<p>The in-process replay baseline (no live server needed) and the family table's common root;
+byte-matched 56/56 in the default harness.</p>
+<h2>3. Mode-flagged behaviors</h2>
+<table><thead><tr><th>Behavior</th><th>Default mode</th><th>Alternate mode</th><th>Machine-check</th></tr></thead><tbody>
+<tr><td>Aggregate map-form crash (quirk 5)</td><td>fork crash bytes (<code>parity.crash_replication = ON</code>, default)</td><td>typed correct aggregates (flag OFF); the divergence is the flag's documented effect</td><td>named proof tests per mode; the shadow differ runs both and names the mode in reports</td></tr>
+</tbody></table>
+<h2>4. Improvements ledgered as deliberate divergences</h2>
+<p>These are behavior <em>changes</em> versus the fork, ruled explicitly and ledgered here (provenance:
+extension-host rulings, 2026-12-15, program record):</p>
+<table><thead><tr><th>Divergence</th><th>Fork behavior</th><th>Ours</th><th>Flag / policy</th><th>Status</th></tr></thead><tbody>
+<tr><td>Durable actions</td><td>fire-and-forget; lost on crash (at-most-once)</td><td>durable by default: at-least-once sealed-envelope dispatch, dedupe keys, dead-letter</td><td><code>parity.actions_durable = on</code> (default)</td><td><code>in-progress</code></td></tr>
+<tr><td>Hook transaction scope</td><td>filter hooks share the caller's live transaction</td><td>hooks run on their own connection; hook writes survive a caller rollback</td><td>doctrine Q3=B</td><td><code>pending</code> (lands with the flows port, M4)</td></tr>
+<tr><td>Catastrophic hook error</td><td><code>process.abort()</code> takes the whole API down</td><td>no shared process exists to abort; per-collection rung matrix, fail-closed loud default</td><td>GRC-governed matrix</td><td><code>pending</code> (M4)</td></tr>
+</tbody></table>
+<h2>5. Sandbox engine divergence ledger</h2>
+<p>Sandbox-class extensions run on embedded Rust JS engines (deno_core-class host; rquickjs for
+the flows <code>exec</code> op). Fork-parity pins recorded so far; <strong>divergences append to this table as
+they are measured — never silently</strong>:</p>
+<table><thead><tr><th>Surface</th><th>Fork pin</th><th>Ours</th><th>Status</th></tr></thead><tbody>
+<tr><td><code>directus:api</code> SDK scope</td><td>exactly <code>log</code> / <code>sleep</code> / <code>request</code>, fork-exact strings, case-sensitive method grants, raw-URL scope re-check per hop</td><td>identical (table-tested parity battery)</td><td><code>enforced</code></td></tr>
+<tr><td>Import resolution</td><td>sandbox SDK imports restricted to <code>directus:api</code></td><td>exactly <code>directus:api</code> (no subpaths) + relative vendored specifiers; npm specifiers, bare Node builtins, absolute paths and URL schemes typed-rejected</td><td><code>enforced</code></td></tr>
+<tr><td>Dispatch budget</td><td>fork default timeout 1000 ms (<code>EXTENSIONS_SANDBOX_TIMEOUT</code>)</td><td>same default budget; divergences from VM limit semantics ledger here when measured</td><td><code>in-progress</code></td></tr>
+<tr><td>Error bytes / stack shapes</td><td>isolated-VM error text</td><td>may differ; every concrete divergence is appended to this table with its fork byte capture before it ships</td><td><code>in-progress</code></td></tr>
+</tbody></table>
+<h2>6. Ledger maintenance</h2>
+<ul>
+<li>The <code>[quirk_ledger.quirks.*]</code> mirror is machine-checked (contract test asserts the rows and
+count); this public extract is docs and is updated in the same commit as the landing behavior.</li>
+<li>A monthly fork-sync watch diffs the reference; changes to fork behavior route through the
+ledger first and re-capture goldens second — silent byte drift is a loud harness failure.</li>
+<li>Rows may only move between sections (quirk ↔ deliberate divergence) in the same commit as
+the ruling that justifies them. Statuses are loud; no claim without a committed evidence link.</li>
+</ul>
+
+</main>
+<footer>
+<p><em>directus-rs</em> is an independent MIT-licensed Rust reimplementation of the Directus experience, distributed as an MSCL-1.0-GPL product derivative (notices: THIRD_PARTY_LICENSES.md); <em>Directus</em> is referenced nominatively as the behavioral source of truth. No affiliation, no endorsement, no product use of the name beyond factual reference.</p>
+<p>Static site — no JavaScript, no client code, generated from repository docs by <code>cargo xtask pages</code>.</p>
+</footer>
+</body>
+</html>
