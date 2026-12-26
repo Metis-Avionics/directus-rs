@@ -22,6 +22,16 @@
 //! [`directus_core::error::DirectusError::NotImplemented`] so
 //! the router falls through to the next rung (native → proxy → node) instead
 //! of faking behavior.
+//!
+//! ## Scaffold disposition (2026-12-19 audit: built, discarded, or valved)
+//!
+//! [`NoopAgent`] — **fail-closed valve, kept.** A "minimal real" agent needs
+//! a provider/model/credential decision that is Leo's to make (M4), and a
+//! fake agent that echoes or fabricates completions would be fail-open: it
+//! would let ext-host `directus:ai` callers believe a model answered. The
+//! valve keeps every AI invocation loudly unimplemented until the rig
+//! provider binding lands; the [`tool::AgentTool`] surface it will dispatch
+//! through is already real and tested.
 
 /// The migration-owned tool surface, bridged to rig's tool module.
 pub mod tool;

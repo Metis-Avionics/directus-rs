@@ -9,25 +9,26 @@ that is created and destroyed per job — never a shared instance).
 | `baseline-rules.conf` | the committed rule configuration — BOTH ZAP jobs use it ("same target/config"); posture decisions documented line-by-line |
 | `baseline-full.json` | the committed baseline for the weekly STRICT gate: fingerprints of accepted alerts; a NEW high-risk alert fails the job (`scripts/security/baseline_diff.py`); extend by PR only |
 
-## The auth decision (recorded, honest path)
+## The auth decision (recorded; fixture token retired 2026-12-18)
 
-**The fixturated scan target ships a KNOWN TOKEN — there is no login route to
-drive.** The Rust api's auth surface is the extracted-token middleware only:
-`/auth/login` does not exist yet (crates/api/src/state.rs documents the M4
-seam), so dynamic login-then-scan is not possible today; the alternative would
-have been to fake dynamic auth over the static token, which is dishonest
-tooling.
+**The scan target authenticates by REAL LOGIN.** The M4 `/auth/login` route
+landed, so the old known-fixture-token path (seeded session row + JWT minted
+over the committed fixture SECRET) was replaced — it survives only in git
+history and the dated living.toml session log.
 
-What `cargo xtask scan-target` does instead, deterministically at every boot:
+What `cargo xtask scan-target` does at every boot:
 
 1. seeds the throwaway sqlite with the engine-fixture shape (same statements
-   the conformance selftest uses — never via network mutation);
-2. inserts a `directus_sessions` row for a scan-only session;
-3. mints the fork-shaped HS256 JWT (`directus_auth::jwt::sign_access_jwt`)
-   with the committed fixture SECRET — a test constant in
-   `crates/api/tests/shadow_selftest.rs`, not a credential;
-4. publishes the token in `target/scan-target.state.json`; the workflow reads
-   it with `jq` and hands it to ZAP via the action's supported
+   the conformance selftest uses — never via network mutation) plus the
+   login-path extension (auth columns/tables, auth_login battery shape);
+2. generates the admin scan persona's password per boot (argon2 hash seeded
+   via `directus_auth::hash_password`; plaintext never published) and boots
+   the api with a per-boot random `SECRET`;
+3. `POST /auth/login`s over loopback and asserts an authenticated probe
+   before publishing — login/probe failure fails the boot closed;
+4. publishes the login-issued token in `target/scan-target.state.json`
+   (`auth_mode: "login"`; `token: null` while login-pending — poll); the
+   workflow reads it with `jq` and hands it to ZAP via the action's supported
 
    ```yaml
    env:
@@ -39,9 +40,9 @@ What `cargo xtask scan-target` does instead, deterministically at every boot:
    the container; every request the scanners make is authenticated as the
    seeded admin).
 
-The token is deterministic under the committed fixture seed (same claims, same
-SECRET ⇒ same JWT bytes on every boot). It authorizes ONLY the throwaway
-booted instance that minted it. No secret material lives in this repo, no
-GitHub variable or cache holds a token, and findings never echo the token (the
-normalizers redact nothing today ONLY because the target is throwaway — see
-docs/SECURITY_SCANNING.md §threat-vectors for the M3/M4 note on secrets).
+The token is per-boot (real login, per-boot credentials, scan-boot
+`ACCESS_TOKEN_TTL = hold + 900s` — static-header tools cannot rotate
+mid-stage; refresh token published alongside for between-stage rotation,
+logout at teardown). It authorizes ONLY the throwaway booted instance that
+issued it. No secret material lives in this repo, no GitHub variable or
+cache holds a token, and findings never echo the token.

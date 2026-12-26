@@ -255,7 +255,7 @@ fn required_gates_list_equals_the_ci_steps() {
         "test",
         "doc",
         "deny",
-        "loom-compile",
+        "loom",
         "contract",
         "lint-rayon",
         "policy",

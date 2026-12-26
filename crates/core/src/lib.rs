@@ -17,6 +17,7 @@
 pub mod collection;
 pub mod envelope;
 pub mod error;
+pub mod ip;
 
 /// Canonical result type of the migration. The failure taxonomy is
 /// [`error::DirectusError`]; crates outside this workspace should pattern-match

@@ -454,6 +454,13 @@ mod tests {
         "CREATE TABLE blog_posts (id INTEGER PRIMARY KEY, title VARCHAR(255), views INTEGER, published BOOLEAN DEFAULT 0, author INTEGER)",
         "CREATE TABLE tags (id INTEGER PRIMARY KEY, tag VARCHAR(255))",
         "CREATE TABLE blog_posts_tags (id INTEGER PRIMARY KEY, post INTEGER, tag INTEGER)",
+        // scan-target AUTH_SEED login-path tables (2026-12-18 real-login
+        // replacement; the ALTER TABLE user-column rows are not CREATE/
+        // INSERT statements and the emitter's user-land scope excludes
+        // directus_* machinery, so the golden is unchanged)
+        "CREATE TABLE directus_shares (id VARCHAR(36) PRIMARY KEY, date_start INTEGER, date_end INTEGER)",
+        "CREATE TABLE directus_settings (id INTEGER PRIMARY KEY AUTOINCREMENT, project_name VARCHAR(100) DEFAULT 'Directus', auth_login_attempts INTEGER DEFAULT 25)",
+        "CREATE TABLE directus_activity (id INTEGER PRIMARY KEY AUTOINCREMENT, action VARCHAR(45) NOT NULL, user VARCHAR(36), timestamp INTEGER, ip VARCHAR(50), user_agent TEXT, collection VARCHAR(64), item VARCHAR(255), origin VARCHAR(255))",
     ];
 
     const FIXTURE_SEED_ROWS: &[&str] = &[
@@ -467,6 +474,7 @@ mod tests {
         "INSERT INTO blog_posts (id, title, views, published, author) VALUES (1, 'parity alpha', 10, 1, 1), (2, 'parity beta', 20, 1, 2), (3, 'parity gamma', 30, 0, 1), (4, 'parity delta', 40, 1, 3), (5, 'parity epsilon', 50, 0, NULL)",
         "INSERT INTO tags (id, tag) VALUES (1, 'rust'), (2, 'parity'), (3, 'engine')",
         "INSERT INTO blog_posts_tags (post, tag) VALUES (1, 1), (1, 2), (2, 1), (2, 3)",
+        "INSERT INTO directus_settings (auth_login_attempts) VALUES (25)",
     ];
 
     /// Every statement this test's seed copy writes must appear verbatim in

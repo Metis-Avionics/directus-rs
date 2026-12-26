@@ -188,7 +188,12 @@ impl Statement {
         collection: &str,
         path: &[String],
     ) -> Result<String, DirectusError> {
-        debug_assert!(!path.is_empty());
+        // Fail closed on an empty path (2026-12-19 sweep): this was a
+        // debug_assert-only guard, so release builds panicked indexing
+        // path[0] on reachable filter shapes.
+        if path.is_empty() {
+            return Err(invalid_query("Invalid filter path: empty path"));
+        }
 
         if path.len() == 1 {
             return Ok(qualified(self.dialect, collection, &path[0]));
@@ -480,7 +485,13 @@ pub fn build_where(
 }
 
 fn is_empty_object(value: &Value) -> bool {
-    value.as_object().is_none_or(|map| map.is_empty())
+    // ONLY a literal {} is empty (2026-12-19 sweep). The previous
+    // is_none_or form treated every NON-object (string, array, number)
+    // as empty: a malformed permission filter was skipped entirely
+    // (unrestricted), and a non-object branch inside `_or` read as the
+    // matches-all {} branch. Non-objects now reach walk_filter, which
+    // refuses them as InvalidQuery.
+    value.as_object().is_some_and(|map| map.is_empty())
 }
 
 /// Logical walk — `_and`/`_or` groups nest in parentheses with their joins;
@@ -564,6 +575,17 @@ fn walk_logical_group(
     let Value::Array(items) = value else {
         return Err(invalid_query("Invalid filter object"));
     };
+
+    // Fail-closed divergence (round two, 2026-12-19): an empty logical
+    // group lowered to NO condition, so a permission filter of
+    // `{"_or": []}` (or `_and`) was unrestricted. The fork no-ops it too;
+    // like malformed `_between`, a stored restriction that spells nothing
+    // refuses loud instead of widening.
+    if items.is_empty() {
+        return Err(invalid_query(format!(
+            "Invalid filter operator \"{key}\": expected at least one branch"
+        )));
+    }
 
     let keyword = if key == "_and" {
         Logical::And
@@ -708,6 +730,20 @@ fn walk_field(
             Ok(Some((fragment, binds)))
         }
         Value::Object(map) => {
+            // Fail closed (round two): `{field: {}}` lowered to no
+            // condition (unrestricted permission filter), and a mixed
+            // operator/relation object silently reinterpreted its
+            // operator keys against the relation column. Both refuse.
+            if map.is_empty() {
+                return Err(invalid_query(
+                    "Invalid filter object: empty field condition",
+                ));
+            }
+            if map.keys().any(|key| key.starts_with('_')) {
+                return Err(invalid_query(
+                    "Invalid filter object: mixed operator and relation keys",
+                ));
+            }
             // Nested relational path: {author: {country: {_eq: 'US'}}}
             walk_relation_path(statement, schema, collection, meta, segments, map)
         }
@@ -725,26 +761,46 @@ fn walk_relation_path(
     schema: &RegistrySchema,
     collection: &str,
     meta: &RegistryCollection,
-    mut path: Vec<String>,
+    path: Vec<String>,
     map: &Map<String, Value>,
 ) -> Result<Option<(String, Vec<Value>)>, DirectusError> {
     let mut fragment = String::new();
     let mut binds: Vec<Value> = Vec::new();
     let mut first = true;
 
+    if map.is_empty() {
+        return Err(invalid_query(
+            "Invalid filter object: empty field condition",
+        ));
+    }
+
     for (key, value) in map {
         let rendered = if key.starts_with('_') {
             render_operator(statement, schema, collection, meta, &path, key, value)?
         } else {
-            path.push(key.clone());
+            // Clone per key: pushing onto the shared path made sibling
+            // keys accumulate each other's segments (wrong column).
+            let mut child_path = path.clone();
+            child_path.push(key.clone());
 
             match value {
                 Value::Object(nested) if !nested.is_empty() => {
-                    walk_relation_path(statement, schema, collection, meta, path.clone(), nested)?
+                    walk_relation_path(statement, schema, collection, meta, child_path, nested)?
                 }
-                scalar => {
-                    render_operator(statement, schema, collection, meta, &path, "_eq", scalar)?
+                Value::Object(_) => {
+                    return Err(invalid_query(
+                        "Invalid filter object: empty field condition",
+                    ));
                 }
+                scalar => render_operator(
+                    statement,
+                    schema,
+                    collection,
+                    meta,
+                    &child_path,
+                    "_eq",
+                    scalar,
+                )?,
             }
         };
 
@@ -799,21 +855,26 @@ fn render_operator(
     };
 
     match operator {
-        // Null/empty families (fork operator.ts lines 207–241).
+        // Null/empty families (fork operator.js): the boolean compare
+        // INVERTS, never disables — `_null:false` is IS NOT NULL and
+        // `_nnull:false` is IS NULL. Round two (2026-12-19): the previous
+        // guards dropped `_nnull:true` / `_nempty:true` (the natural JSON
+        // permission-filter shape) and every `false` variant, silently
+        // widening a permission filter to unrestricted.
         "_null" if compare.as_bool() != Some(false) => plain(format!("{column} IS NULL"), vec![]),
-        "_nnull" if compare.as_bool() != Some(true) => {
-            plain(format!("{column} IS NOT NULL"), vec![])
-        }
-        "_null" | "_nnull" => Ok(None),
-        "_eq" if compare.is_null() => plain(format!("{column} IS NULL"), vec![]),
+        "_nnull" if compare.as_bool() == Some(false) => plain(format!("{column} IS NULL"), vec![]),
+        "_nnull" => plain(format!("{column} IS NOT NULL"), vec![]),
+        "_null" => plain(format!("{column} IS NOT NULL"), vec![]),
+        "_eq" | "_ieq" if compare.is_null() => plain(format!("{column} IS NULL"), vec![]),
         "_neq" | "_nieq" if compare.is_null() => plain(format!("{column} IS NOT NULL"), vec![]),
         "_empty" if compare.as_bool() != Some(false) => {
             plain(format!("({column} IS NULL OR {column} = '')"), vec![])
         }
-        "_nempty" if compare.as_bool() != Some(true) => {
-            plain(format!("({column} IS NOT NULL AND {column} != '')"), vec![])
+        "_nempty" if compare.as_bool() == Some(false) => {
+            plain(format!("({column} IS NULL OR {column} = '')"), vec![])
         }
-        "_empty" | "_nempty" => Ok(None),
+        "_nempty" => plain(format!("({column} IS NOT NULL AND {column} != '')"), vec![]),
+        "_empty" => plain(format!("({column} IS NOT NULL AND {column} != '')"), vec![]),
 
         // Scalar comparisons.
         "_eq" => plain(format!("{column} = ?"), vec![compare.clone()]),
@@ -826,6 +887,11 @@ fn render_operator(
             format!("LOWER({column}) <> ?"),
             vec![Value::String(cmp.to_lowercase())],
         ),
+        // 12.8 string operators: a non-string compare is a typed 400
+        // (InvalidQuery), never a dropped condition or a 500.
+        "_ieq" | "_nieq" => Err(invalid_query(format!(
+            "Invalid filter operator \"{operator}\": expected a string value"
+        ))),
         "_gt" => plain(format!("{column} > ?"), vec![compare.clone()]),
         "_gte" => plain(format!("{column} >= ?"), vec![compare.clone()]),
         "_lt" => plain(format!("{column} < ?"), vec![compare.clone()]),
@@ -934,8 +1000,13 @@ fn render_operator(
             };
 
             if values.len() != 2 {
-                // fork: value.length !== 2 → silently ignored
-                return Ok(None);
+                // Fail-closed divergence (2026-12-19 sweep): the fork
+                // silently ignores a malformed _between, which in a
+                // PERMISSION filter widens the row set to unrestricted.
+                // Refuse loud instead of dropping the condition.
+                return Err(invalid_query(format!(
+                    "Invalid filter operator \"{operator}\": expected exactly 2 values"
+                )));
             }
 
             let low = values.remove(0);
@@ -950,7 +1021,11 @@ fn render_operator(
 
         "_json" => {
             let Value::Object(entries) = compare else {
-                return Ok(None);
+                // Fail-closed (2026-12-19 sweep): dropping a malformed
+                // _json condition widens a permission filter.
+                return Err(invalid_query(
+                    "Invalid filter operator \"_json\": expected an object",
+                ));
             };
 
             render_json_conditions(
@@ -1009,6 +1084,16 @@ fn render_json_conditions(
         )));
     }
 
+    // Fail closed (round two): an empty `_json` object, a non-object
+    // inner condition, and an empty logical array all lowered to NO
+    // condition (dropped restriction), and only the FIRST operator of a
+    // multi-operator inner object rendered. All refuse or render fully.
+    if entries.is_empty() {
+        return Err(invalid_query(
+            "Invalid filter operator \"_json\": expected at least one condition",
+        ));
+    }
+
     let mut fragment = String::new();
     let mut binds: Vec<Value> = Vec::new();
     let mut first = true;
@@ -1021,6 +1106,12 @@ fn render_json_conditions(
                     "\"_json\" logical operator \"{path_key}\" must be an array"
                 )));
             };
+
+            if items.is_empty() {
+                return Err(invalid_query(format!(
+                    "\"_json\" logical operator \"{path_key}\" must not be empty"
+                )));
+            }
 
             for sub in items {
                 let Some(rendered) = render_json_conditions(
@@ -1051,79 +1142,121 @@ fn render_json_conditions(
         }
 
         let Some(inner_object) = inner.as_object() else {
-            continue;
+            return Err(invalid_query(
+                "Invalid filter operator \"_json\": conditions must be objects",
+            ));
         };
 
-        let Some((operator, compare)) = inner_object.iter().next() else {
-            continue;
-        };
-
-        let normalized_path = directus_db::parse_json_path(path_key).map_err(invalid_query)?;
-        let expression = directus_db::json_column_expression(
-            statement.dialect(),
-            &table,
-            &raw_column,
-            directus_db::JsonOptions {
-                db_type: field_meta.db_type.as_deref(),
-                json_path: &normalized_path,
-                // fork: numeric return when the compare value is numeric
-                return_type: if compare.is_number() {
-                    Some(directus_db::JsonReturnType::Numeric)
-                } else {
-                    Some(directus_db::JsonReturnType::Text)
-                },
-            },
-        )
-        .map_err(|error| invalid_query(error.to_string()))?;
-
-        if !first {
-            fragment.push_str(" AND ");
+        if inner_object.is_empty() {
+            return Err(invalid_query(
+                "Invalid filter operator \"_json\": empty condition",
+            ));
         }
-        first = false;
 
-        // The expression carries `?` markers + binds inline.
-        fragment.push_str(&expression.text);
-        binds.extend(expression.binds);
+        for (operator, compare) in inner_object {
+            let normalized_path = directus_db::parse_json_path(path_key).map_err(invalid_query)?;
+            let expression = directus_db::json_column_expression(
+                statement.dialect(),
+                &table,
+                &raw_column,
+                directus_db::JsonOptions {
+                    db_type: field_meta.db_type.as_deref(),
+                    json_path: &normalized_path,
+                    // fork: numeric return when the compare value is numeric
+                    return_type: if compare.is_number() {
+                        Some(directus_db::JsonReturnType::Numeric)
+                    } else {
+                        Some(directus_db::JsonReturnType::Text)
+                    },
+                },
+            )
+            .map_err(|error| invalid_query(error.to_string()))?;
 
-        let condition = match operator.as_str() {
-            "_eq" => " = ?",
-            "_neq" => " != ?",
-            "_gt" => " > ?",
-            "_gte" => " >= ?",
-            "_lt" => " < ?",
-            "_lte" => " <= ?",
-            "_in" | "_nin" => {
-                let values: Vec<Value> = match compare {
-                    Value::Array(items) => items.clone(),
-                    Value::String(text) => text
-                        .split(',')
-                        .map(|part| Value::String(part.trim().to_owned()))
-                        .collect(),
-                    other => vec![other.clone()],
+            if !first {
+                fragment.push_str(" AND ");
+            }
+            first = false;
+
+            // The expression carries `?` markers + binds inline. (Rendered
+            // per operator: a multi-operator inner object AND-joins every
+            // operator, never just the first.) Case-insensitive arms wrap
+            // the expression in LOWER(...) below, so the push lives in
+            // each arm rather than here.
+
+            // 12.8 case-insensitive string operators inside `_json`
+            // (original implementation): LOWER on the extracted text,
+            // lowercased bind; non-string compare refuses typed.
+            if matches!(
+                operator.as_str(),
+                "_ieq" | "_nieq" | "_icontains" | "_nicontains"
+            ) {
+                let Some(text) = compare.as_str() else {
+                    return Err(invalid_query(format!(
+                        "Invalid filter operator \"{operator}\" inside _json: expected a string value"
+                    )));
                 };
-
-                let negator = if operator == "_in" { "" } else { " NOT" };
-                fragment.push_str(&format!("{negator} IN ("));
-                for (index, _) in values.iter().enumerate() {
-                    if index > 0 {
-                        fragment.push_str(", ");
-                    }
-                    fragment.push('?');
-                }
-                fragment.push(')');
-                binds.extend(values);
-                // already appended
+                let (sql_op, bind) = match operator.as_str() {
+                    "_ieq" => ("=", text.to_lowercase()),
+                    "_nieq" => ("<>", text.to_lowercase()),
+                    "_icontains" => ("LIKE", like_value(compare, true, true).to_lowercase()),
+                    _ => ("NOT LIKE", like_value(compare, true, true).to_lowercase()),
+                };
+                fragment.push_str(&format!("LOWER({}) {sql_op} ?", expression.text));
+                binds.extend(expression.binds);
+                binds.push(Value::String(bind));
                 continue;
             }
-            other => {
-                return Err(invalid_query(format!(
-                    "Invalid filter operator \"{other}\" inside _json"
-                )));
-            }
-        };
 
-        fragment.push_str(condition);
-        binds.push(compare.clone());
+            fragment.push_str(&expression.text);
+            binds.extend(expression.binds);
+
+            let condition = match operator.as_str() {
+                "_eq" => " = ?",
+                "_neq" => " != ?",
+                "_gt" => " > ?",
+                "_gte" => " >= ?",
+                "_lt" => " < ?",
+                "_lte" => " <= ?",
+                "_in" | "_nin" => {
+                    let values: Vec<Value> = match compare {
+                        Value::Array(items) => items.clone(),
+                        Value::String(text) => text
+                            .split(',')
+                            .map(|part| Value::String(part.trim().to_owned()))
+                            .collect(),
+                        other => vec![other.clone()],
+                    };
+
+                    if values.is_empty() {
+                        // Empty list would render `IN ()` (invalid SQL);
+                        // refuse typed instead of relying on a DB error.
+                        return Err(invalid_query(format!(
+                            "Invalid filter operator \"{operator}\" inside _json: expected at least one value"
+                        )));
+                    }
+                    let negator = if operator == "_in" { "" } else { " NOT" };
+                    fragment.push_str(&format!("{negator} IN ("));
+                    for (index, _) in values.iter().enumerate() {
+                        if index > 0 {
+                            fragment.push_str(", ");
+                        }
+                        fragment.push('?');
+                    }
+                    fragment.push(')');
+                    binds.extend(values);
+                    // already appended
+                    continue;
+                }
+                other => {
+                    return Err(invalid_query(format!(
+                        "Invalid filter operator \"{other}\" inside _json"
+                    )));
+                }
+            };
+
+            fragment.push_str(condition);
+            binds.push(compare.clone());
+        }
     }
 
     if first {
@@ -1258,12 +1391,18 @@ pub fn render_search_group(
     collection: &str,
     meta: &RegistryCollection,
     search: &str,
+    allowed_fields: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<(), DirectusError> {
     let fields: Vec<(&String, &RegistryField)> = meta
         .field_order
         .iter()
         .filter_map(|name| meta.fields.get(name).map(|field| (name, field)))
         .filter(|(_, field)| field_is_searchable(field))
+        // Dogfood 2026-12-18: search is not a substring oracle over fields
+        // the permission rows never granted. `None` = unrestricted (admin
+        // or a `*` grant); `Some(set)` intersects the searchable fields
+        // with the caller's field allowlist.
+        .filter(|(name, _)| allowed_fields.is_none_or(|allowed| allowed.contains(*name)))
         .collect();
 
     let mut fragment = String::new();
@@ -1464,3 +1603,228 @@ pub fn shape_payload_value(field: Option<&RegistryField>, value: &mut Value) {
 }
 
 const _UNUSED_MARKER: &str = "removed placeholder in favor of clean search rendering";
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn schema_and_meta() -> (RegistrySchema, RegistryCollection) {
+        let meta = RegistryCollection {
+            collection: "posts".to_owned(),
+            primary: "id".to_owned(),
+            singleton: false,
+            note: Value::Null,
+            sort_field: None,
+            accountability: "all".to_owned(),
+            status: "active".to_owned(),
+            fields: BTreeMap::new(),
+            field_order: vec!["id".to_owned(), "views".to_owned()],
+        };
+        let schema = RegistrySchema {
+            collections: BTreeMap::from([("posts".to_owned(), Arc::new(meta.clone()))]),
+            relations: Vec::new(),
+        };
+        (schema, meta)
+    }
+
+    /// Fail-open sweep 2026-12-19: malformed conditions refuse instead of
+    /// being dropped (dropping widens a permission filter), and a
+    /// non-object permission filter / `_or` branch is never matches-all.
+    #[test]
+    fn malformed_filter_conditions_refuse_not_drop() {
+        let (schema, meta) = schema_and_meta();
+        for permission in [
+            json!({"views": {"_between": [1]}}),
+            json!({"views": {"_json": "nope"}}),
+            json!("not-an-object"),
+            json!({"_or": ["garbage"]}),
+            json!([{"views": {"_eq": 1}}]),
+        ] {
+            let mut statement = Statement::new(Dialect::Sqlite);
+            let result = build_where(
+                &mut statement,
+                &schema,
+                "posts",
+                &meta,
+                None,
+                Some(&permission),
+            );
+            assert!(
+                result.is_err(),
+                "permission filter {permission} must refuse"
+            );
+        }
+        // The literal {} permission filter stays unrestricted (fork), and
+        // a well-formed restriction still lowers.
+        let mut statement = Statement::new(Dialect::Sqlite);
+        assert!(
+            build_where(
+                &mut statement,
+                &schema,
+                "posts",
+                &meta,
+                None,
+                Some(&json!({}))
+            )
+            .is_ok()
+        );
+        let mut statement = Statement::new(Dialect::Sqlite);
+        assert!(
+            build_where(
+                &mut statement,
+                &schema,
+                "posts",
+                &meta,
+                None,
+                Some(&json!({"views": {"_between": [1, 5]}})),
+            )
+            .is_ok()
+        );
+    }
+
+    /// Round two: null/empty family truth table is fork-exact — the
+    /// boolean inverts, never drops. `_nnull:true` (the natural JSON
+    /// permission shape) must render IS NOT NULL, not vanish.
+    #[test]
+    fn null_empty_family_inverts_never_drops() {
+        let (schema, meta) = schema_and_meta();
+        for (filter, needle) in [
+            (json!({"views": {"_nnull": true}}), "IS NOT NULL"),
+            (json!({"views": {"_nnull": false}}), "IS NULL"),
+            (json!({"views": {"_null": false}}), "IS NOT NULL"),
+            (json!({"views": {"_null": true}}), "IS NULL"),
+            (json!({"views": {"_nempty": true}}), "IS NOT NULL"),
+            (json!({"views": {"_empty": false}}), "IS NOT NULL"),
+            (json!({"views": {"_nempty": false}}), "IS NULL"),
+        ] {
+            let mut statement = Statement::new(Dialect::Sqlite);
+            build_where(&mut statement, &schema, "posts", &meta, None, Some(&filter))
+                .expect("lowers");
+            assert!(
+                statement.where_.contains(needle),
+                "{filter} must render {needle}, got {:?}",
+                statement.where_
+            );
+            // IS NULL must not be satisfied by IS NOT NULL text.
+            if needle == "IS NULL" {
+                assert!(!statement.where_.contains("IS NOT NULL"), "{filter}");
+            }
+        }
+    }
+
+    /// Round two: empty logical groups, empty field conditions, mixed
+    /// operator/relation objects, and empty `_json` refuse instead of
+    /// lowering to no condition (unrestricted permission filter).
+    #[test]
+    fn empty_and_mixed_conditions_refuse_not_widen() {
+        let (mut schema, mut meta) = schema_and_meta();
+        // `views` as a real json field so `_json` shapes reach the
+        // condition checks instead of the not-a-json-field refusal.
+        meta.fields.insert(
+            "views".to_owned(),
+            RegistryField {
+                field: "views".to_owned(),
+                r#type: "json".to_owned(),
+                db_type: Some("json".to_owned()),
+                default_value: Value::Null,
+                nullable: true,
+                generated: false,
+                special: Vec::new(),
+                alias: false,
+                searchable: false,
+            },
+        );
+        schema
+            .collections
+            .insert("posts".to_owned(), Arc::new(meta.clone()));
+        for permission in [
+            json!({"_or": []}),
+            json!({"_and": []}),
+            json!({"views": {}}),
+            json!({"views": {"_eq": 1, "nested": {"_eq": 2}}}),
+            json!({"views": {"_json": {}}}),
+            json!({"views": {"_json": {"a": "nope"}}}),
+            json!({"views": {"_json": {"a": {}}}}),
+            json!({"views": {"_json": {"_or": []}}}),
+            json!({"views": {"_json": {"a": {"_in": []}}}}),
+            json!({"views": {"_json": {"a": {"_nin": []}}}}),
+        ] {
+            let mut statement = Statement::new(Dialect::Sqlite);
+            assert!(
+                build_where(
+                    &mut statement,
+                    &schema,
+                    "posts",
+                    &meta,
+                    None,
+                    Some(&permission),
+                )
+                .is_err(),
+                "permission filter {permission} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_column_path_refuses_not_panics() {
+        let (schema, _meta) = schema_and_meta();
+        let mut statement = Statement::new(Dialect::Sqlite);
+        assert!(statement.column_for_path(&schema, "posts", &[]).is_err());
+    }
+
+    /// Directus 12.8.0 case-insensitive string operators (`_ieq`,
+    /// `_nieq`, `_nicontains`): LOWER-wrapped column, lowercased bind,
+    /// null `_ieq`/`_nieq` keep the null-family meaning, and a
+    /// non-string compare refuses typed instead of dropping.
+    #[test]
+    fn case_insensitive_operators_lower_and_bind_lowercased() {
+        let (schema, meta) = schema_and_meta();
+        for (filter, needle, bind) in [
+            (
+                json!({"views": {"_ieq": "Directus"}}),
+                "LOWER(",
+                Some(json!("directus")),
+            ),
+            (
+                json!({"views": {"_nieq": "Directus"}}),
+                "<> ?",
+                Some(json!("directus")),
+            ),
+            (
+                json!({"views": {"_nicontains": "RECT"}}),
+                "NOT LIKE ?",
+                Some(json!("%rect%")),
+            ),
+            (json!({"views": {"_ieq": null}}), "IS NULL", None),
+            (json!({"views": {"_nieq": null}}), "IS NOT NULL", None),
+        ] {
+            let mut statement = Statement::new(Dialect::Sqlite);
+            build_where(&mut statement, &schema, "posts", &meta, Some(&filter), None)
+                .expect("lowers");
+            assert!(
+                statement.where_.contains(needle),
+                "{filter} must render {needle}, got {:?}",
+                statement.where_
+            );
+            if let Some(bind) = bind {
+                assert_eq!(statement.where_binds, vec![bind], "{filter}");
+            } else {
+                assert!(statement.where_binds.is_empty(), "{filter}");
+            }
+        }
+        for filter in [
+            json!({"views": {"_ieq": 42}}),
+            json!({"views": {"_nieq": true}}),
+            json!({"views": {"_ieq": ["a"]}}),
+        ] {
+            let mut statement = Statement::new(Dialect::Sqlite);
+            assert!(
+                build_where(&mut statement, &schema, "posts", &meta, Some(&filter), None).is_err(),
+                "{filter} must refuse typed"
+            );
+        }
+    }
+}

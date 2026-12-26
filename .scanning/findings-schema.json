@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://directus-rs.invalid/scanning/findings-schema-v1.json#",
   "title": "mitred.findings/v1",
-  "description": "Schema v1 of the directus-rs security-scanning findings — the CONTRACT that every scanner (OWASP ZAP, Nuclei, sqlmap) is normalized into before it may go anywhere else. Version is pinned in living.toml ([scanning].schema = 'mitred.findings/v1'); breaking the shape is a schema-version bump (v2), never a silent mutation.\n\nDestined consumers: the MITRED knowledge ontology (mitred-scanners / mitred-ingest define their own edges on top) — this file defines the contract, NOT the consumer. See x-mitred-ontology for the edge semantics. See x-mitred-mapping for the per-tool normalization rules (this is what makes findings ontology-loadable: TESTED_BY edges come from scans run, EXPLOITS/observations from findings).",
+  "description": "Schema v1 of the directus-rs security-scanning findings — the CONTRACT that every scanner (OWASP ZAP, Nuclei, sqlmap, and mitred's own native subset) is normalized into before it may go anywhere else. Version is pinned in living.toml ([scanning].schema = 'mitred.findings/v1'); breaking the shape is a schema-version bump (v2), never a silent mutation.\n\nDestined consumers: the MITRED knowledge ontology (mitred-scanners / mitred-ingest define their own edges on top) — this file defines the contract, NOT the consumer. See x-mitred-ontology for the edge semantics. See x-mitred-mapping for the per-tool normalization rules (this is what makes findings ontology-loadable: TESTED_BY edges come from scans run, EXPLOITS/observations from findings).",
   "type": "object",
   "required": ["schema", "generated_at", "tool", "scan_kind", "target_ref", "observations"],
   "additionalProperties": false,
@@ -17,8 +17,8 @@
       "description": "UTC RFC3339 instant (seconds precision, trailing Z) of normalization — when the findings file was EMITTED from raw tool output, not when the scan started."
     },
     "tool": {
-      "enum": ["zap", "nuclei", "sqlmap", "aggregate"],
-      "description": "Which scanner produced the observations. 'aggregate' is reserved for the FINDINGS CI job's merged artifact (findings-all.json), whose observations keep their per-tool fields intact."
+      "enum": ["zap", "nuclei", "sqlmap", "native", "aggregate"],
+      "description": "Which scanner produced the observations. 'native' is the v1-compatible extension (2026-12-18, atlas_ids precedent) for mitred-native's own subset: it must never impersonate an oracle tool, its observation ids carry the 'native-' producer prefix, and scan_meta.producer pins the native producer (see x-mitred-mapping.native). 'aggregate' is reserved for the FINDINGS CI job's merged artifact (findings-all.json), whose observations keep their per-tool fields intact."
     },
     "scan_kind": {
       "enum": ["passive", "active"],
@@ -61,7 +61,7 @@
         "id": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]*$",
-          "description": "Stable kebab-case id for this observation, derived deterministically from tool ids (see x-mitred-mapping): e.g. 'zap-40018', 'nuclei-cve-2024-1234', 'sqlmap-boolean-blind-items-blog-posts-title'. Ontology consumers key on (tool, id) or on the template/tool ids below."
+          "description": "Stable kebab-case id for this observation, derived deterministically from tool ids (see x-mitred-mapping): e.g. 'zap-40018', 'nuclei-cve-2024-1234', 'sqlmap-boolean-blind-items-blog-posts-title'. Ontology consumers key on (tool, id) or on the template/tool ids below. Native observations: 'native-<check>', 'native-sqli-<technique>-<target+param>', or 'native-nuclei-<kebab(template-id)>'."
         },
         "title": {
           "type": "string",
@@ -70,7 +70,7 @@
         },
         "tool_id": {
           "type": "string",
-          "description": "The tool's own identifier for the finding class: ZAP pluginid (e.g. '40018'), Nuclei template-id (e.g. 'CVE-2024-1234'), sqlmap technique class (e.g. 'boolean-blind'). This is the join key into the tool's own knowledge corpus."
+          "description": "The tool's own identifier for the finding class: ZAP pluginid (e.g. '40018'), Nuclei template-id (e.g. 'CVE-2024-1234'), sqlmap technique class (e.g. 'boolean-blind'). This is the join key into the tool's own knowledge corpus. For 'native', tool_id keeps the oracle join key of its lane (ZAP pluginid digits, sqlmap technique class error-blind/boolean-blind, or Nuclei template-id duplicated in template_id) — the join key is shared, the producer attribution is not."
         },
         "severity": {
           "enum": ["critical", "high", "medium", "low", "info", "unknown"],
@@ -98,9 +98,17 @@
           },
           "description": "ATT&CK technique ids (Enterprise, sub-technique form T1234/T1234.001) — populated ONLY from explicit tool-provided ATT&CK references (Nuclei reference URLs on attack.mitre.org extract deterministically as .../techniques/T<id>). No normalizer-side CAPEC->ATT&CK inference: cross-walk is the ontology layer's job (mitred ingest), and this contract deliberately leaves the field narrow."
         },
+        "atlas_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^AML\\.T[0-9]{4}(?:\\.[0-9]{3})?$"
+          },
+          "description": "MITRE ATLAS technique ids (AML.T1234 / AML.T1234.001) — optional v1-compatible extension (2026-12-18), populated ONLY from explicit tool/producer ATLAS references, never inferred. Absent = empty; consumers shape-validate present values and still reject any other unknown field."
+        },
         "template_id": {
           "type": "string",
-          "description": "Nuclei template-id verbatim (duplicates tool_id for nuclei findings; absent otherwise). Kept as an explicit field because template_id is the pinned-corpus join for TESTED_BY edges."
+          "description": "Nuclei template-id verbatim (duplicates tool_id for nuclei findings and for native template-executor findings; absent otherwise). Kept as an explicit field because template_id is the pinned-corpus join for TESTED_BY edges."
         },
         "request_excerpt": {
           "type": "string",
@@ -159,9 +167,21 @@
       "remediation_ref": "absent",
       "scan_kind": "active (always — sqlmap actively probes)"
     },
+    "native": {
+      "input": "mitred-native observations (crates/mitred-native) wrapped in a findings artifact by its FindingsArtifact emitter; tool is always 'native', never an oracle tool name",
+      "producer_pin": "scan_meta.producer is REQUIRED for tool='native' and pins the producer (e.g. 'mitred-native 0.1.0'); consumers reject a native artifact without it, fail-closed. Corpus pins (templates_commit etc.) ride scan_meta as for nuclei.",
+      "id": "'native-' producer prefix, always: passive/active 'native-<check>'; sqli 'native-sqli-<technique>-<target+param>'; template executor 'native-nuclei-' + kebab(template-id). An oracle-prefixed id (zap-/nuclei-/sqlmap-) under tool='native' is impersonation and is rejected.",
+      "tool_id": "oracle join key of the lane, verbatim: ZAP pluginid digits (passive/active), technique class error-blind/boolean-blind (sqli detection only — union/time/stacked/unknown are not native-emittable), or template-id (template executor, duplicated in template_id). Any other tool_id vocabulary is rejected.",
+      "severity": "native catalogue/template severity verbatim; template matches are confidence 'medium' until oracle agreement is measured (calibration explicit, never upgraded silently)",
+      "confidence": "per-check native grading; a native finding is a candidate until the oracle-differential harness measures agreement",
+      "cwe_id": "native catalogue / template classification, as documented per check",
+      "capec_id": "native catalogue / template classification (native may carry CAPEC where the oracle tool does not — the catalogue is the source, recorded per check)",
+      "attack_ids": "native catalogue nearest-technique mapping or explicit template references; never an observed-execution claim",
+      "scan_kind": "passive for captured-response grading, active for native probes/template execution against the loopback fixture"
+    },
     "aggregate": {
       "input": "findings-<tool>.json artifacts from the scan jobs",
-      "rules": "tool becomes 'aggregate'; observations are concatenated in deterministic tool order [nuclei, zap, sqlmap] with their per-tool ids UNCHANGED (no rekeying); scan_kind becomes 'active' ONLY when every contributing file is active — otherwise it stays the weakest contributing kind... precisely: aggregated scan_kind = 'active' if any contributor is active (the aggregate file mixes both; the field records the most invasive posture present, per-file artifacts remain authoritative)."
+      "rules": "tool becomes 'aggregate'; observations are concatenated in deterministic tool order [nuclei, zap, sqlmap, native] with their per-tool ids UNCHANGED (no rekeying); scan_kind becomes 'active' ONLY when every contributing file is active — otherwise it stays the weakest contributing kind... precisely: aggregated scan_kind = 'active' if any contributor is active (the aggregate file mixes both; the field records the most invasive posture present, per-file artifacts remain authoritative)."
     }
   },
   "x-mitred-ontology": {

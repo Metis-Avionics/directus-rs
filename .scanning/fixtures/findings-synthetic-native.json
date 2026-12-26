@@ -1,0 +1,35 @@
+{
+  "schema": "mitred.findings/v1",
+  "generated_at": "2026-12-18T07:00:00Z",
+  "tool": "native",
+  "scan_kind": "passive",
+  "target_ref": "http://127.0.0.1:8057",
+  "scan_meta": {
+    "note": "synthetic fixture \u2014 the native producer extension shape (producer pin, native- ids, oracle join keys)",
+    "producer": "mitred-native 0.1.0",
+    "synthetic": "true"
+  },
+  "observations": [
+    {
+      "id": "native-csp-missing",
+      "title": "Content Security Policy (CSP) Header Not Set",
+      "tool_id": "10038",
+      "severity": "medium",
+      "confidence": "high",
+      "cwe_id": "CWE-693",
+      "capec_id": "CAPEC-63",
+      "attack_ids": [
+        "T1059.007"
+      ]
+    },
+    {
+      "id": "native-nuclei-crlf-injection-generic",
+      "title": "CRLF - Injection Detection",
+      "tool_id": "crlf-injection-generic",
+      "severity": "low",
+      "confidence": "medium",
+      "template_id": "crlf-injection-generic",
+      "request_excerpt": "GET /%0D%0ASet-Cookie:crlfinjection=crlfinjection -> 200"
+    }
+  ]
+}

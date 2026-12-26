@@ -11,8 +11,10 @@
 //! (`{data: item}`), all inside one insert-in-scope.
 //!
 //! **No admin blanket** — fork-verbatim: the fork's `PermissionsService.createOne`
-//! adds only the entitlement check (out of this rung's scope, the
-//! `ResourceRestrictedError` custom-rules license gate) and then rides
+//! adds only the entitlement check (the `ResourceRestrictedError`
+//! custom-rules license gate — landed 2026-12-18 as the explicit
+//! `custom_permission_rules_enabled` config seam, see
+//! `entitlement_gate`) and then rides
 //! `super.createOne` (`ItemsService`), whose non-admin authorization is the
 //! **`processPayload` gate** (fork `permissions/modules/process-payload.ts`):
 //! `fetchPermissions('create', [table])` non-empty or
@@ -123,15 +125,48 @@ async fn handle(
     // for the batch path too (fork readMany catch).
     let read_back = !accountability.admin && !read_granted(state, table, &accountability).await?;
 
+    // Entitlement pre-check over the WHOLE batch before any insert, so a
+    // restricted member cannot leave earlier members stored (the fork's
+    // createMany transaction posture). `create_row` re-checks per row.
+    if table == "directus_permissions" && !state.config.custom_permission_rules_enabled {
+        let payloads: Vec<&Value> = match body.as_array() {
+            Some(payloads) => payloads.iter().collect(),
+            None => vec![body],
+        };
+        for payload in payloads {
+            if let Some(object) = payload.as_object()
+                && let Some(error) = entitlement_gate(false, object)
+            {
+                return Err(error);
+            }
+        }
+    }
+
     // Fork ItemsService.createOne gates through `validateAccess(action:
     // 'create', collection)` — the same `processAst` gate the items route
     // runs, against the system table itself.
     if let Some(payloads) = body.as_array() {
-        let mut keys = Vec::with_capacity(payloads.len());
-
-        for payload in payloads {
-            keys.push(create_row(state, &registry_schema, table, payload, &accountability).await?);
+        // Lane A batch cap: per-row create + read-back amplification.
+        if payloads.len() > crate::items::MAX_BATCH_KEYS {
+            return Err(DirectusError::InvalidPayload {
+                reason: format!(
+                    "Batch size {} exceeds the maximum of {} items per request",
+                    payloads.len(),
+                    crate::items::MAX_BATCH_KEYS
+                ),
+            });
         }
+        // Lane C race hunt: prepare (gate + validation) every row
+        // first, then insert the whole batch in ONE transaction with
+        // ONE schema invalidate. Previously each row committed and
+        // full-invalidated separately: a later failure left earlier
+        // rows stored, and N rows cost N full schema rebuilds.
+        let mut prepared = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            prepared
+                .push(prepare_row(state, &registry_schema, table, payload, &accountability).await?);
+        }
+        let keys = execute_prepared(state, table, prepared).await?;
 
         if read_back {
             return Ok(StatusCode::NO_CONTENT.into_response());
@@ -141,7 +176,12 @@ async fn handle(
         return Ok((StatusCode::OK, Json(serde_json::json!({ "data": rows }))).into_response());
     }
 
-    let key = create_row(state, &registry_schema, table, body, &accountability).await?;
+    let prepared = prepare_row(state, &registry_schema, table, body, &accountability).await?;
+    let key = execute_prepared(state, table, vec![prepared])
+        .await?
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null);
 
     if read_back {
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -182,20 +222,144 @@ async fn read_granted(
     })
 }
 
-/// One `ItemsService.createOne` against the table: pick-and-insert →
-/// read-back key.
-async fn create_row(
+/// One prepared insert: statement plus the key when already known
+/// (provided / generated uuid); otherwise the key is reported by
+/// the insert statement itself at execute time.
+struct PreparedRow {
+    statement: Sql,
+    known_key: Option<Value>,
+    primary: String,
+}
+
+/// Execute prepared inserts atomically (one transaction, writer
+/// gate, one schema invalidate) and return their keys in order.
+/// Auto-increment keys come from RETURNING / LAST_INSERT_ID inside
+/// the scope — never max(pk), which crosses concurrent creators.
+async fn execute_prepared(
+    state: &AppState,
+    table: &str,
+    prepared: Vec<PreparedRow>,
+) -> Result<Vec<Value>, DirectusError> {
+    let _writer_permit = crate::items::acquire_item_writer().await?;
+    let dialect = state.db.dialect();
+    let mut tx = state
+        .db
+        .begin_transaction()
+        .await
+        .map_err(translate_db_error)?;
+    let mut keys = Vec::with_capacity(prepared.len());
+    for row in prepared {
+        let PreparedRow {
+            mut statement,
+            known_key,
+            primary,
+        } = row;
+        let key = match known_key {
+            Some(key) => {
+                if let Err(error) = tx.execute(&statement).await {
+                    tx.rollback().await;
+                    return Err(translate_db_error(error));
+                }
+                key
+            }
+            None => match dialect {
+                directus_db::Dialect::Postgres
+                | directus_db::Dialect::CockroachDb
+                | directus_db::Dialect::Sqlite => {
+                    statement.text.push_str(" RETURNING ");
+                    statement.text.push_str(&dialect.quote_identifier(&primary));
+                    statement.text.push_str(" AS ");
+                    statement
+                        .text
+                        .push_str(&dialect.quote_identifier("__created_pk"));
+                    match tx.fetch_rows(&statement).await {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .next()
+                            .and_then(|row| row.get("__created_pk").cloned())
+                            .unwrap_or(Value::Null),
+                        Err(error) => {
+                            tx.rollback().await;
+                            return Err(translate_db_error(error));
+                        }
+                    }
+                }
+                directus_db::Dialect::MySql => {
+                    if let Err(error) = tx.execute(&statement).await {
+                        tx.rollback().await;
+                        return Err(translate_db_error(error));
+                    }
+                    match tx
+                        .fetch_rows(&Sql::raw("SELECT LAST_INSERT_ID() AS __created_pk"))
+                        .await
+                    {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .next()
+                            .and_then(|row| row.get("__created_pk").cloned())
+                            .unwrap_or(Value::Null),
+                        Err(error) => {
+                            tx.rollback().await;
+                            return Err(translate_db_error(error));
+                        }
+                    }
+                }
+                _ => {
+                    // mssql/oracle residual: in-scope max(pk) probe.
+                    if let Err(error) = tx.execute(&statement).await {
+                        tx.rollback().await;
+                        return Err(translate_db_error(error));
+                    }
+                    let mut probe = Sql::empty();
+                    probe.text.push_str("SELECT max(");
+                    probe.text.push_str(&dialect.quote_identifier(&primary));
+                    probe.text.push_str(") AS __created_pk FROM ");
+                    probe.text.push_str(&dialect.quote_identifier(table));
+                    match tx.fetch_rows(&probe).await {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .next()
+                            .and_then(|row| row.get("__created_pk").cloned())
+                            .unwrap_or(Value::Null),
+                        Err(error) => {
+                            tx.rollback().await;
+                            return Err(translate_db_error(error));
+                        }
+                    }
+                }
+            },
+        };
+        keys.push(key);
+    }
+    tx.commit().await.map_err(translate_db_error)?;
+    // Fork: cache clears + action events; the registry re-seals —
+    // once per request, not once per row.
+    state
+        .schema
+        .invalidate(&state.db)
+        .await
+        .map_err(translate_db_error)?;
+    Ok(keys)
+}
+
+/// One `ItemsService.createOne` against the table: gate + validation
+/// + statement preparation (execution rides [`execute_prepared`]).
+async fn prepare_row(
     state: &AppState,
     registry_schema: &RegistrySchema,
     table: &str,
     payload: &Value,
     accountability: &Accountability,
-) -> Result<Value, DirectusError> {
+) -> Result<PreparedRow, DirectusError> {
     // Fork createOne opens with `assertCollectionActive('create')` — active
     // fixture system tables ride 'active' by default (no directus_collections
     // meta row); the inactive branch errors out with the fork's reasons.
     let table_meta = match registry_schema.collection(table) {
-        Some(table_meta) if table_meta.status != "inactive" => table_meta,
+        Some(table_meta)
+            if !directus_permissions::gate::collection_status_is_inactive(&table_meta.status) =>
+        {
+            table_meta
+        }
         Some(_) => {
             // fork assertCollectionActive: the create miss renders the active
             // gate's forbidden shape.
@@ -218,6 +382,15 @@ async fn create_row(
             reason: "No data was provided".to_owned(),
         });
     };
+
+    // Entitlement gate (fork PermissionsService.createOne, BEFORE
+    // processPayload — captures row 87: plain + custom rule renders
+    // RESOURCE_RESTRICTED, not the collection-forbidden class).
+    if table == "directus_permissions"
+        && let Some(error) = entitlement_gate(state.config.custom_permission_rules_enabled, object)
+    {
+        return Err(error);
+    }
 
     // The fork's `processPayload` non-admin gate (process-payload.ts — the
     // create path's authorization): `fetchPolicies` → `fetchPermissions
@@ -279,10 +452,10 @@ async fn create_row(
     // live: admin `POST /policies {}` → 400 `Validation failed for field
     // "name". Value is required.`, replay row 13). The registry's
     // `field_order` pins the rule order (the fork's `Object.values`).
-    // NOTE the /permissions `{}` ordering residual: the fork's
-    // PermissionsService entitlement check fires BEFORE processPayload and
-    // renders the restricted-resource 403 for rule-less rows (no license
-    // gate in this rung — documented residual).
+    // NOTE the /permissions `{}` ordering: under the unlicensed posture
+    // the entitlement check above fires BEFORE this presence slice and
+    // renders the restricted-resource 403 (replay row 12); under the
+    // licensed posture this slice answers, as the batteries pin.
     for field_name in &table_meta.field_order {
         let Some(field) = table_meta.fields.get(field_name) else {
             continue;
@@ -295,7 +468,12 @@ async fn create_row(
                 .iter()
                 .any(|name| GENERATE_SPECIAL.contains(&name.as_str()));
 
-        if not_nullable && field.default_value.is_null() {
+        // G4 (2026-12-25): a uuid primary key is server-generated when
+        // absent (the generation below, oracle parity) — requiring it
+        // here made POST /policies without a client id 400 on schemas
+        // whose registry carries no GENERATE_SPECIAL marker for the pk.
+        let server_generated_pk = field_name == &table_meta.primary && field.r#type == "uuid";
+        if not_nullable && field.default_value.is_null() && !server_generated_pk {
             match object.get(field_name) {
                 None => {
                     return Err(DirectusError::FailedValidation(Box::new(
@@ -344,47 +522,18 @@ async fn create_row(
         registry_schema,
     )?;
 
-    state
-        .db
-        .execute_in_transaction(&[statement])
-        .await
-        .map_err(translate_db_error)?;
-
-    // Fork: cache clears + action events; the registry re-seals.
-    state
-        .schema
-        .invalidate(&state.db)
-        .await
-        .map_err(translate_db_error)?;
-
-    // The read-back key: provided, generated, or the fork's max(pk) fetch.
-    if let Some(pk) = generated_pk {
-        return Ok(Value::String(pk));
-    }
-
-    if provided_pk {
-        return Ok(object.get(&primary).cloned().unwrap_or(Value::Null));
-    }
-
-    let mut max_select = Sql::empty();
-    max_select.text.push_str("SELECT max(");
-    max_select
-        .text
-        .push_str(&dialect.quote_identifier(&primary));
-    max_select.text.push_str(") AS key FROM ");
-    max_select.text.push_str(&dialect.quote_identifier(table));
-
-    let rows = state
-        .db
-        .fetch_rows(&max_select)
-        .await
-        .map_err(translate_db_error)?;
-
-    Ok(rows
-        .into_iter()
-        .next()
-        .and_then(|row| row.get("key").cloned())
-        .unwrap_or(Value::Null))
+    let known_key = if let Some(pk) = generated_pk {
+        Some(Value::String(pk))
+    } else if provided_pk {
+        Some(object.get(&primary).cloned().unwrap_or(Value::Null))
+    } else {
+        None
+    };
+    Ok(PreparedRow {
+        statement,
+        known_key,
+        primary,
+    })
 }
 
 /// The fork's `validateAccess` (validate-access.ts): the collection-exists
@@ -465,6 +614,17 @@ async fn read_rows(state: &AppState, table: &str, keys: &[Value]) -> Vec<Value> 
         }
 
         select.text.push('?');
+        // Uuid pks: TEXT binds need the cast on postgres (G4 read-back
+        // otherwise errors and renders data:null).
+        if table_meta
+            .fields
+            .get(primary)
+            .is_some_and(|field| field.r#type == "uuid")
+        {
+            select
+                .text
+                .push_str(&directus_db::cast_suffix(dialect, "uuid"));
+        }
     }
 
     select.text.push(')');
@@ -563,4 +723,89 @@ fn shape_row(
     }
 
     shaped
+}
+
+/// The fork's `custom_permission_rules_enabled` entitlement gate
+/// (PermissionsService.createOne), as an explicit config seam.
+///
+/// Recorded fork triggers (goldens/grc apply-path captures + fork replay):
+/// non-null `permissions` (replay rows 48/49, captures row 87),
+/// `fields != '*'` (captures row 39), and fields absent / empty body
+/// (replay row 12). `validation`/`presets` triggers are register prose
+/// only — unrecorded — and are gated fail-closed here (a non-null rule
+/// container is a custom rule), labelled unrecorded in the register.
+/// Returns `None` when licensed, or when the row is the unrestricted
+/// shape (`fields: '*'`, no rule containers).
+pub(crate) fn entitlement_gate(
+    custom_permission_rules_enabled: bool,
+    object: &Map<String, Value>,
+) -> Option<DirectusError> {
+    if custom_permission_rules_enabled {
+        return None;
+    }
+    let rule_container = |name: &str| matches!(object.get(name), Some(value) if !value.is_null());
+    let fields_unrestricted = match object.get("fields") {
+        Some(Value::String(fields)) => fields == "*",
+        Some(Value::Array(fields)) => fields.len() == 1 && fields[0].as_str() == Some("*"),
+        _ => false,
+    };
+    if fields_unrestricted
+        && !rule_container("permissions")
+        && !rule_container("validation")
+        && !rule_container("presets")
+    {
+        return None;
+    }
+    Some(DirectusError::ResourceRestricted {
+        category: "custom_permission_rules_enabled".into(),
+    })
+}
+
+#[cfg(test)]
+mod entitlement_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn gate(enabled: bool, payload: Value) -> Option<DirectusError> {
+        entitlement_gate(enabled, payload.as_object().expect("object"))
+    }
+
+    #[test]
+    fn licensed_posture_never_gates() {
+        assert!(gate(true, json!({"fields": "name", "permissions": {"a": 1}})).is_none());
+        assert!(gate(true, json!({})).is_none());
+    }
+
+    #[test]
+    fn unlicensed_recorded_triggers_render_restricted() {
+        for payload in [
+            json!({"fields": "*", "permissions": {"name": {"_eq": "x"}}}),
+            json!({"fields": "name", "permissions": Value::Null}),
+            json!({}),
+            json!({"fields": Value::Null, "permissions": Value::Null}),
+        ] {
+            let error = gate(false, payload).expect("restricted");
+            assert_eq!(error.code(), "RESOURCE_RESTRICTED");
+            assert_eq!(error.status(), 403);
+            assert_eq!(
+                error.message(),
+                "custom_permission_rules_enabled is a restricted resource."
+            );
+        }
+    }
+
+    #[test]
+    fn unlicensed_unrestricted_shape_passes() {
+        assert!(
+            gate(
+                false,
+                json!({"fields": "*", "permissions": Value::Null, "validation": Value::Null})
+            )
+            .is_none()
+        );
+        assert!(gate(false, json!({"fields": ["*"]})).is_none());
+        // Unrecorded prose triggers, gated fail-closed:
+        assert!(gate(false, json!({"fields": "*", "validation": {"a": 1}})).is_some());
+        assert!(gate(false, json!({"fields": "*", "presets": {"a": 1}})).is_some());
+    }
 }

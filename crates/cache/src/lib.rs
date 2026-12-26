@@ -26,9 +26,14 @@
 //! *generation rebind*: stale entries become invisible without a full tier
 //! flush on hot paths.
 //!
-//! What exists today: [`Generation`] (monotonic token), [`CacheKey`] (the
-//! normalized request key), and [`TierHealth`] for tier bookkeeping. The tier
-//! trait itself lands with M2 when `daf-six` is wired behind it.
+//! Landed M2 slice (2026-12-18): [`SealedTier`] is a real bounded in-process
+//! tier honouring the sealed-generation protocol (stale ⇒ miss + evict +
+//! count, never serve), and [`CacheKey::normalized`] builds principal-scoped
+//! canonical keys. Closure: the six `daf-six`-backed physical tiers are NOT
+//! wired (dependency not taken; docs/PLATFORM_INTEGRATION.md) — `SealedTier`
+//! is the protocol-conforming local tier those adapters must match, not a
+//! claim that daf-six is integrated. Adopt-vs-build: no new dependency was
+//! added for a bounded map; adopting daf-six remains the M2 remainder.
 
 /// Monotonic generation counter guarding cache freshness.
 ///
@@ -77,6 +82,54 @@ impl CacheKey {
     pub fn as_raw(&self) -> &str {
         &self.0
     }
+
+    /// Canonical principal-scoped key (M2). The principal segment is
+    /// mandatory — an empty principal is the explicit `anonymous` segment,
+    /// never a wildcard — so a response computed for one principal can
+    /// never be served to another (cache-poisoning / privilege boundary).
+    /// Segments are length-prefixed, so separator bytes inside a segment
+    /// cannot forge a collision with a different segmentation. Query pairs
+    /// are sorted, so parameter order does not fragment the cache.
+    pub fn normalized(
+        principal: &str,
+        method: &str,
+        path: &str,
+        query: &[(impl AsRef<str>, impl AsRef<str>)],
+    ) -> Self {
+        fn segment(out: &mut String, value: &str) {
+            out.push_str(&value.len().to_string());
+            out.push(':');
+            out.push_str(value);
+            out.push(';');
+        }
+        let mut pairs: Vec<(&str, &str)> = query
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        pairs.sort_unstable();
+        // DOS-B-09 (threat hunt 2026-12-25): principal kind is its
+        // own segment — substituting the literal "anonymous" for an
+        // empty principal made `normalized("", ..)` collide with
+        // `normalized("anonymous", ..)`, a cross-principal key
+        // collision waiting for a principal actually named that.
+        let mut key = String::from("v2;");
+        segment(
+            &mut key,
+            if principal.is_empty() {
+                "anon"
+            } else {
+                "principal"
+            },
+        );
+        segment(&mut key, principal);
+        segment(&mut key, &method.to_ascii_uppercase());
+        segment(&mut key, path);
+        for (name, value) in pairs {
+            segment(&mut key, name);
+            segment(&mut key, value);
+        }
+        Self(key)
+    }
 }
 
 /// Bookkeeping a tier keeps about itself; feeds the governor's tier promotion
@@ -108,6 +161,151 @@ impl TierHealth {
     pub fn record_stale_hit(&mut self) {
         self.sealed = false;
         self.stale_generation_hits += 1;
+    }
+}
+
+/// Counters a sealed tier reports to the governor (M2 promotion/demotion
+/// signals and loud-degradation evidence). Monotonic for the tier's life.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Fresh-generation hits served.
+    pub hits: u64,
+    /// Absent-key misses.
+    pub misses: u64,
+    /// Stale-generation entries refused (evicted, never served).
+    pub stale_refused: u64,
+    /// Entries evicted to honour the capacity bound.
+    pub evictions: u64,
+    /// Entries stored.
+    pub puts: u64,
+}
+
+struct Entry<V> {
+    generation: u64,
+    value: V,
+    seq: u64,
+}
+
+struct TierInner<V> {
+    entries: std::collections::HashMap<CacheKey, Entry<V>>,
+    stats: CacheStats,
+    next_seq: u64,
+}
+
+/// A bounded sealed cache tier (M2 local tier).
+///
+/// Every entry is sealed under the generation it was computed in. A read
+/// under any other generation is a miss: the stale entry is evicted and
+/// counted (`stale_refused`), never served — schema/permission changes bump
+/// [`Generation`] and thereby make every prior entry invisible without a
+/// flush. Capacity is a hard bound (oldest-inserted evicted first);
+/// capacity `0` disables storage entirely (fail-closed: always miss).
+/// A poisoned lock degrades to miss / refused put, never to serving.
+pub struct SealedTier<V> {
+    capacity: usize,
+    inner: std::sync::Mutex<TierInner<V>>,
+}
+
+impl<V: Clone> SealedTier<V> {
+    /// A tier holding at most `capacity` entries.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            inner: std::sync::Mutex::new(TierInner {
+                entries: std::collections::HashMap::new(),
+                stats: CacheStats::default(),
+                next_seq: 0,
+            }),
+        }
+    }
+
+    /// Read `key` as of `generation`; stale entries are refused + evicted.
+    pub fn get(&self, key: &CacheKey, generation: u64) -> Option<V> {
+        let mut inner = self.inner.lock().ok()?;
+        let fresh = match inner.entries.get(key) {
+            Some(entry) if entry.generation == generation => Some(entry.value.clone()),
+            _ => None,
+        };
+        match fresh {
+            Some(value) => {
+                inner.stats.hits += 1;
+                Some(value)
+            }
+            None if inner.entries.contains_key(key) => {
+                inner.entries.remove(key);
+                inner.stats.stale_refused += 1;
+                None
+            }
+            None => {
+                inner.stats.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// Store `value` sealed under `generation`. Returns `false` when the
+    /// tier is disabled (capacity 0) or its lock is poisoned.
+    pub fn put(&self, key: CacheKey, generation: u64, value: V) -> bool {
+        if self.capacity == 0 {
+            return false;
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if !inner.entries.contains_key(&key) && inner.entries.len() >= self.capacity {
+            // DOS-B-09: batch eviction (oldest eighth, one pass) —
+            // the per-put O(capacity) oldest-scan was a CPU amplifier
+            // once the tier filled, the class already fixed in the
+            // mcp rate limiter.
+            let evict = (self.capacity / 8).max(1);
+            let mut seqs: Vec<u64> = inner.entries.values().map(|entry| entry.seq).collect();
+            seqs.sort_unstable();
+            let cutoff = seqs.get(evict - 1).copied().unwrap_or(u64::MAX);
+            let before = inner.entries.len();
+            inner.entries.retain(|_, entry| entry.seq > cutoff);
+            inner.stats.evictions += (before - inner.entries.len()) as u64;
+        }
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        inner.entries.insert(
+            key,
+            Entry {
+                generation,
+                value,
+                seq,
+            },
+        );
+        inner.stats.puts += 1;
+        true
+    }
+
+    /// Drop every entry (explicit invalidation; generation rebind is the
+    /// normal path and needs no flush).
+    pub fn clear(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.clear();
+        }
+    }
+
+    /// Live entry count (including not-yet-refused stale entries).
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|inner| inner.entries.len())
+            .unwrap_or(0)
+    }
+
+    /// Whether the tier holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Counter snapshot for the governor.
+    pub fn stats(&self) -> CacheStats {
+        self.inner
+            .lock()
+            .map(|inner| inner.stats)
+            .unwrap_or_default()
     }
 }
 
@@ -143,5 +341,63 @@ mod tests {
     fn cache_keys_are_transparent_identifiers() {
         let key = CacheKey::raw("/items/articles?fields=id&user=abc");
         assert_eq!(key.as_raw(), "/items/articles?fields=id&user=abc");
+    }
+
+    #[test]
+    fn sealed_tier_never_serves_a_stale_generation() {
+        let generation = Generation::initial();
+        let tier = SealedTier::new(4);
+        let key = CacheKey::normalized("user-a", "GET", "/items/x", &[] as &[(&str, &str)]);
+        assert!(tier.put(key.clone(), generation.current(), "v1"));
+        assert_eq!(tier.get(&key, generation.current()), Some("v1"));
+        // Schema/permission change bumps the generation: the sealed entry
+        // becomes invisible, is evicted, and the refusal is counted.
+        let fresh = generation.bump();
+        assert_eq!(tier.get(&key, fresh), None);
+        assert_eq!(tier.stats().stale_refused, 1);
+        assert!(tier.is_empty(), "stale entry evicted, not left to re-serve");
+        assert_eq!(tier.get(&key, fresh), None);
+        assert_eq!(tier.stats().misses, 1);
+    }
+
+    #[test]
+    fn normalized_keys_isolate_principals_and_canonicalise_query_order() {
+        let a = CacheKey::normalized("user-a", "get", "/items/x", &[("b", "2"), ("a", "1")]);
+        let a_reordered =
+            CacheKey::normalized("user-a", "GET", "/items/x", &[("a", "1"), ("b", "2")]);
+        let b = CacheKey::normalized("user-b", "GET", "/items/x", &[("a", "1"), ("b", "2")]);
+        let anon = CacheKey::normalized("", "GET", "/items/x", &[("a", "1"), ("b", "2")]);
+        assert_eq!(a, a_reordered);
+        assert_ne!(a, b, "principal is part of the key (privilege boundary)");
+        assert_ne!(a, anon);
+        assert_ne!(b, anon);
+        // Length-prefixing: separator bytes cannot forge a segmentation.
+        let forged =
+            CacheKey::normalized("user-a;3:GET", "GET", "/items/x", &[] as &[(&str, &str)]);
+        let plain = CacheKey::normalized("user-a", "GET", "/items/x", &[] as &[(&str, &str)]);
+        assert_ne!(forged, plain);
+    }
+
+    #[test]
+    fn sealed_tier_capacity_is_a_hard_bound_and_zero_disables() {
+        let tier = SealedTier::new(2);
+        for name in ["one", "two", "three"] {
+            assert!(tier.put(CacheKey::raw(name), 1, name));
+        }
+        assert_eq!(tier.len(), 2);
+        assert_eq!(tier.stats().evictions, 1);
+        assert_eq!(tier.get(&CacheKey::raw("one"), 1), None, "oldest evicted");
+        assert_eq!(tier.get(&CacheKey::raw("three"), 1), Some("three"));
+
+        // DOS-B-09: empty principal never collides with a principal
+        // literally named "anonymous".
+        assert_ne!(
+            CacheKey::normalized("", "GET", "/items/x", &[] as &[(&str, &str)]),
+            CacheKey::normalized("anonymous", "GET", "/items/x", &[] as &[(&str, &str)])
+        );
+
+        let disabled = SealedTier::<&str>::new(0);
+        assert!(!disabled.put(CacheKey::raw("x"), 1, "x"));
+        assert_eq!(disabled.get(&CacheKey::raw("x"), 1), None);
     }
 }

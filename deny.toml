@@ -29,6 +29,32 @@ allow = [
 [advisories]
 version = 2
 yanked = "warn"
+# Documented closures, not blanket silences — each entry names why the
+# advisory is unreachable/inert here and the condition that removes it.
+# Full analysis: docs/ADVERSARIAL-DOGFOOD-2026-12-18.md (worker E).
+ignore = [
+    # lru 0.16.4 via dioxus-server 0.7.10 (console, default-on). The sole
+    # LruCache is dioxus-server's ISRG InMemoryCache<String, _>, built only
+    # when ServeConfig.incremental is Some; crates/web uses
+    # ServeConfig::new() (incremental: None), so pop() is never driven, and
+    # String keys cannot panic on Drop (the advisory precondition) in any
+    # case. Fixed lru >=0.18.2 is outside dioxus-server's lru="0.16.0"
+    # requirement; dioxus 0.7.11 is CLI-only and 0.8 is alpha/deferred.
+    # REMOVE when: dioxus pin moves to a release requiring lru >=0.18.2,
+    # or ISRG is enabled (guardrail test in crates/web/src/router.rs).
+    { id = "RUSTSEC-2026-0253", reason = "unreachable: ISRG disabled via ServeConfig::new(), String keys cannot panic on Drop; fixed lru >=0.18.2 incompatible with dioxus-server 0.7.10 lru=0.16.0 requirement" },
+    # chrono 0.4.46 via dioxus-server 0.7.10, used only inside its ISRG
+    # modules (freshness/fs/memory cache) — same disabled path as above;
+    # no direct chrono use in this workspace. Unmaintained, no fixed
+    # upgrade. REMOVE when: dioxus pin moves off dioxus-server 0.7.10.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained transitive via dioxus-server 0.7.10 ISRG only (disabled); no direct use, no fixed upgrade available" },
+    # paste 1.0.15 via v8 -> deno_core (ext-host `host` feature,
+    # default-off, not mounted in the api binary). Proc-macro: build-time
+    # only, never in the shipped binary's runtime. Unmaintained, no fixed
+    # upgrade (pastey is the fork upstream v8 must adopt).
+    # REMOVE when: deno_core/v8 pin moves to a pastey-based release.
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained proc-macro via v8/deno_core behind default-off ext-host host feature; build-time only, no fixed upgrade available" },
+]
 
 [bans]
 # Tighten to "deny" at the M1 cut once the dependency tree stabilizes.

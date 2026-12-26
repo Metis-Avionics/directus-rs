@@ -26,7 +26,7 @@ pub use ddl::{
     create_table_sql, get_simple_hash, index_name, quote_ddl_identifier, quote_ddl_literal,
     sqlite_rebuild_foreign_key_statements,
 };
-pub use engine::{Db, DbError, RowMap, Transaction};
+pub use engine::{Db, DbError, RowMap, SQLITE_POOL_MAX_CONNECTIONS, Transaction};
 pub use fragment::{Sql, cast_suffix};
 pub use helpers::{
     Capabilities, INVALID_JSON_PATH_REASON, JsonHelperError, JsonOptions, JsonReturnType,
@@ -192,6 +192,79 @@ mod engine_tests {
             .await
             .expect("count");
         assert_eq!(rows[0]["n"], json!(0));
+    }
+
+    /// Round-six state-growth regression: the sqlite pool stays at 4.
+    /// Every DDL bumps the schema cookie and each pooled connection
+    /// re-parses the whole schema on next use (~200 ms at ~6,000
+    /// tables measured), so pool size multiplies reparse work per
+    /// collection create; 10 was the pre-fix posture that starved
+    /// readers in the mixed arm at thousands of collections.
+    #[test]
+    fn sqlite_pool_is_capped_at_four_for_schema_reparse() {
+        assert_eq!(SQLITE_POOL_MAX_CONNECTIONS, 4);
+    }
+
+    /// Round-six state-growth regression: a read scope pins one
+    /// connection and one snapshot WITHOUT taking the writer lock —
+    /// a concurrent write scope commits while the read scope is open,
+    /// and the read scope still sees its original snapshot (the
+    /// registry refresh relies on both: no writer blocking, slices
+    /// consistent with each other).
+    #[tokio::test]
+    async fn read_scope_pins_snapshot_without_blocking_writers() {
+        // File-backed (WAL) like production: an in-memory shared-cache
+        // database table-locks the writer behind the reader, which is
+        // not the posture this scope runs under.
+        let path = std::env::temp_dir().join(format!(
+            "directus-read-scope-test-{}.db",
+            std::process::id()
+        ));
+        let db = Db::connect(
+            Dialect::Sqlite,
+            &format!("sqlite:{}?mode=rwc", path.display()),
+        )
+        .await
+        .expect("sqlite pool");
+        db.execute_in_transaction(&[
+            Sql::raw("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"),
+            Sql::raw("INSERT INTO t (name) VALUES ('before')"),
+        ])
+        .await
+        .expect("seed");
+
+        let mut scope = db.begin_read_scope().await.expect("read scope");
+        let rows = scope
+            .fetch_rows(&Sql::raw("SELECT count(*) AS n FROM t"))
+            .await
+            .expect("scope read");
+        assert_eq!(rows[0]["n"], json!(1));
+
+        // Writer commits while the read scope is open (deferred BEGIN,
+        // no RESERVED lock held by the reader).
+        let mut tx = db.begin_transaction().await.expect("write scope");
+        tx.execute(&Sql::raw("INSERT INTO t (name) VALUES ('after')"))
+            .await
+            .expect("insert");
+        tx.commit().await.expect("commit");
+
+        // The pinned snapshot does not move under the reader.
+        let rows = scope
+            .fetch_rows(&Sql::raw("SELECT count(*) AS n FROM t"))
+            .await
+            .expect("scope re-read");
+        assert_eq!(rows[0]["n"], json!(1));
+        scope.rollback().await;
+
+        let rows = db
+            .fetch_rows(&Sql::raw("SELECT count(*) AS n FROM t"))
+            .await
+            .expect("pool read");
+        assert_eq!(rows[0]["n"], json!(2));
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }
 

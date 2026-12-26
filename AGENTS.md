@@ -136,7 +136,8 @@ scripts' exact invocations.
 * **ZAP strict gate**: the weekly full scan fails on NEW high-risk alerts vs
   the committed baseline `.zap/baseline-full.json` — extend that file by
   reviewed PR only, never delete silently. Auth decision record:
-  `.zap/README.md` (no login route yet → known fixture token minted per boot).
+  `.zap/README.md` (real loopback login per boot, per-boot credentials;
+  fixture token retired 2026-12-18).
 * **Pins are data**: nuclei engine sha256, nuclei-templates commit, ZAP image
   digest, sqlmap version — pinned in security.yml + living.toml `[scanning]`
   and updated in ONE commit (cadence notes in docs/SECURITY_SCANNING.md §6).

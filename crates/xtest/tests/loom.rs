@@ -5,8 +5,9 @@
 //! shared structure is a `std::sync::Mutex`/channel, which loom cannot model
 //! (its primitives are its own `loom::sync::*`). A test claiming an exhaustive
 //! scheduling proof over std primitives would be claiming coverage it cannot
-//! deliver — so the ci gate is COMPILE-ONLY (`cargo xtask ci` step 5) and the
-//! full model run needs `--loom` explicitly (`cargo xtask ci --loom`).
+//! deliver — the model below is scoped to the merge register. Since
+//! 2026-12-19 the ci gate EXECUTES it (xtask slot 6 `loom`); before that it
+//! was compile-only in `cargo xtask ci` and ran only behind `--loom`/CI.
 //!
 //! What CAN be modeled is the shadow report's one genuine concurrency claim
 //! (docs/CONFORMANCE.md §3): per-route results are produced by independent

@@ -372,7 +372,7 @@ fn lower_statement(
     )?;
 
     if let Some(search) = &query.search {
-        render_search_group(&mut statement, COLLECTION, meta, search)?;
+        render_search_group(&mut statement, COLLECTION, meta, search, None)?;
     }
 
     if let Some(sort_entries) = &query.sort {
@@ -638,6 +638,7 @@ fn accountability(user: &str, role: &str, admin: bool) -> Accountability {
         app: true,
         ip: "127.0.0.1".to_owned(),
         session: None,
+        share: None,
     }
 }
 

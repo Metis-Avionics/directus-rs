@@ -6,7 +6,7 @@
  "target_ref": "http://127.0.0.1:8074",
  "scan_meta": {
   "contributing_files": "apply-path-captures.json, apply-path-fork-replay.json, apply-path-vitest-oracle.json",
-  "provenance": "GRC-2 apply-path control wave — the write-path (schema-apply POSTs) control battery (crates/api/tests/grc2_apply_path.rs) with the live fork replay on the private :8074 boot (the fork_reference recipe of apply-path-captures.json; fork head 4302fe6eafc81c15edf74f57789a123af2f1d085) and the fork's own vitest envelope specs. Every defect row carries the captured/live byte evidence in request_excerpt. 10 rows: 7 fixed in-wave, 3 documented residuals.",
+  "provenance": "GRC-2 apply-path control wave — the write-path (schema-apply POSTs) control battery (crates/api/tests/grc2_apply_path.rs) with the live fork replay on the private :8074 boot (the fork_reference recipe of apply-path-captures.json; fork head 4302fe6eafc81c15edf74f57789a123af2f1d085) and the fork's own vitest envelope specs. Every defect row carries the captured/live byte evidence in request_excerpt. 10 rows: 7 fixed in-wave, 3 documented residuals. 2026-12-18 sharpening: each residual reproduced hermetically and pinned by a named battery test; the body positioned-text residual narrowed (two recorded families byte-mapped); privilege candidate paired capture recorded in privilege-candidate-paired-capture.json. Counts unchanged: 10 rows, 7 fixed, 3 residuals. Closure: fork checkout /home/mint/directus absent in this environment — no live oracle contacted. 2026-12-18 lane D: entitlement seam landed (custom_permission_rules_enabled config; unlicensed posture renders recorded RESOURCE_RESTRICTED bytes, batch pre-check, fail-closed validation/presets triggers unrecorded) — row narrowed, still residual (no licence-verification substrate). Counts unchanged: 10 rows, 7 fixed, 3 residuals.",
   "contract": ".scanning/findings-schema.json",
   "battery": "cargo test -p directus_api --test grc2_apply_path (10/10 + contract machine-check green, 2026-12-16)"
  },
@@ -100,8 +100,8 @@
    "confidence": "high",
    "cwe_id": "CWE-862",
    "attack_ids": [],
-   "request_excerpt": "POST /permissions row with non-null permissions/validation/presets or fields != '*' → fork 403 `custom_permission_rules_enabled is a restricted resource.` code RESOURCE_RESTRICTED (captures rows 39/87, live rows 12/48); the rung (no entitlement substrate) answers the gate classes it owns",
-   "remediation_ref": "RESIDUAL ACCEPTED (product decision, documented): no licence/entitlement lane exists in this rung; the byte-faithful fork rows are pinned in apply-path-fork-replay.json (12/48) and the control map's residual register (the findings row keeps the live byte for the milestone that lands the entitlement seam). The ResourceRestrictedError class exists in the taxonomy for the rungs that render it."
+   "request_excerpt": "POST /permissions triggers recorded live: non-null permissions (replay rows 48/49, captures row 87), fields != '*' (captures row 39), empty body/fields absent (replay row 12) → fork 403 `custom_permission_rules_enabled is a restricted resource.` code RESOURCE_RESTRICTED, entitlement firing BEFORE processPayload (plain persona, captures row 87); validation/presets triggers are prose-only, unrecorded. Current port (hermetic, 2026-12-18): admin custom-rule and narrowed-fields rows answer 200 and store; admin empty body answers 400 FAILED_VALIDATION (policy required); plain custom-rule answers 403 FORBIDDEN collection-forbidden (same status, different class)",
+   "remediation_ref": "RESIDUAL NARROWED 2026-12-18 (lane D): entitlement seam landed — ApiConfig.custom_permission_rules_enabled (from_env fail-closed unlicensed default; fixtures licensed staging posture). Unlicensed posture renders the recorded fork bytes before processPayload for non-null permissions / fields != '*' / fields absent (admin + plain), batch pre-checked so no partial store; pinned by entitlement_unlicensed_renders_fork_restricted_bytes + entitlement unit tests; licensed posture pinned by residual_entitlement_gate_divergence_pinned. Still residual: no licence-verification substrate (posture is explicit config, not a verified licence) and validation/presets trigger bytes unrecorded (gated fail-closed). Counts unchanged."
   },
   {
    "id": "grc2-process-payload-filter-rules-residual",
@@ -111,19 +111,19 @@
    "confidence": "high",
    "cwe_id": "CWE-20",
    "attack_ids": [],
-   "request_excerpt": "POST /policies with a field-rule payload → fork `Validation failed for field … <filter message>` (FailedValidationError family, fork process-payload.ts:66-113's validatePayload slice); the rung renders the presence slice only (missing/NULL required columns)",
-   "remediation_ref": "RESIDUAL DOCUMENTED: the filter-rule/presets slice (parseFilter + fetchDynamicVariableData + validatePayload) is its own wave-sized port; the CO-I presence bytes are the landed, live-verified subset. The scope decision rides the CONTRACT-apply-path residuals register."
+   "request_excerpt": "Hermetic reproduction 2026-12-18: permission row seeded by direct SQL {policy:plain, collection:grc2_authors, action:create, fields:*, validation:{name:{_eq:ada}}} then POST /items/grc2_authors {name:eve} as plain → current port 200, row stored (filter never evaluated; items create gate checks fields only, crates/api/src/items.rs handle_create_one). Fork validatePayload slice (process-payload.ts:66-113) renders the FailedValidation filter family — its exact bytes are NOT recorded in any golden, so the fix is not oracle-settled here. Presets are absent one level deeper: PermissionRow (crates/permissions/src/policy.rs) has no presets field and the battery fixture directus_permissions DDL has no presets column",
+   "remediation_ref": "RESIDUAL DOCUMENTED — still open 2026-12-18, pinned by residual_process_payload_validation_filter_not_applied_pinned. To settle: capture fork bytes for validation-filter failures (operators, _and/_or nesting, dynamic variables) and presets application against a live fork, then port parseFilter + fetchDynamicVariableData + validatePayload and add presets to PermissionRow + fixture DDL. The CO-I presence slice remains the landed, live-verified subset."
   },
   {
    "id": "grc2-body-positioned-text-mapping-residual",
-   "title": "serde/V8 positioned parse-error texts differ inside the same envelope/class/status (documented residual)",
+   "title": "serde/V8 positioned parse-error texts differ for unrecorded families inside the same envelope/class/status (narrowed residual)",
    "tool_id": "grc2-residual",
    "severity": "info",
    "confidence": "high",
    "cwe_id": "CWE-754",
    "attack_ids": [],
-   "request_excerpt": "POST /collections body `{\"a\" 1` → fork `Expected ':' after property name in JSON at position 5 (line 1 column 6).` (live row 9); the rung renders serde's positioned text `expected ':' at line 1 column 6` inside the same 400 INVALID_PAYLOAD envelope",
-   "remediation_ref": "RESIDUAL DOCUMENTED (body.rs + CONTRACT): the live-verified families (strict fabrications, EOF, whitespace, positioned class) are byte-exact; V8's positioned TEXT mapping is the next body-adapter slice. The control surface (envelope, class, status, position shape) is pinned in CO-H."
+   "request_excerpt": "Recorded families now byte-exact (2026-12-18): POST /collections body `{\"a\" 1` → `Expected ':' after property name in JSON at position 5 (line 1 column 6).` (replay row 9) and `[1,2` → `Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5).` — both mapped in crates/api/src/body.rs v8_positioned_text and pinned in CO-H + body unit tests. Unrecorded families still render serde text in the same 400 INVALID_PAYLOAD envelope, e.g. `{\"a\":1` → `EOF while parsing an object at line 1 column 6` (pinned by unrecorded_positional_families_keep_serde_text)",
+   "remediation_ref": "RESIDUAL NARROWED, still open: the two live-recorded positioned families (expected-colon, array-element incl. list-EOF) are byte-mapped; object-EOF, expected-comma-or-brace, trailing-character, string-escape/control and number families have no recorded fork bytes and keep serde text rather than guessed V8 wording. To close: capture those families against a live fork (checkout absent in this environment) and extend v8_positioned_text per recorded family."
   }
  ]
 }

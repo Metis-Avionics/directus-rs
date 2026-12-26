@@ -79,8 +79,11 @@ pub struct Accountability {
     pub app: bool,
     /// The request ip the fork's accountability carries.
     pub ip: String,
-    /// Share session id when the request rides a public share.
+    /// Session token when the request rides a session JWT.
     pub session: Option<String>,
+    /// Share id when the request rides a public share link. Share
+    /// accountability is never admin/app (fork share posture).
+    pub share: Option<String>,
 }
 
 impl Accountability {
@@ -94,6 +97,7 @@ impl Accountability {
             app: false,
             ip: ip.to_owned(),
             session: None,
+            share: None,
         }
     }
 
@@ -108,19 +112,31 @@ impl Accountability {
             app: false,
             ip: ip.to_owned(),
             session: None,
+            share: None,
         }
     }
 
     /// Full accountability from a verified identity (crates/auth mapping).
+    // Identity fields are the verified-token record verbatim; a
+    // parameter struct would just rename the same eight fields.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_identity(
         user: Option<String>,
         role: Option<String>,
         roles: Vec<String>,
         admin: bool,
         app: bool,
-        share_session: Option<String>,
+        session: Option<String>,
+        share: Option<String>,
         ip: &str,
     ) -> Self {
+        // Share sessions never carry admin/app, whatever the share
+        // role's policies say (fork: app_access/admin_access false).
+        let (admin, app) = if share.is_some() {
+            (false, false)
+        } else {
+            (admin, app)
+        };
         Self {
             user,
             role,
@@ -128,7 +144,8 @@ impl Accountability {
             admin,
             app,
             ip: ip.to_owned(),
-            session: share_session,
+            session,
+            share,
         }
     }
 

@@ -21,6 +21,10 @@ directus-db = { workspace = true }
 directus-permissions = { workspace = true }
 directus-query = { workspace = true }
 directus-schema = { workspace = true }
+# Extensions/flows slice: the flows engine library, bound behind an
+# operation allowlist in extensions_studio.rs (exec never dispatched).
+directus-flows = { workspace = true }
+async-trait = { workspace = true }
 directus-web = { workspace = true, optional = true }
 directus-mcp = { workspace = true, optional = true }
 axum = { workspace = true }
@@ -30,6 +34,19 @@ tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
+image = { workspace = true }
+# Bounded serve loop (lane A): hyper/hyper-util/tower already pinned
+# in the workspace table (bench transport); feature-unified here for
+# the server side (header-read timeout, connection cap).
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server-auto", "service"] }
+tower = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+base64 = { workspace = true }
+num-bigint = { workspace = true }
+sha2 = { workspace = true }
+sha1 = { workspace = true }
 
 [features]
 # Heavier integration tests (shadow selftest drives the router in-process).
@@ -61,7 +78,7 @@ oracle = ["directus-schema/oracle"]
 workspace = true
 
 [dev-dependencies]
-tower = { workspace = true }
+tokio-tungstenite = { workspace = true }
 # Bench battery (perf wave): e2e + rss_capture harness targets. Raw hyper
 # client (the measurement transport), the xtest loadgen (bounded-concurrency
 # driver + boundary-pattern percentiles), and tokio time for pacing.

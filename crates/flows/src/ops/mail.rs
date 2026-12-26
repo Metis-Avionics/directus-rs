@@ -376,6 +376,16 @@ impl EmailRateLimiter {
     /// # Errors
     /// [`RateConsumption`] when the bucket is exhausted.
     pub fn consume(&self, key: &str) -> Result<(), RateConsumption> {
+        // Fail-closed zero policy (2026-12-19 sweep): duration=0 made the
+        // refill division infinite, instantly refilling every bucket —
+        // a limiter bypass. Zero points/duration reject everything.
+        if self.points == 0 || self.duration == 0 {
+            return Err(RateConsumption {
+                points: self.points(),
+                duration: self.duration(),
+                message: self.message.clone(),
+            });
+        }
         let rejection = RateConsumption {
             points: self.points(),
             duration: self.duration(),
@@ -386,6 +396,21 @@ impl EmailRateLimiter {
             .buckets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // DOS-B-08 (threat hunt 2026-12-25): bucket map hard cap —
+        // deleted flows' buckets previously leaked for process life.
+        // At the cap the oldest-refilled eighth is evicted in one
+        // pass; an evicted flow re-seeds full, bounded memory wins.
+        const MAX_TRACKED_FLOWS: usize = 65_536;
+        if !buckets.contains_key(key) && buckets.len() >= MAX_TRACKED_FLOWS {
+            let evict = (MAX_TRACKED_FLOWS / 8).max(1);
+            let mut refills: Vec<u64> = buckets
+                .values()
+                .map(|bucket| bucket.last_refill_ms)
+                .collect();
+            refills.sort_unstable();
+            let cutoff = refills.get(evict - 1).copied().unwrap_or(u64::MAX);
+            buckets.retain(|_, bucket| bucket.last_refill_ms > cutoff);
+        }
         let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
             tokens: f64::from(self.points),
             last_refill_ms: now_ms,
@@ -411,4 +436,18 @@ fn unix_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|unix| unix.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    /// Fail-open sweep 2026-12-19: zero duration/points reject, never
+    /// infinite-refill.
+    #[test]
+    fn zero_policy_mail_limiter_rejects_everything() {
+        assert!(EmailRateLimiter::new(5, 0, None).consume("f").is_err());
+        assert!(EmailRateLimiter::new(0, 60, None).consume("f").is_err());
+        assert!(EmailRateLimiter::new(5, 60, None).consume("f").is_ok());
+    }
 }

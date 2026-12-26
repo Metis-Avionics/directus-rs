@@ -6,9 +6,15 @@
 //!    Ok or a typed `InvalidQuery`, never panic,
 //! 3. sanitize → flatten_filter stability — validated filters flatten to
 //!    non-empty paths, and re-sanitizing the sanitized filter is stable.
+//! 4. sort sanitization — arbitrary sort shapes are total and idempotent.
+//!
+//! NOT feature-gated (unhappy-path audit 2026-12-19): this battery sat
+//! behind `loom-tests` — a heavy-integration flag it has nothing to do
+//! with — so `cargo test --workspace` (the gate) compiled it empty and
+//! the qs/filter properties never executed in the gate. Bounded cases
+//! keep it cheap enough to ride every gate run.
 
-#![cfg(feature = "loom-tests")]
-
+use directus_query::params::sanitize_sort;
 use directus_query::{QueryLimits, flatten_filter, sanitize_query};
 use proptest::prelude::*;
 use serde_json::Value;
@@ -34,18 +40,42 @@ proptest! {
         );
 
         match sanitized {
-            Ok(query) => match &query.filter {
-                Some(filter) => {
+            Ok(query) => {
+                if let Some(filter) = &query.filter {
                     // Validated filters flatten without panicking.
                     let paths = flatten_filter(filter);
                     prop_assert!(paths.iter().all(|path| !path.is_empty()));
                 }
-                None => {}
-            },
+            }
             Err(error) => {
                 prop_assert_eq!(error.status(), 400, "filter rejections are 400 InvalidQuery");
             }
         }
+    }
+
+    /// Sort sanitization is total over arbitrary JSON shapes and
+    /// idempotent: re-sanitizing the sanitized list (comma-joined, the
+    /// wire form) yields the same entries, none containing a comma.
+    #[test]
+    fn sort_sanitize_is_total_and_idempotent(raw in any_sort_shape()) {
+        let once = sanitize_sort(&raw);
+        prop_assert!(once.iter().all(|entry| !entry.contains(',')));
+        let rejoined = Value::String(once.join(","));
+        // Empty list rejoins to "" which sanitizes to [""] upstream-shape;
+        // only non-empty lists are a fixed point.
+        if !once.is_empty() {
+            prop_assert_eq!(sanitize_sort(&rejoined), once);
+        }
+    }
+
+    /// Deep bracket nesting collapses fail-closed: over-deep keys never
+    /// build a deep structure (stack-exhaustion guard), at any depth.
+    #[test]
+    fn over_deep_bracket_keys_collapse(depth in 33usize..200) {
+        let key = format!("a{}", "[a]".repeat(depth));
+        let parsed = directus_query::parse_qs(&format!("{key}=x"));
+        prop_assert_eq!(parsed.len(), 1);
+        prop_assert!(parsed.values().all(|value| value.is_string()));
     }
 
     /// Sanitize stability: parsing the serialized sanitized filter again
@@ -55,17 +85,17 @@ proptest! {
         if let Ok(first) = sanitize_query(
             &directus_query::qs::parse_qs(&format!("filter={}", urlencode(&raw))),
             &QueryLimits::default(),
-        ) {
-            if let Some(filter) = &first.filter {
-                if let Ok(again) = sanitize_query(
-                    &directus_query::qs::parse_qs(&format!("filter={}", urlencode(&filter.to_string()))),
-                    &QueryLimits::default(),
-                ) {
-                    if let Some(again_filter) = again.filter {
-                        prop_assert_eq!(&again_filter, filter, "second sanitize normalizes");
-                    }
-                }
-            }
+        ) && let Some(filter) = &first.filter
+            && let Ok(again) = sanitize_query(
+                &directus_query::qs::parse_qs(&format!(
+                    "filter={}",
+                    urlencode(&filter.to_string())
+                )),
+                &QueryLimits::default(),
+            )
+            && let Some(again_filter) = again.filter
+        {
+            prop_assert_eq!(&again_filter, filter, "second sanitize normalizes");
         }
     }
 }
@@ -104,6 +134,19 @@ fn any_simple_filter() -> impl proptest::strategy::Strategy<Value = String> {
         1 => "[a-z]{1,10}".prop_map(|field| format!(r#"{{"{field}":{{"_null":true}}}}"#)),
         1 => "[a-z]{1,10}".prop_map(|field| format!(r#"{{"_or":[{{"{field}":{{"_eq":1}}}}]}}"#)),
         1 => Just(r#"{"views":{"_in":"10,30"}}"#.to_owned()),
+    ]
+    .no_shrink()
+}
+
+fn any_sort_shape() -> impl proptest::strategy::Strategy<Value = Value> {
+    prop_oneof![
+        3 => "[a-z_,\\- ]{0,40}".prop_map(Value::String),
+        2 => prop::collection::vec("[a-z_,\\- ]{0,20}", 0..6)
+            .prop_map(|items| Value::Array(items.into_iter().map(Value::String).collect())),
+        1 => prop::collection::vec(any::<i64>(), 0..4)
+            .prop_map(|items| Value::Array(items.into_iter().map(Value::from).collect())),
+        1 => Just(Value::Null),
+        1 => any::<bool>().prop_map(Value::Bool),
     ]
     .no_shrink()
 }

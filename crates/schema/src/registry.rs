@@ -116,8 +116,11 @@ pub struct RegistryRelation {
 /// rows, exactly like the fork's `SchemaOverview`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RegistrySchema {
-    /// Collections keyed by name.
-    pub collections: BTreeMap<String, RegistryCollection>,
+    /// Collections keyed by name. Entries are `Arc`-shared so a scoped
+    /// refresh clones the map (pointer bumps) instead of deep-cloning
+    /// every collection — deep clone was O(collections) CPU per create
+    /// wave at thousands of collections (round-five mixed arm).
+    pub collections: BTreeMap<String, Arc<RegistryCollection>>,
     /// The relation rows, in storage order.
     pub relations: Vec<RegistryRelation>,
 }
@@ -125,7 +128,7 @@ pub struct RegistrySchema {
 impl RegistrySchema {
     /// The collection's resolved entry, `None` when unknown.
     pub fn collection(&self, name: &str) -> Option<&RegistryCollection> {
-        self.collections.get(name)
+        self.collections.get(name).map(Arc::as_ref)
     }
 
     /// Relations whose many side is `collection`.
@@ -160,6 +163,24 @@ impl RegistrySchema {
 pub struct SchemaRegistry {
     generation: Arc<Generation>,
     inner: RwLock<(u64, Arc<RegistrySchema>)>,
+    /// Single-flight rebuild state (round-five collections-collapse fix,
+    /// 2026-12-19): `dirty_seq` counts invalidate calls (each is issued
+    /// only after its write committed); `built_seq` is the dirty sequence
+    /// the sealed snapshot is known to cover. Concurrent invalidators
+    /// coalesce onto one rebuild instead of each re-introspecting the
+    /// whole database — the old shape turned N concurrent collection
+    /// creates into N full rebuilds competing for the connection pool.
+    rebuild: tokio::sync::Mutex<RebuildState>,
+}
+
+#[derive(Default)]
+struct RebuildState {
+    dirty_seq: u64,
+    built_seq: u64,
+    /// A full rebuild is owed (unscoped invalidate registered).
+    pending_full: bool,
+    /// Collections owed a scoped refresh (created since `built_seq`).
+    pending_collections: Vec<String>,
 }
 
 impl SchemaRegistry {
@@ -171,6 +192,7 @@ impl SchemaRegistry {
         Ok(Self {
             generation,
             inner: RwLock::new((sealed, schema)),
+            rebuild: tokio::sync::Mutex::new(RebuildState::default()),
         })
     }
 
@@ -183,16 +205,148 @@ impl SchemaRegistry {
     /// Re-build the snapshot from the database and re-seal (fork:
     /// schemaCache delete-on-write → generation rebind). Cache tier entries
     /// computed under the old generation become misses, never stale serves.
+    ///
+    /// Coalescing contract: the caller must have committed its write
+    /// before calling. The call returns only once the sealed snapshot
+    /// covers that write — either this call performs the rebuild, or a
+    /// concurrent rebuild whose snapshot point is after this call
+    /// registered does. A rebuild that fails propagates its error to the
+    /// caller that performed it; coalesced waiters then retry as the
+    /// rebuilder rather than serving a stale snapshot (fail-closed).
     pub async fn invalidate(&self, db: &Db) -> Result<u64, DbError> {
-        let schema = Arc::new(build_schema(db).await?);
-        let new_generation = self.generation.bump();
-        let mut guard = self.inner.write().expect("schema registry lock");
-        *guard = (new_generation, schema);
-        tracing::info!(
-            generation = new_generation,
-            "schema registry re-sealed (generation bump on invalidate)"
-        );
-        Ok(new_generation)
+        self.drive(db, None).await
+    }
+
+    /// Scoped invalidate for collection creates: refresh only the named
+    /// collections' entries (scoped catalog + meta reads through the
+    /// identical merge) instead of re-introspecting the whole database.
+    /// Full-rebuild cost grew O(collections) per create wave — at a few
+    /// thousand collections that alone re-created the collapse latency.
+    /// Same coalescing contract as [`SchemaRegistry::invalidate`]; a
+    /// concurrent unscoped invalidate (or a dialect without scoped
+    /// introspection) upgrades the wave to a full rebuild.
+    pub async fn invalidate_created(
+        &self,
+        db: &Db,
+        collections: &[String],
+    ) -> Result<u64, DbError> {
+        // Empty scoped invalidate is a no-op, never a full rebuild:
+        // zero created collections owe zero refresh work
+        // (reinvestigation 2026-12-25 empty-array side effect).
+        if collections.is_empty() {
+            return Ok(self.generation.current());
+        }
+        self.drive(db, Some(collections)).await
+    }
+
+    async fn drive(&self, db: &Db, created: Option<&[String]>) -> Result<u64, DbError> {
+        let my_seq = {
+            let mut state = self.rebuild.lock().await;
+            state.dirty_seq += 1;
+            match created {
+                Some(names) => state.pending_collections.extend(names.iter().cloned()),
+                None => state.pending_full = true,
+            }
+            state.dirty_seq
+        };
+
+        {
+            // One rebuilder at a time; waiters queue here holding no pool
+            // connection (their write scope is already closed). Single
+            // pass: a waiter either finds its sequence already covered or
+            // becomes the rebuilder for everything registered so far.
+            let mut state = self.rebuild.lock().await;
+
+            if state.built_seq >= my_seq {
+                return Ok(self.generation.current());
+            }
+
+            // Snapshot point: every invalidate registered up to here had
+            // committed before registering, so a build starting now sees
+            // those writes. Later registrations trigger one more wave.
+            let covering = state.dirty_seq;
+            let full = state.pending_full;
+            let pending = std::mem::take(&mut state.pending_collections);
+            state.pending_full = false;
+
+            let schema = match self.rebuild_snapshot(db, full, &pending).await {
+                Ok(schema) => schema,
+                Err(error) => {
+                    // Restore the owed work: waiters retry as rebuilder
+                    // rather than serving a stale snapshot (fail-closed).
+                    state.pending_full |= full;
+                    state.pending_collections.extend(pending);
+                    return Err(error);
+                }
+            };
+            let new_generation = self.generation.bump();
+            {
+                let mut guard = self.inner.write().expect("schema registry lock");
+                *guard = (new_generation, Arc::new(schema));
+            }
+            state.built_seq = covering;
+            tracing::info!(
+                generation = new_generation,
+                "schema registry re-sealed (generation bump on invalidate)"
+            );
+            Ok(new_generation)
+        }
+    }
+
+    /// Produce the next snapshot: full rebuild, or scoped refresh of the
+    /// pending collections lifted into a clone of the sealed snapshot.
+    async fn rebuild_snapshot(
+        &self,
+        db: &Db,
+        full: bool,
+        pending: &[String],
+    ) -> Result<RegistrySchema, DbError> {
+        if full || pending.is_empty() {
+            return build_schema(db).await;
+        }
+
+        // Round-six state-growth fix (2026-12-19): the three scoped
+        // slices ride ONE pinned read-scope connection, sequentially.
+        // As three concurrent pool checkouts, each could land on a
+        // connection whose schema cookie the create's own DDL had just
+        // bumped — up to three full schema re-parses (~200 ms each at
+        // ~6,000 tables, measured) for sub-ms queries, per create.
+        // Pinned: at most one reparse, and the slices read one
+        // snapshot. No scoped reader off sqlite: full rebuild, never
+        // a partial guess.
+        if db.dialect() != directus_db::Dialect::Sqlite {
+            return build_schema(db).await;
+        }
+        let mut scope = db.begin_read_scope().await?;
+        let slices = async {
+            let introspection =
+                crate::introspect::introspect_tables_in_scope(&mut scope, pending).await?;
+            let collections_meta =
+                crate::meta::read_collections_for_in_scope(&mut scope, db.dialect(), pending)
+                    .await?;
+            let fields_meta =
+                crate::meta::read_fields_for_in_scope(&mut scope, db.dialect(), pending).await?;
+            Ok::<_, DbError>((introspection, collections_meta, fields_meta))
+        }
+        .await;
+        scope.rollback().await;
+        let (introspection, collections_meta, fields_meta) = slices?;
+        let mini = merge_schema(introspection, collections_meta, fields_meta, Vec::new());
+
+        let mut next = (*self.schema().0).clone();
+        for name in pending {
+            match mini.collections.get(name) {
+                Some(entry) => {
+                    next.collections.insert(name.clone(), entry.clone());
+                }
+                // Meta-only (no physical table) or dropped: the full
+                // merge has no entry either — mirror it exactly.
+                None => {
+                    next.collections.remove(name);
+                }
+            }
+        }
+        Ok(next)
     }
 
     /// Generation a read was computed under — the value a cache tier seals
@@ -213,11 +367,34 @@ pub fn is_system_collection(collection: &str) -> bool {
 /// Build the full [`RegistrySchema`]: introspection + directus_* metadata, in
 /// the fork's merge order (`getDatabaseSchema`).
 pub async fn build_schema(db: &Db) -> Result<RegistrySchema, DbError> {
-    let introspection = crate::introspect::introspect(db).await?;
-    let collections_meta = crate::meta::read_collections(db).await?;
-    let fields_meta = crate::meta::read_fields(db).await?;
-    let relations_meta = crate::meta::read_relations(db).await?;
+    // The four catalog/meta reads are independent; run them concurrently
+    // (round-five fix: sequential round trips were pure latency on every
+    // invalidate). Merge order below is unchanged.
+    let (introspection, collections_meta, fields_meta, relations_meta) = tokio::join!(
+        crate::introspect::introspect(db),
+        crate::meta::read_collections(db),
+        crate::meta::read_fields(db),
+        crate::meta::read_relations(db),
+    );
+    Ok(merge_schema(
+        introspection?,
+        collections_meta?,
+        fields_meta?,
+        relations_meta?,
+    ))
+}
 
+/// The fork merge (`getDatabaseSchema` order) over already-read inputs.
+/// Split from [`build_schema`] so the scoped refresh can run the identical
+/// merge over a subset of inputs (named collections only) and lift those
+/// entries into the sealed snapshot — equivalence by construction, pinned
+/// by the differential test in `tests/registry_fixture.rs`.
+fn merge_schema(
+    introspection: crate::introspect::DbIntrospection,
+    collections_meta: Vec<crate::meta::CollectionRow>,
+    fields_meta: Vec<crate::meta::FieldRow>,
+    relations_meta: Vec<crate::meta::RelationRow>,
+) -> RegistrySchema {
     let mut collections: BTreeMap<String, RegistryCollection> = BTreeMap::new();
 
     // 1. Introspected tables → collections with column fields
@@ -410,10 +587,13 @@ pub async fn build_schema(db: &Db) -> Result<RegistrySchema, DbError> {
         })
         .collect();
 
-    Ok(RegistrySchema {
-        collections,
+    RegistrySchema {
+        collections: collections
+            .into_iter()
+            .map(|(name, entry)| (name, Arc::new(entry)))
+            .collect(),
         relations,
-    })
+    }
 }
 
 #[cfg(test)]

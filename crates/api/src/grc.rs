@@ -1359,7 +1359,11 @@ impl GrcPack {
             );
             user.text(Value::String("active".to_owned()));
             user.uuid(dialect, Value::String(role_uuid.clone()));
-            user.text(Value::String(policy.token.to_owned()));
+            // Static tokens hashed at rest (defensive rung); the
+            // persona still presents the plaintext token.
+            user.text(Value::String(directus_auth::hash_static_token(
+                policy.token,
+            )));
             statements.push(user.close());
         }
 

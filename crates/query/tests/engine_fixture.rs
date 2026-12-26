@@ -5,10 +5,11 @@
 //! (authors/blog_posts/tags/junction; 4 authors, 5 posts, 3 tags, 4 junction
 //! rows). Asserted bodies are the capture-run responses.
 
-#![cfg(feature = "loom-tests")]
+// Executed by the workspace test slot (2026-12-19 fail-open sweep: this
+// hermetic battery was cfg-gated behind `loom-tests`, which no gate slot
+// enabled for it — coverage that never ran).
 
 use directus_db::{Db, Sql};
-use directus_permissions::Accountability;
 use directus_query::engine::Engine;
 use directus_query::qs::parse_qs;
 use directus_query::{QueryLimits, sanitize_query};
@@ -62,18 +63,6 @@ async fn fixture() -> (Db, directus_schema::RegistrySchema) {
 
     let schema = directus_schema::build_schema(&db).await.expect("registry");
     (db, schema)
-}
-
-fn admin() -> Accountability {
-    Accountability::from_identity(
-        Some("user-admin".into()),
-        Some("role-admin".into()),
-        vec!["role-admin".into()],
-        true,
-        true,
-        None,
-        "127.0.0.1",
-    )
 }
 
 fn engine<'a>(db: &'a Db, schema: &'a directus_schema::RegistrySchema) -> Engine<'a> {
@@ -290,8 +279,16 @@ async fn sort_limit_offset_page_match_capture() {
         json!([{"title": "parity gamma"}, {"title": "parity delta"}])
     );
 
+    // Lane A hard cap: limit=-1 refuses at sanitize (bounded-gate
+    // divergence from the fork's unbounded read); a bounded limit
+    // still returns every fixture row.
+    let capped = directus_query::sanitize_query(
+        &directus_query::parse_qs("fields=title&sort=id&limit=-1"),
+        &directus_query::QueryLimits::default(),
+    );
+    assert!(capped.is_err(), "limit=-1 must refuse under the hard cap");
     let unlimited: Value = Value::Array(
-        e.read_by_query("blog_posts", &query_from("fields=title&sort=id&limit=-1"))
+        e.read_by_query("blog_posts", &query_from("fields=title&sort=id&limit=100"))
             .await
             .unwrap(),
     );

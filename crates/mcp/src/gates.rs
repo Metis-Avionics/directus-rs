@@ -2,13 +2,19 @@
 //!
 //! The fork's `/mcp` controller reads the settings singleton
 //! (`mcp_settings` row: `mcp_enabled`, `mcp_oauth_enabled`,
-//! `mcp_allow_deletes`, `mcp_prompts_collection`, `mcp_system_prompt`,
-//! `mcp_system_prompt_enabled`) and throws `ForbiddenError`
-//! "MCP must be enabled" when the flag is off. The settings-table read
-//! arrives with the M4 write/auth rung; until then this module carries the
-//! same flags as the fork's env surface (`MCP_ENABLED`, `MCP_OAUTH_ENABLED`
-//! — both read at fork boot) plus explicitly-named scaffold envs for the
-//! settings-only fields. Every default matches the fork's settings defaults.
+//! `mcp_allow_deletes`, `mcp_prompts_collection`) and throws
+//! `ForbiddenError` "MCP must be enabled" when the flag is off. The
+//! settings-table read arrives with the M4 write/auth rung; until then
+//! this module carries the same flags as the fork's env surface
+//! (`MCP_ENABLED`, `MCP_OAUTH_ENABLED`, `MCP_OAUTH_CIMD_ENABLED` — read
+//! at fork boot) plus explicitly-named scaffold envs for the
+//! settings-only fields.
+//!
+//! Directus 12.8.0 defaults: MCP OAuth and CIMD are ON by default
+//! (including existing projects, via migration), MCP itself stays
+//! opt-in, dynamic client registration stays off, the `system-prompt`
+//! tool and its two settings are removed, and OAuth is kept off when
+//! `PUBLIC_URL` is not a full URL. Those defaults live here.
 
 use crate::inventory::MCP_ACCESS_SCOPE;
 
@@ -19,46 +25,63 @@ pub struct McpSettings {
     /// `mcp_enabled` — the whole lane refuses when false.
     pub mcp_enabled: bool,
     /// `mcp_oauth_enabled` — the OAuth lane refuses when false.
+    /// 12.8.0: on by default; explicit opt-out only.
     pub mcp_oauth_enabled: bool,
+    /// `mcp_oauth_cimd_enabled` — clients may identify themselves with
+    /// a Client ID Metadata Document URL. 12.8.0: on by default.
+    pub mcp_oauth_cimd_enabled: bool,
+    /// Dynamic client registration. 12.8.0: off by default (rs scaffold
+    /// env `MCP_OAUTH_DCR_ENABLED`; no upstream env name is claimed).
+    pub mcp_oauth_dcr_enabled: bool,
     /// `mcp_allow_deletes` — the registry's delete gate flips on this.
     pub allow_deletes: bool,
     /// `mcp_prompts_collection` — `None` keeps `prompts/*` loudly refusing.
     pub prompts_collection: Option<String>,
-    /// `mcp_system_prompt` — the instruction text the server advertises.
-    pub system_prompt: Option<String>,
-    /// `mcp_system_prompt_enabled` — `false` removes the system-prompt tool.
-    pub system_prompt_enabled: bool,
     /// `PUBLIC_URL` (fork `getMcpUrls`) — the OAuth resource/audience URL.
     pub public_url: String,
 }
 
 impl McpSettings {
-    /// Read the env scaffold. `MCP_ENABLED`/`MCP_OAUTH_ENABLED` mirror the
-    /// fork's boot-time env; `MCP_ALLOW_DELETES` / `MCP_PROMPTS_COLLECTION`
-    /// / `MCP_SYSTEM_PROMPT` / `MCP_SYSTEM_PROMPT_ENABLED` are the
-    /// named-seam envs standing in for the settings row until M4.
+    /// Read the env scaffold. `MCP_ENABLED` (opt-in, default off),
+    /// `MCP_OAUTH_ENABLED` and `MCP_OAUTH_CIMD_ENABLED` (12.8.0:
+    /// default on, explicit opt-out) mirror the fork's boot-time env;
+    /// `MCP_ALLOW_DELETES` / `MCP_PROMPTS_COLLECTION` /
+    /// `MCP_OAUTH_DCR_ENABLED` are the named-seam envs standing in for
+    /// the settings row until M4. The removed 12.8.0 system-prompt
+    /// settings are not read at all — a stale env cannot resurrect
+    /// the tool.
     pub fn from_env() -> Self {
-        let enabled = env_flag("MCP_ENABLED");
-        let oauth_enabled = env_flag("MCP_OAUTH_ENABLED");
-        let allow_deletes = env_flag("MCP_ALLOW_DELETES");
-        let prompts_collection = std::env::var("MCP_PROMPTS_COLLECTION")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        let system_prompt = std::env::var("MCP_SYSTEM_PROMPT")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        let system_prompt_enabled = std::env::var("MCP_SYSTEM_PROMPT_ENABLED")
-            .map(|raw| raw.trim() != "false" && raw.trim() != "0")
-            .unwrap_or(true);
-        let public_url = std::env::var("PUBLIC_URL").unwrap_or_default().to_owned();
         Self {
-            mcp_enabled: enabled,
-            mcp_oauth_enabled: oauth_enabled,
-            allow_deletes,
-            prompts_collection,
-            system_prompt,
-            system_prompt_enabled,
-            public_url,
+            mcp_enabled: env_flag("MCP_ENABLED"),
+            mcp_oauth_enabled: env_flag_default_on("MCP_OAUTH_ENABLED"),
+            mcp_oauth_cimd_enabled: env_flag_default_on("MCP_OAUTH_CIMD_ENABLED"),
+            mcp_oauth_dcr_enabled: env_flag("MCP_OAUTH_DCR_ENABLED"),
+            allow_deletes: env_flag("MCP_ALLOW_DELETES"),
+            prompts_collection: std::env::var("MCP_PROMPTS_COLLECTION")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            public_url: std::env::var("PUBLIC_URL").unwrap_or_default(),
+        }
+    }
+
+    /// Whether the OAuth lane is effectively on: MCP opted in, OAuth
+    /// not opted out, and `PUBLIC_URL` a full http(s) URL (12.8.0
+    /// keeps OAuth off otherwise — an issuer/resource pair derived
+    /// from a relative URL would be a confused-deputy shape).
+    pub fn oauth_effective(&self) -> bool {
+        self.oauth_disabled_reason().is_none()
+    }
+
+    /// Why OAuth is off, for operator-facing surfaces; `None` when on.
+    pub fn oauth_disabled_reason(&self) -> Option<&'static str> {
+        if !self.mcp_enabled {
+            Some("MCP is not enabled")
+        } else if !self.mcp_oauth_enabled {
+            Some("MCP OAuth is disabled")
+        } else if !crate::oauth::is_full_http_url(&self.public_url) {
+            Some("PUBLIC_URL is not a full URL; MCP OAuth is kept off")
+        } else {
+            None
         }
     }
 
@@ -124,6 +147,19 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Default-on env flag (12.8.0 OAuth/CIMD): absent keeps the default;
+/// an explicit `true|1|on` enables; anything else — including
+/// garbage — is an opt-out. A typo must never silently keep an auth
+/// lane on, and must never silently turn one on either: the only
+/// paths to on are absence (the documented default) or an explicit
+/// true spelling.
+fn env_flag_default_on(name: &str) -> bool {
+    match std::env::var(name) {
+        Err(_) => true,
+        Ok(raw) => matches!(raw.trim(), "true" | "1" | "on"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,10 +170,10 @@ mod tests {
         let settings = McpSettings {
             mcp_enabled: true,
             mcp_oauth_enabled: false,
+            mcp_oauth_cimd_enabled: true,
+            mcp_oauth_dcr_enabled: false,
             allow_deletes: false,
             prompts_collection: None,
-            system_prompt: None,
-            system_prompt_enabled: true,
             public_url: "https://api.example.com/".to_owned(),
         };
         let urls = settings.mcp_urls();
@@ -155,10 +191,10 @@ mod tests {
         let settings = McpSettings {
             mcp_enabled: true,
             mcp_oauth_enabled: false,
+            mcp_oauth_cimd_enabled: true,
+            mcp_oauth_dcr_enabled: false,
             allow_deletes: false,
             prompts_collection: None,
-            system_prompt: None,
-            system_prompt_enabled: true,
             public_url: String::new(),
         };
         let urls = settings.mcp_urls();
