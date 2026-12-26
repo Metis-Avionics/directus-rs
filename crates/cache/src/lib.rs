@@ -107,15 +107,21 @@ impl CacheKey {
             .map(|(k, v)| (k.as_ref(), v.as_ref()))
             .collect();
         pairs.sort_unstable();
-        let mut key = String::from("v1;");
+        // DOS-B-09 (threat hunt 2026-12-25): principal kind is its
+        // own segment — substituting the literal "anonymous" for an
+        // empty principal made `normalized("", ..)` collide with
+        // `normalized("anonymous", ..)`, a cross-principal key
+        // collision waiting for a principal actually named that.
+        let mut key = String::from("v2;");
         segment(
             &mut key,
             if principal.is_empty() {
-                "anonymous"
+                "anon"
             } else {
-                principal
+                "principal"
             },
         );
+        segment(&mut key, principal);
         segment(&mut key, &method.to_ascii_uppercase());
         segment(&mut key, path);
         for (name, value) in pairs {
@@ -246,19 +252,18 @@ impl<V: Clone> SealedTier<V> {
         let Ok(mut inner) = self.inner.lock() else {
             return false;
         };
-        if !inner.entries.contains_key(&key) {
-            while inner.entries.len() >= self.capacity {
-                let Some(oldest) = inner
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.seq)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                inner.entries.remove(&oldest);
-                inner.stats.evictions += 1;
-            }
+        if !inner.entries.contains_key(&key) && inner.entries.len() >= self.capacity {
+            // DOS-B-09: batch eviction (oldest eighth, one pass) —
+            // the per-put O(capacity) oldest-scan was a CPU amplifier
+            // once the tier filled, the class already fixed in the
+            // mcp rate limiter.
+            let evict = (self.capacity / 8).max(1);
+            let mut seqs: Vec<u64> = inner.entries.values().map(|entry| entry.seq).collect();
+            seqs.sort_unstable();
+            let cutoff = seqs.get(evict - 1).copied().unwrap_or(u64::MAX);
+            let before = inner.entries.len();
+            inner.entries.retain(|_, entry| entry.seq > cutoff);
+            inner.stats.evictions += (before - inner.entries.len()) as u64;
         }
         let seq = inner.next_seq;
         inner.next_seq += 1;
@@ -383,6 +388,13 @@ mod tests {
         assert_eq!(tier.stats().evictions, 1);
         assert_eq!(tier.get(&CacheKey::raw("one"), 1), None, "oldest evicted");
         assert_eq!(tier.get(&CacheKey::raw("three"), 1), Some("three"));
+
+        // DOS-B-09: empty principal never collides with a principal
+        // literally named "anonymous".
+        assert_ne!(
+            CacheKey::normalized("", "GET", "/items/x", &[] as &[(&str, &str)]),
+            CacheKey::normalized("anonymous", "GET", "/items/x", &[] as &[(&str, &str)])
+        );
 
         let disabled = SealedTier::<&str>::new(0);
         assert!(!disabled.put(CacheKey::raw("x"), 1, "x"));

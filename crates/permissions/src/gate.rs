@@ -173,6 +173,15 @@ impl MapOutcome for FieldMapOutcome {
     }
 }
 
+/// Collection statuses that refuse item access. Directus 12.8.0:
+/// collections deactivated through licence resolution carry
+/// `inactive-license` instead of `inactive` — both refuse, as does
+/// the older `archived` spelling. Anything else (notably `active`)
+/// passes; an unknown status is not invented into a refusal here.
+pub fn collection_status_is_inactive(status: &str) -> bool {
+    matches!(status, "archived" | "inactive" | "inactive-license")
+}
+
 /// `assertCollectionActive` subset: inactive collections error out. The fork's
 /// admin branch raises `CollectionInactiveError`; the non-admin branch first
 /// checks collection access and otherwise reports the Forbidden reason.
@@ -187,12 +196,32 @@ where
     let status = collection_status(collection);
 
     match status.as_deref() {
-        Some(status) if status != "archived" => Ok(()),
+        Some(status) if !collection_status_is_inactive(status) => Ok(()),
         Some(_) => Err(DirectusError::CollectionInactive {
             collection: collection.to_owned(),
         }),
         None => Err(crate::field_map::create_collection_forbidden_error(
             "", collection,
         )),
+    }
+}
+
+#[cfg(test)]
+mod inactive_status_tests {
+    use super::*;
+
+    /// 12.8.0: `inactive-license` refuses exactly like `inactive` /
+    /// `archived`; `active` passes.
+    #[test]
+    fn inactive_license_status_refuses() {
+        for status in ["archived", "inactive", "inactive-license"] {
+            assert!(collection_status_is_inactive(status), "{status}");
+            assert!(
+                assert_collection_active("posts", &|_| Some(status.to_owned())).is_err(),
+                "{status}"
+            );
+        }
+        assert!(!collection_status_is_inactive("active"));
+        assert!(assert_collection_active("posts", &|_| Some("active".to_owned())).is_ok());
     }
 }

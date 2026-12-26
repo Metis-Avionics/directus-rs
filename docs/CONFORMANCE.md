@@ -69,7 +69,7 @@ client → router ──┬─ native rung (candidate)
 | 1 (M1) | `/items/{collection}` GET with query matrix: fields (plain/alias/nested), filter operators, sort, limit/offset/page, aggregate counts | per-dialect (pg first), fork as oracle |
 | 2 (M1) | Errors matrix: fire all 41 taxonomy classes + valve exhaustion → 503 | golden byte captures |
 | 3 (M2) | Cache-header behaviors, invalidation windows | generation rebind vs fork's delete-invalidate |
-| 4 (M4) | `/auth/*`, writes, assets, websocket frames, GraphQL | sequential with milestone code |
+| 4 (M4) | `/auth/*`, writes, assets, websocket frames, GraphQL | sequential with milestone code; websocket/subscription frames differential-captured 2026-12-25 (donkey wave A pack) |
 
 Capture checklist (fork-verify before M1 implementation):
 - [ ] `ms()` rounding edge cases (exact fork `ms` library version pinned in
@@ -377,10 +377,31 @@ mixed granted+ungranted batch 403 all-or-nothing. Differential
 Postgres 16.16: write matrix on Node-seeded DB incl. writer
 row-filter and ungranted-field 403s. Intentional divergence:
 bounded item-writer gate typed 429 (Leo decision, not fork
-parity). Not yet parity: nested relational payload writes,
-presets, activity/revisions side effects, singleton handling.
+parity). Nested relational payload writes (m2o object upsert/link/update,
+o2m array + {create,update,delete} structure, omitted-child
+unlink, one transaction, per-collection gates) landed
+2026-12-25; intentional divergence: malformed m2o array refuses
+typed where Node creates an empty related row. Not yet parity:
+m2m junction payloads (valve), presets, activity/revisions
+side effects, singleton handling.
 Full `cargo xtask ci` owed.
 
+## Schema snapshot/diff/apply rung (2026-12-25)
+
+`GET /schema/snapshot`, `POST /schema/diff`, `POST /schema/apply`
+wired (`crates/api/src/schema_diff.rs`), admin-only generic
+FORBIDDEN. Oracle Node 11.17.4: identical diff 204, version [1],
+vendor match unless `force=true`, deep-diff N/D/E entries, apply
+`{hash,diff}` 204. Differential 24 ops: status 24/24, body 19/24
+(hash value, field-schema subset, wrong-hash/stale reason bytes).
+Intentional fail-closed divergences: apply verifies `hash`
+against the current snapshot (oracle requires presence only —
+wrong hash and tampered diff reached execution in probes) and
+cross-checks every entry before DDL; `directus_` apply refuses;
+field schema-shape and systemFields changes refuse typed
+(meta-only updates apply); sqlite relation delete refuses
+(FK rebuild removal unbuilt). PG 16.16 proof: apply 204,
+diff-after-apply 204, applied field usable.
 ## THC-01..04 static defensive fix (2026-12-25)
 
 Intentional fail-closed divergences pending permission-gate
@@ -415,3 +436,108 @@ args, or anonymous/public-policy GraphQL; rows fetched then
 gated in-process (no SQL pushdown). Static/unit scope only; no
 live/oracle verification claimed. Full `cargo xtask ci` owed.
 Corpus: `reports/graphql-permission-aware-corpus-2026-12-25.jsonl`.
+
+## Directus 12.8.0 delta (2026-12-25, black-box from release notes)
+
+Sourced from the upstream 12.8.0 release notes (web), NOT the fork
+oracle — no oracle clone was present for this lane, and no upstream
+expression was copied. Implemented bounded slices: `_ieq`/`_nieq`/
+`_nicontains` string filter operators (REST SQL lowering + validation
+already carried them; GraphQL evaluator and `_json` inner operators
+added here, non-string compares refuse typed 400); MCP OAuth+CIMD on
+by default with MCP opt-in, DCR off, OAuth kept off without a full
+`PUBLIC_URL`, discovery metadata + fail-closed authorize/token/
+register valves (full OAuth remains M4), `system-prompt` tool and
+settings removed (11-tool catalog); `inactive-license` collection
+status refuses item access like `inactive`/`archived`; settings
+writes reject `license_key`/`license_token`; admin-only
+`GET /license/status` reports directus-rs's OWN licence state
+(fail-closed `unknown`, divergence-labelled, never a Monospace key
+check). Not implemented: licence-violation resolution/restoration
+tooling, CIMD document fetching (SSRF rung), MCP 2026-07-28 protocol
+response format, `_some`/`_none` full sub-filter application (still
+the NotImplemented valve in SQL lowering).
+## Extensions/flows execution + Studio shell slice (2026-12-25)
+
+`GET|POST /flows/trigger/{id}` executes manual/webhook flows through
+the flows engine behind an operation allowlist (`log`/`transform`/
+`condition`/`throw-error`/`sleep` capped, run time-boxed);
+`exec`/`request`/`mail`/`notification`/`trigger`/valved/unknown ops
+refuse typed pre-flight (valve → 503, unknown → 400). Semantics
+black-box differential-verified vs Node 11.17.4 (SQLite + Postgres,
+loopback, admin/app/plain/anon): manual = admin/app + payload
+collection in `options.collections`, success 204; webhook method
+must match `options.method` (mismatch generic FORBIDDEN, default
+GET), sync success is the raw return value unenveloped,
+`async:true` answers 204 (executed synchronously first — ledgered),
+`error_on_reject` throw-error surfaces status/code/message. Webhook
+privilege = admin/app or configured `options.secret` via
+`x-flow-secret`; DIVERGENCE stricter than Node (anonymous webhooks):
+unconfigured webhook is not anonymous-callable. `GET /extensions`
+admin-only read-only builtin registry (17 ops + ext-host
+`not-mounted`); DIVERGENCE: oracle lists installed extensions (`[]`
+when none), not marketplace. `GET /studio[/{*path}]` +
+`/studio/modules.json` serve an original auth-gated static shell +
+module manifest (collections/users/files/settings/flows/extensions),
+labelled shell-not-parity; DIVERGENCE: oracle serves its shell at
+`/admin` unauthenticated. No Node Studio code/assets copied. Probes:
+`crates/api/tests/extensions_studio.rs` plus lane differential pack.
+Event/schedule/operation triggers, async queue, audit rows,
+extension loading: absent/valved. Full `cargo xtask ci` owed.
+
+## Tus metadata resolved + storage valves + flows cap seam (2026-12-26)
+
+Tus metadata shape resolved black-box vs Node 11.17.4 (fresh
+fixture, loopback): `Upload-Metadata` pairs joined by `,` with no
+following space (comma-tab accepted); `, ` refuses 400 JSON
+`INVALID_METADATA`; `filename_download` required (missing →
+400 plain-text). Canonical metadata `{filename_download, type}`.
+Location `//files/tus/<32-hex>`, wrong-offset 409
+`Upload-Offset conflict`, unknown PATCH/DELETE 404
+`The file for this url was not found`, HEAD-after-complete 404,
+title = capitalised `filename_download` whole. Intentional
+divergences: `id`/`replace_id` never replaces a row (fresh row
+always; 11.17.4 replace path advisory), non-local/unconfigured
+`storage` metadata valves typed (oracle accepts creation).
+
+Storage drivers are typed valves (`crates/api/src/storage.rs`):
+`STORAGE_LOCATIONS` + `STORAGE_<LOCATION>_DRIVER/ROOT` parsed;
+only `local` servable; non-local/unknown default refuses boot
+naming location+driver (no credential values); uploads naming a
+non-local/unconfigured location refuse typed instead of silently
+landing on local disk. S3/GCS/Azure/Cloudinary/Supabase drivers
+remain unimplemented valves, not parity.
+
+Flows cap decision: enforce labelled, opt-in only.
+`ENTITLEMENT_FLOWS_LIMIT=5` reproduces the captured 12.8.0 Core
+posture (6th create → 403 `LIMIT_EXCEEDED`, "flows limit
+exceeded."); unset = no cap (11.17.4 parity, recorded divergence
+from 12.8 Core). Counts across oracles never merged.
+
+## OAuth/extensions/Studio/storage/versions (2026-12-26 lane)
+
+Oracle-captured (Node 11.17.4, SQLite loopback, mock IdP):
+`GET /auth` → `{"data":[{"name","driver"}],"disableDefault":bool}`;
+unknown provider 404 ROUTE_NOT_FOUND; SSO success 302 `/`,
+collision/no-email 302 `?reason=INVALID_PROVIDER`, unknown user
+refused until `AUTH_<NAME>_ALLOW_PUBLIC_REGISTRATION=true`;
+`AUTH_DISABLE_DEFAULT=true` → `POST /auth/login` 404.
+Reset/invite-accept/verify-email bad token 403 INVALID_TOKEN;
+invite missing role 400 `"role" is required` before permission;
+TFA enable bad OTP 400 `"otp" is invalid`; TFA disable
+not-enrolled 400; admin TFA-disable other 204, app 403.
+`GET /extensions` admin 200 `{"data":[]}`, others collection
+FORBIDDEN; Studio shell at `/admin` anon 200 HTML, `/studio` 404.
+Versions: POST shape `{id,key,name,collection,item,hash,delta}`,
+delta PATCH 400 `"delta" is not allowed`, promote without
+mainHash 400, empty delta 422 `No changes to promote`,
+versioning-disabled collection 422. Observed fork applying
+`?version=` item writes to main (delta null) — our delta
+isolation is a deliberate divergence, not parity.
+
+Divergences (stricter/ours, ledgered): callback typed JSON
+errors vs fork reason redirects; TFA enable requires password
+proof; admin TFA-disable revokes target JWTs; no email
+auto-link by default; extensions meta.operations registry;
+`/studio` gated shell; S3 driver ours (SigV4, mock-proven,
+no AWS evidence); versions hash self-consistent only.

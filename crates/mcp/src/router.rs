@@ -102,7 +102,7 @@ impl McpRuntime {
 /// The catalog length the crate registers — the machine check that the
 /// fork's `ALL_TOOLS` count holds (the full tool-table check lives in
 /// `tests/contract.rs`).
-const _CATALOG_PIN: [(); 12] = [(); TOOLS.len()];
+const _CATALOG_PIN: [(); 11] = [(); TOOLS.len()];
 
 /// The `/mcp` router the api crate merges: no route at all unless the
 /// fork's `MCP_ENABLED` mount guard is set in this process' env. (Returning
@@ -140,26 +140,138 @@ pub fn router(runtime: McpRuntime) -> Router {
     let limiter = Arc::new(gate.limiter.clone());
     let auth = Arc::clone(&gate);
 
+    // route_layer (not layer): the gate/auth/limiter stack scopes to
+    // matched /mcp routes only, so discovery-off well-known paths and
+    // other unknown routes fall through to the parent's
+    // ROUTE_NOT_FOUND fallback instead of a misleading 401.
     // Harden6b S3: axum layers wrap inside-out — the LAST layer added
     // is outermost. Order added: gate (innermost), authenticate, then
     // rate-limit outermost, so the fork order (limiter BEFORE
     // authenticate, module docs) actually holds; previously auth ran
     // first and unauthenticated floods reached token verification/DB
     // before any shedding.
-    Router::new()
+    let mcp = Router::new()
         .nest_service("/mcp", service)
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
+        .route_layer(middleware::from_fn(move |request: Request, next: Next| {
             let gate = Arc::clone(&gate);
             async move { gate_request(&gate, request, next).await }
         }))
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
+        .route_layer(middleware::from_fn(move |request: Request, next: Next| {
             let auth = Arc::clone(&auth);
             async move { authenticate(&auth, request, next).await }
         }))
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
+        .route_layer(middleware::from_fn(move |request: Request, next: Next| {
             let limiter = Arc::clone(&limiter);
             async move { limit_request(&limiter, request, next).await }
-        }))
+        }));
+
+    // 12.8.0 OAuth discovery + fail-closed endpoint valves, mounted
+    // only when OAuth is effectively on (MCP opted in, OAuth not
+    // opted out, PUBLIC_URL a full URL). Discovery is public by
+    // design (RFC 9728/8414) and rides outside the /mcp auth layers;
+    // when OAuth is off these routes do not exist at all.
+    if runtime.settings.oauth_effective() {
+        mcp.merge(oauth_router(runtime.settings.clone()))
+    } else {
+        mcp
+    }
+}
+
+/// The OAuth discovery/valve routes (see [`crate::oauth`]). Authorize
+/// and token are typed `temporarily_unavailable` valves until the M4
+/// login rung; registration refuses while DCR is off (the 12.8.0
+/// default) and valves the same way when explicitly enabled.
+fn oauth_router(settings: McpSettings) -> Router {
+    use axum::routing::{get, post};
+
+    let resource = settings.clone();
+    let resource_root = settings.clone();
+    let server = settings.clone();
+    let register = settings;
+    Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move || {
+                let settings = resource.clone();
+                async move {
+                    metadata_response(crate::oauth::protected_resource_metadata(&settings))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(move || {
+                let settings = resource_root.clone();
+                async move {
+                    metadata_response(crate::oauth::protected_resource_metadata(&settings))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || {
+                let settings = server.clone();
+                async move {
+                    metadata_response(crate::oauth::authorization_server_metadata(&settings))
+                }
+            }),
+        )
+        .route("/mcp-oauth/authorize", get(oauth_valve))
+        .route("/mcp-oauth/token", post(oauth_valve))
+        .route(
+            "/mcp-oauth/register",
+            post(move || {
+                let settings = register.clone();
+                async move {
+                    if settings.mcp_oauth_dcr_enabled {
+                        oauth_valve().await
+                    } else {
+                        oauth_error_response(
+                            axum::http::StatusCode::FORBIDDEN,
+                            "registration_disabled",
+                            "Dynamic client registration is disabled",
+                        )
+                    }
+                }
+            }),
+        )
+}
+
+fn metadata_response(metadata: Option<serde_json::Value>) -> Response {
+    match metadata {
+        Some(metadata) => axum::Json(metadata).into_response(),
+        // Mounted only when effective; still fail closed, never serve
+        // empty discovery.
+        None => oauth_error_response(
+            axum::http::StatusCode::NOT_FOUND,
+            "not_found",
+            "MCP OAuth discovery is not available",
+        ),
+    }
+}
+
+/// The authorize/token valve: loud, typed, and never a token.
+async fn oauth_valve() -> Response {
+    oauth_error_response(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "temporarily_unavailable",
+        "MCP OAuth authorization is not wired in this build",
+    )
+}
+
+fn oauth_error_response(
+    status: axum::http::StatusCode,
+    error: &str,
+    description: &str,
+) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "error": error,
+            "error_description": description,
+        })),
+    )
+        .into_response()
 }
 
 /// Rate-limit seam (outermost): one point per request against the caller
@@ -404,8 +516,8 @@ mod tests {
             mcp_oauth_enabled: false,
             allow_deletes: false,
             prompts_collection: None,
-            system_prompt: None,
-            system_prompt_enabled: true,
+            mcp_oauth_cimd_enabled: true,
+            mcp_oauth_dcr_enabled: false,
             public_url: String::new(),
         };
         let runtime = sqlite_runtime(disabled).await;
@@ -457,8 +569,8 @@ mod tests {
                 mcp_oauth_enabled: false,
                 allow_deletes: false,
                 prompts_collection: None,
-                system_prompt: None,
-                system_prompt_enabled: true,
+                mcp_oauth_cimd_enabled: true,
+                mcp_oauth_dcr_enabled: false,
                 public_url: String::new(),
             },
             McpRateLimiterConfig {
@@ -474,6 +586,89 @@ mod tests {
         assert_ne!(first, axum::http::StatusCode::TOO_MANY_REQUESTS);
         let second = post_mcp_token(&app, "garbage").await;
         assert_eq!(second, axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    fn oauth_settings() -> McpSettings {
+        McpSettings {
+            mcp_enabled: true,
+            mcp_oauth_enabled: true,
+            mcp_oauth_cimd_enabled: true,
+            mcp_oauth_dcr_enabled: false,
+            allow_deletes: false,
+            prompts_collection: None,
+            public_url: "https://api.example.com".to_owned(),
+        }
+    }
+
+    async fn get_status(app: &Router, uri: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request");
+        app.clone()
+            .oneshot(request)
+            .await
+            .expect("service")
+            .status()
+    }
+
+    /// 12.8.0: discovery serves only when OAuth is effectively on;
+    /// authorize/token valve typed; DCR refuses while off.
+    #[tokio::test]
+    async fn oauth_discovery_gated_and_valves_fail_closed() {
+        use tower::ServiceExt;
+        let app = router(sqlite_runtime(oauth_settings()).await);
+        for uri in [
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
+        ] {
+            assert_eq!(
+                get_status(&app, uri).await,
+                axum::http::StatusCode::OK,
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            get_status(&app, "/mcp-oauth/authorize").await,
+            axum::http::StatusCode::NOT_IMPLEMENTED
+        );
+        for (uri, want) in [
+            ("/mcp-oauth/token", axum::http::StatusCode::NOT_IMPLEMENTED),
+            ("/mcp-oauth/register", axum::http::StatusCode::FORBIDDEN),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request");
+            let status = app
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("service")
+                .status();
+            assert_eq!(status, want, "{uri}");
+        }
+
+        // PUBLIC_URL not a full URL → OAuth kept off → no discovery.
+        let mut bad_url = oauth_settings();
+        bad_url.public_url = "api.example.com".to_owned();
+        let app = router(sqlite_runtime(bad_url).await);
+        assert_eq!(
+            get_status(&app, "/.well-known/oauth-protected-resource/mcp").await,
+            axum::http::StatusCode::NOT_FOUND
+        );
+
+        // Explicit OAuth opt-out → no discovery.
+        let mut opted_out = oauth_settings();
+        opted_out.mcp_oauth_enabled = false;
+        let app = router(sqlite_runtime(opted_out).await);
+        assert_eq!(
+            get_status(&app, "/.well-known/oauth-authorization-server").await,
+            axum::http::StatusCode::NOT_FOUND
+        );
     }
 
     async fn post_mcp_token(app: &Router, token: &str) -> axum::http::StatusCode {

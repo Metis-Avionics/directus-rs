@@ -24,13 +24,13 @@ settings_gate = "mcp_enabled (settings table read arrives M4 — env scaffold to
 unauthorized = "401 + WWW-Authenticate: Bearer resource_metadata=… scope=mcp:access (RFC 6750/9728)"
 method_restrict = "405 Allow: POST for non-POST, 405 for non-JSON Accept"
 rate_limit_seam = "daf-resilience TokenBucket (fixed window, fork mapping)"
-oauth_lane = "scaffold seam — scope mcp:access / audience PUBLIC_URL/mcp / header-only transport; M4 login endpoint lands it"
-discovery = "/.well-known/oauth-protected-resource + /oauth-authorization-server (fork-side; Rust mirror planned M4)"
+oauth_lane = "12.8.0 defaults: OAuth+CIMD on by default, MCP opt-in, DCR off, OAuth kept off without a full PUBLIC_URL; scope mcp:access / audience PUBLIC_URL/mcp / header-only transport; authorize/token are fail-closed valves, M4 login endpoint lands full OAuth"
+discovery = "/.well-known/oauth-protected-resource[/mcp] + /.well-known/oauth-authorization-server (served only when OAuth effectively on)"
 admin_clients = "/mcp-oauth/clients (fork-side admin CRUD; Rust mirror planned M4)"
 
 [routes.tool_count]
-fork_legacy = 12
-scaffold_legacy = 12
+fork_legacy = 11
+scaffold_legacy = 11
 fork_registry_root = 3
 scaffold_registry_root = 3
 
@@ -59,8 +59,8 @@ rule = "allowDeletes === false && args.action === 'delete' → loud refusal"
 fork_ref = "api/src/ai/tools/registry.ts (#executeTool)"
 
 [gates.system_prompt]
-rule = "systemPromptEnabled === false → the system-prompt tool does not exist in the toolset"
-fork_ref = "api/src/ai/mcp/server.ts (call_tool legacy branch)"
+rule = "removed in Directus 12.8.0: the system-prompt tool and its settings do not exist"
+fork_ref = "Directus 12.8.0 release notes (system-prompt MCP tool removed)"
 
 [gates.prompts]
 rule = "A prompts collection must be set in settings"

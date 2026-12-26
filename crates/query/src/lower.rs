@@ -865,7 +865,7 @@ fn render_operator(
         "_nnull" if compare.as_bool() == Some(false) => plain(format!("{column} IS NULL"), vec![]),
         "_nnull" => plain(format!("{column} IS NOT NULL"), vec![]),
         "_null" => plain(format!("{column} IS NOT NULL"), vec![]),
-        "_eq" if compare.is_null() => plain(format!("{column} IS NULL"), vec![]),
+        "_eq" | "_ieq" if compare.is_null() => plain(format!("{column} IS NULL"), vec![]),
         "_neq" | "_nieq" if compare.is_null() => plain(format!("{column} IS NOT NULL"), vec![]),
         "_empty" if compare.as_bool() != Some(false) => {
             plain(format!("({column} IS NULL OR {column} = '')"), vec![])
@@ -887,6 +887,11 @@ fn render_operator(
             format!("LOWER({column}) <> ?"),
             vec![Value::String(cmp.to_lowercase())],
         ),
+        // 12.8 string operators: a non-string compare is a typed 400
+        // (InvalidQuery), never a dropped condition or a 500.
+        "_ieq" | "_nieq" => Err(invalid_query(format!(
+            "Invalid filter operator \"{operator}\": expected a string value"
+        ))),
         "_gt" => plain(format!("{column} > ?"), vec![compare.clone()]),
         "_gte" => plain(format!("{column} >= ?"), vec![compare.clone()]),
         "_lt" => plain(format!("{column} < ?"), vec![compare.clone()]),
@@ -1174,7 +1179,34 @@ fn render_json_conditions(
 
             // The expression carries `?` markers + binds inline. (Rendered
             // per operator: a multi-operator inner object AND-joins every
-            // operator, never just the first.)
+            // operator, never just the first.) Case-insensitive arms wrap
+            // the expression in LOWER(...) below, so the push lives in
+            // each arm rather than here.
+
+            // 12.8 case-insensitive string operators inside `_json`
+            // (original implementation): LOWER on the extracted text,
+            // lowercased bind; non-string compare refuses typed.
+            if matches!(
+                operator.as_str(),
+                "_ieq" | "_nieq" | "_icontains" | "_nicontains"
+            ) {
+                let Some(text) = compare.as_str() else {
+                    return Err(invalid_query(format!(
+                        "Invalid filter operator \"{operator}\" inside _json: expected a string value"
+                    )));
+                };
+                let (sql_op, bind) = match operator.as_str() {
+                    "_ieq" => ("=", text.to_lowercase()),
+                    "_nieq" => ("<>", text.to_lowercase()),
+                    "_icontains" => ("LIKE", like_value(compare, true, true).to_lowercase()),
+                    _ => ("NOT LIKE", like_value(compare, true, true).to_lowercase()),
+                };
+                fragment.push_str(&format!("LOWER({}) {sql_op} ?", expression.text));
+                binds.extend(expression.binds);
+                binds.push(Value::String(bind));
+                continue;
+            }
+
             fragment.push_str(&expression.text);
             binds.extend(expression.binds);
 
@@ -1741,5 +1773,58 @@ mod failopen_tests {
         let (schema, _meta) = schema_and_meta();
         let mut statement = Statement::new(Dialect::Sqlite);
         assert!(statement.column_for_path(&schema, "posts", &[]).is_err());
+    }
+
+    /// Directus 12.8.0 case-insensitive string operators (`_ieq`,
+    /// `_nieq`, `_nicontains`): LOWER-wrapped column, lowercased bind,
+    /// null `_ieq`/`_nieq` keep the null-family meaning, and a
+    /// non-string compare refuses typed instead of dropping.
+    #[test]
+    fn case_insensitive_operators_lower_and_bind_lowercased() {
+        let (schema, meta) = schema_and_meta();
+        for (filter, needle, bind) in [
+            (
+                json!({"views": {"_ieq": "Directus"}}),
+                "LOWER(",
+                Some(json!("directus")),
+            ),
+            (
+                json!({"views": {"_nieq": "Directus"}}),
+                "<> ?",
+                Some(json!("directus")),
+            ),
+            (
+                json!({"views": {"_nicontains": "RECT"}}),
+                "NOT LIKE ?",
+                Some(json!("%rect%")),
+            ),
+            (json!({"views": {"_ieq": null}}), "IS NULL", None),
+            (json!({"views": {"_nieq": null}}), "IS NOT NULL", None),
+        ] {
+            let mut statement = Statement::new(Dialect::Sqlite);
+            build_where(&mut statement, &schema, "posts", &meta, Some(&filter), None)
+                .expect("lowers");
+            assert!(
+                statement.where_.contains(needle),
+                "{filter} must render {needle}, got {:?}",
+                statement.where_
+            );
+            if let Some(bind) = bind {
+                assert_eq!(statement.where_binds, vec![bind], "{filter}");
+            } else {
+                assert!(statement.where_binds.is_empty(), "{filter}");
+            }
+        }
+        for filter in [
+            json!({"views": {"_ieq": 42}}),
+            json!({"views": {"_nieq": true}}),
+            json!({"views": {"_ieq": ["a"]}}),
+        ] {
+            let mut statement = Statement::new(Dialect::Sqlite);
+            assert!(
+                build_where(&mut statement, &schema, "posts", &meta, Some(&filter), None).is_err(),
+                "{filter} must refuse typed"
+            );
+        }
     }
 }

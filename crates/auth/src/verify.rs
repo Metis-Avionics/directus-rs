@@ -465,7 +465,21 @@ async fn verify_token_mode(
                 .await
                 .map_err(db_error_to_service)?;
             let matched = !legacy.is_empty();
-            (legacy, matched)
+            if matched {
+                (legacy, true)
+            } else {
+                // TOCTOU: a concurrent first use may have upgraded
+                // the stored plaintext to its hash between our two
+                // lookups. Retry the hashed lookup once before
+                // refusing — if the upgrade landed before the
+                // plaintext lookup, this hits; if it lands after,
+                // the plaintext lookup would have matched.
+                let retry = db
+                    .fetch_rows(&lookup(&hashed))
+                    .await
+                    .map_err(db_error_to_service)?;
+                (retry, false)
+            }
         } else {
             (rows, false)
         };
@@ -972,14 +986,14 @@ pub async fn fetch_policy_globals(
             continue;
         }
 
-        let row_admin = to_boolean(row.get("admin_access"));
-        let row_app = to_boolean(row.get("app_access"));
+        let row_admin = to_boolean(row.get("admin_access"))?;
+        let row_app = to_boolean(row.get("app_access"))?;
 
         admin = admin || row_admin;
         app = app || admin || row_app;
         // No early break on admin: a later row may carry
         // enforce_tfa, and skipping it would silently drop the gate.
-        enforce_tfa = enforce_tfa || to_boolean(row.get("enforce_tfa"));
+        enforce_tfa = enforce_tfa || to_boolean(row.get("enforce_tfa"))?;
     }
 
     Ok(PolicyGlobals {
@@ -989,12 +1003,53 @@ pub async fn fetch_policy_globals(
     })
 }
 
-fn to_boolean(value: Option<&Value>) -> bool {
+#[cfg(test)]
+mod failopen_bool_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn policy_boolean_true_spellings_are_not_silently_false() {
+        // enforce_tfa="TRUE" reading false drops the TFA gate.
+        assert!(to_boolean(Some(&json!("TRUE"))).unwrap());
+        assert!(to_boolean(Some(&json!(" true "))).unwrap());
+        assert!(to_boolean(Some(&json!("on"))).unwrap());
+        assert!(to_boolean(Some(&json!(1.0))).unwrap());
+        assert!(!to_boolean(Some(&json!("false"))).unwrap());
+        assert!(!to_boolean(Some(&json!(0))).unwrap());
+        assert!(to_boolean(Some(&json!("yes"))).is_err());
+        assert!(to_boolean(Some(&json!(2))).is_err());
+        assert!(!to_boolean(None).unwrap());
+    }
+}
+
+/// Policy boolean cell, fail-closed on type confusion (fail-open
+/// hunt 2026-12-26, auth_login_attempts precedent): absent/NULL =
+/// false; recognised true/false spellings (case-insensitive,
+/// trimmed, `on`/`off`, 1/0 incl. 1.0) parse; anything else
+/// present refuses loud. Previously `enforce_tfa="TRUE"` read
+/// false and silently dropped the TFA gate, and a garbage cell
+/// silently disabled whichever flag it carried.
+fn to_boolean(value: Option<&Value>) -> Result<bool, DbError> {
     match value {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64() == Some(1),
-        Some(Value::String(text)) => matches!(text.as_str(), "true" | "1"),
-        _ => false,
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(1.0) => Ok(true),
+            Some(0.0) => Ok(false),
+            _ => Err(DbError::Configuration(format!(
+                "policy boolean cell is not 0/1: {n}"
+            ))),
+        },
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" => Ok(true),
+            "false" | "0" | "off" | "" => Ok(false),
+            _ => Err(DbError::Configuration(format!(
+                "policy boolean cell is not a boolean: {text:?}"
+            ))),
+        },
+        Some(other) => Err(DbError::Configuration(format!(
+            "policy boolean cell is not a boolean: {other}"
+        ))),
     }
 }
 

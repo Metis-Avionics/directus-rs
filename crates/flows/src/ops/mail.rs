@@ -396,6 +396,21 @@ impl EmailRateLimiter {
             .buckets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // DOS-B-08 (threat hunt 2026-12-25): bucket map hard cap —
+        // deleted flows' buckets previously leaked for process life.
+        // At the cap the oldest-refilled eighth is evicted in one
+        // pass; an evicted flow re-seeds full, bounded memory wins.
+        const MAX_TRACKED_FLOWS: usize = 65_536;
+        if !buckets.contains_key(key) && buckets.len() >= MAX_TRACKED_FLOWS {
+            let evict = (MAX_TRACKED_FLOWS / 8).max(1);
+            let mut refills: Vec<u64> = buckets
+                .values()
+                .map(|bucket| bucket.last_refill_ms)
+                .collect();
+            refills.sort_unstable();
+            let cutoff = refills.get(evict - 1).copied().unwrap_or(u64::MAX);
+            buckets.retain(|_, bucket| bucket.last_refill_ms > cutoff);
+        }
         let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
             tokens: f64::from(self.points),
             last_refill_ms: now_ms,

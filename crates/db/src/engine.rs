@@ -324,16 +324,35 @@ impl Db {
     /// per the fork's service shape. The scope commits when this returns `Ok`
     /// and rolls back otherwise.
     pub async fn execute_in_transaction(&self, statements: &[crate::Sql]) -> Result<(), DbError> {
+        self.execute_in_transaction_affected(statements)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Db::execute_in_transaction`] returning per-statement
+    /// rows-affected (lane C race hunt 2026-12-25): write paths whose
+    /// WHERE carries an authorization predicate must prove the row
+    /// still matched at write time — 0 affected is the TOCTOU refusal
+    /// signal, never a silent success.
+    pub async fn execute_in_transaction_affected(
+        &self,
+        statements: &[crate::Sql],
+    ) -> Result<Vec<u64>, DbError> {
         let mut tx = self.begin_transaction().await?;
+        let mut affected = Vec::with_capacity(statements.len());
 
         for statement in statements {
-            if let Err(error) = tx.execute(statement).await {
-                tx.rollback().await;
-                return Err(error);
+            match tx.execute_affected(statement).await {
+                Ok(rows) => affected.push(rows),
+                Err(error) => {
+                    tx.rollback().await;
+                    return Err(error);
+                }
             }
         }
 
-        tx.commit().await
+        tx.commit().await?;
+        Ok(affected)
     }
 
     /// Begin an explicit single-request transaction scope. Dropping the scope
@@ -513,14 +532,23 @@ impl Transaction<'_> {
 
     /// Execute one fragment inside the scope.
     pub async fn execute(&mut self, sql: &crate::Sql) -> Result<(), DbError> {
+        self.execute_affected(sql).await.map(|_| ())
+    }
+
+    /// Execute one fragment, returning rows affected. Oracle's driver
+    /// surface here does not report a count, so it returns 1
+    /// (unknown-as-applied, recorded residual — predicate-checked
+    /// writes on oracle cannot distinguish a predicate miss).
+    pub async fn execute_affected(&mut self, sql: &crate::Sql) -> Result<u64, DbError> {
         match &mut self.inner {
             TxInner::Postgres(tx) => {
                 let text = sql.resolve(|i| format!("${i}"));
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
-                query
+                let result = query
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
+                Ok(result.rows_affected())
             }
             TxInner::MySql(tx) => {
                 // Knex runs DML inside `` START TRANSACTION `` scopes on mysql2
@@ -531,17 +559,19 @@ impl Transaction<'_> {
                 let text = sql.resolve(|_| "?".to_string());
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
-                query
+                let result = query
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
+                Ok(result.rows_affected())
             }
             TxInner::Sqlite(tx) => {
                 let text = sql.resolve(|_| "?".to_string());
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
-                query
+                let result = query
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
+                Ok(result.rows_affected())
             }
             #[cfg(feature = "mssql")]
             TxInner::MsSql(tx) => {
@@ -552,9 +582,10 @@ impl Transaction<'_> {
                 let text = sql.resolve(|_| "?".to_string());
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
-                query
+                let result = query
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
+                Ok(result.rows_affected())
             }
             #[cfg(feature = "oracle")]
             TxInner::Oracle(tx) => {
@@ -579,9 +610,9 @@ impl Transaction<'_> {
                 .map_err(|e| DbError::Oracle(format!("join: {e}")))?;
                 *tx = Some(conn);
                 result?;
+                Ok(1)
             }
         }
-        Ok(())
     }
 
     /// Commits the transaction (each dialect's own commit). Consumes the tx.

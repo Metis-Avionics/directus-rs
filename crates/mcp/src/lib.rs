@@ -32,8 +32,8 @@
 //! | OAuth lane checks: header-only transport, `mcp:access` scope, audience `PUBLIC_URL/mcp` | [`auth`] scaffold seam — typed decision + loud M4 valve (login endpoint lands it) |
 //! | settings gate `mcp_enabled` ("MCP must be enabled") | [`gates::McpSettings`] (env scaffold until the settings-table read lands M4) |
 //! | rate limiters ahead of authenticate | [`rate_limit`] — daf-resilience `TokenBucket`, the probed fixed-window fork mapping |
-//! | tool catalog `ALL_TOOLS` (12 tools) + registry root tools | [`inventory`] + [`handler::DirectusMcpServer`] |
-//! | `/.well-known/*` OAuth discovery, `/mcp-oauth/clients` admin CRUD | fork-side; Rust mirror planned M4 (recorded, not faked) |
+//! | tool catalog `ALL_TOOLS` (11 tools; 12.8.0 removed `system-prompt`) + registry root tools | [`inventory`] + [`handler::DirectusMcpServer`] |
+//! | `/.well-known/*` OAuth discovery (12.8.0: OAuth+CIMD on by default, MCP opt-in, DCR off) | [`oauth`] metadata + fail-closed authorize/token/register valves, mounted only when OAuth is effectively on; full OAuth + `/mcp-oauth/clients` admin CRUD remain M4 |
 //!
 //! ## Mounting
 //!
@@ -49,6 +49,7 @@ pub mod auth;
 pub mod gates;
 pub mod handler;
 pub mod inventory;
+pub mod oauth;
 pub mod rate_limit;
 pub mod router;
 

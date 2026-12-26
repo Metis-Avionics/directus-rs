@@ -8,8 +8,8 @@
 //! * `tools/list` — the catalog (legacy `ALL_TOOLS`, or registry root tools
 //!   when the request rode `?tool_mode=registry`, read from the http parts
 //!   extension rmcp injects);
-//! * `tools/call` — tool gates in fork order (existing-tool → system-prompt
-//!   enablement → admin gate → `allowDeletes` delete gate), then the
+//! * `tools/call` — tool gates in fork order (existing-tool → admin
+//!   gate → `allowDeletes` delete gate), then the
 //!   DataAccess call (never storage, never a raw db handle);
 //! * `prompts/list` / `prompts/get` — the `mcp_prompts_collection` gate;
 //! * every failure renders the fork's `toExecutionError` shape: `isError`
@@ -222,12 +222,10 @@ pub(crate) fn dispatch_tool(
         None => return unknown_tool_result(name),
     };
 
-    // Fork gate 1: system-prompt removal (`systemPromptEnabled` off).
-    if name == "system-prompt" && !server.settings.system_prompt_enabled {
-        return unknown_tool_result(name);
-    }
+    // 12.8.0: no system-prompt gate — the tool itself is removed from
+    // the catalog, so the lookup above already refuses it as unknown.
 
-    // Fork gate 2: the admin tool gate (`accountability.admin`).
+    // Fork gate: the admin tool gate (`accountability.admin`).
     if !accountability.admin && spec.admin_only {
         return forbidden_admin_result();
     }
@@ -365,7 +363,7 @@ fn registry_root_call(
             // stack and caller accountability as legacy dispatch. It
             // previously called DataAccess directly as a fabricated
             // public loopback identity, skipping the admin/delete/
-            // system-prompt gates — contained only while the sole
+            // admin/delete gates — contained only while the sole
             // root-exposure tool is read-only and DataAccess valves.
             let _ = spec;
             dispatch_tool(server, inner, inner_args, accountability)
@@ -576,20 +574,20 @@ mod tests {
         }
     }
 
-    fn settings(enabled: bool, system_prompt: bool) -> McpSettings {
+    fn settings(enabled: bool) -> McpSettings {
         McpSettings {
             mcp_enabled: enabled,
-            mcp_oauth_enabled: false,
+            mcp_oauth_enabled: true,
+            mcp_oauth_cimd_enabled: true,
+            mcp_oauth_dcr_enabled: false,
             allow_deletes: false,
             prompts_collection: None,
-            system_prompt: None,
-            system_prompt_enabled: system_prompt,
             public_url: String::new(),
         }
     }
 
     fn server(access: Arc<dyn DataAccess + Send + Sync>) -> DirectusMcpServer {
-        DirectusMcpServer::new(settings(true, true), access)
+        DirectusMcpServer::new(settings(true), access)
     }
 
     fn admin() -> Accountability {
@@ -599,6 +597,7 @@ mod tests {
             Vec::new(),
             true,
             true,
+            None,
             None,
             "127.0.0.1",
         )
@@ -704,6 +703,7 @@ mod tests {
             false,
             true,
             None,
+            None,
             "127.0.0.1",
         );
         let response = dispatch_tool(
@@ -766,12 +766,12 @@ mod tests {
         assert!(access.drained().is_empty(), "no DataAccess call may ride");
     }
 
-    /// `systemPromptEnabled` off removes the system-prompt tool (unknown
-    /// toolset member, exactly as the fork's legacy branch renders).
+    /// 12.8.0: the `system-prompt` tool is removed — unknown toolset
+    /// member for every caller, admin included, with no setting that
+    /// resurrects it.
     #[test]
-    fn disabled_system_prompt_is_unknown_tool() {
-        let handler =
-            DirectusMcpServer::new(settings(true, false), Arc::new(RecordingAccess::new()));
+    fn system_prompt_tool_absent_12_8() {
+        let handler = DirectusMcpServer::new(settings(true), Arc::new(RecordingAccess::new()));
         let response =
             dispatch_tool(&handler, "system-prompt", None, &admin()).expect("refusal is a value");
         let errors = error_array(response);

@@ -489,6 +489,16 @@ impl Engine<'_> {
             }
         }
 
+        // Lane A: aggregate/groupBy honours limit/offset like the
+        // root read (previously every group materialised regardless
+        // of `limit`). Absent limit -> QUERY_LIMIT_DEFAULT.
+        let limit = match query.limit {
+            Some(-1) => None,
+            Some(limit) => Some(limit),
+            None => Some(QUERY_LIMIT_DEFAULT),
+        };
+        statement.limit_offset(limit, Some(query.effective_offset()));
+
         let sql = statement.into_sql();
         let rows = self.db.fetch_rows(&sql).await.map_err(db_error)?;
 
@@ -652,61 +662,152 @@ impl Engine<'_> {
         insert.push_raw(&placeholders);
         insert.push_raw(")");
 
-        // Binds ride the fragment (marker order), never inline text.
-        insert.binds = bind_values;
-
-        self.db
-            .execute_in_transaction(&[insert])
-            .await
-            .map_err(db_error)?;
-
-        // Read-back: the created row (fork: readByQuery on the new key). The
-        // SELECT names the registry's fields in order — NOT `SELECT *`: the
-        // fork re-serves the row through readByQuery, whose column order is
-        // the schema's field order (introspection order — DDL order on
-        // pg/sqlite, MySQL's alphabetical dictionary order on mysql), and a
-        // raw `SELECT *` would ride the table's definition order instead.
-        let mut select = Sql::empty();
-        select.push_raw(if self.dialect() == Dialect::MsSql {
-            // knex-mssql lowering: `SELECT TOP (1) …` (the limit renders in
-            // the prefix; no LIMIT suffix exists in T-SQL).
-            "SELECT TOP (1) "
-        } else {
-            "SELECT "
-        });
-        select.push_raw(
-            &meta
-                .field_order
-                .iter()
-                .map(|field| self.dialect().quote_identifier(field))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        select.push_raw(" FROM ");
-        select.push_raw(&self.dialect().quote_identifier(collection));
-        select.push_raw(" ORDER BY ");
-        select.push_raw(&self.dialect().quote_identifier(&meta.primary));
-        select.push_raw(" DESC");
-        if self.dialect() == directus_db::Dialect::Oracle {
-            // oracle rung (CONTRACT.toml [rung.oracle]): knex-oracle has no
-            // LIMIT — the newest-row read-back rides the fork's limit-only
-            // ROWNUM wrap spell ("select * from (…) where rownum <= 1").
-            select.text = format!("select * from ({}) where rownum <= 1", select.text);
-        } else {
-            select.push_raw(" LIMIT 1");
-        }
-
-        let rows = self.db.fetch_rows(&select).await.map_err(db_error)?;
-
-        // json shaping on the created row
-        let mut row = rows.into_iter().next().unwrap_or_default();
-        for (key, value) in row.iter_mut() {
-            if let Some(field) = meta.fields.get(key) {
-                crate::lower::shape_payload_value(Some(field), value);
+        // Lane C race hunt (2026-12-25): the read-back key MUST come
+        // from the insert itself. The previous shape committed, then
+        // selected ORDER BY pk DESC LIMIT 1 — concurrent creators
+        // received each other's rows (unmasked, incl. ungranted
+        // fields), and an explicit low pk returned a pre-existing
+        // row. RETURNING / OUTPUT / LAST_INSERT_ID pin the key to
+        // this statement inside the same transaction scope.
+        let pk_quoted = self.dialect().quote_identifier(&meta.primary);
+        let mut tx = self.db.begin_transaction().await.map_err(db_error)?;
+        let key: String = match self.dialect() {
+            Dialect::Postgres | Dialect::CockroachDb | Dialect::Redshift | Dialect::Sqlite => {
+                insert.push_raw(" RETURNING ");
+                insert.push_raw(&pk_quoted);
+                insert.push_raw(" AS ");
+                insert.push_raw(&self.dialect().quote_identifier("__created_pk"));
+                insert.binds = bind_values;
+                let rows = match tx.fetch_rows(&insert).await {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        tx.rollback().await;
+                        return Err(db_error(error));
+                    }
+                };
+                rows.into_iter()
+                    .next()
+                    .and_then(|row| row.get("__created_pk").cloned())
+                    .map(|value| match value {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    })
+                    .ok_or(DirectusError::Internal)?
             }
-        }
+            Dialect::MsSql => {
+                // OUTPUT rides between the column list and VALUES in
+                // T-SQL; rebuild the fragment in that order.
+                let mut output_insert = Sql::empty();
+                output_insert.push_raw("INSERT INTO ");
+                output_insert.push_raw(&self.dialect().quote_identifier(collection));
+                output_insert.push_raw(" (");
+                output_insert.push_raw(&columns);
+                output_insert.push_raw(") OUTPUT INSERTED.");
+                output_insert.push_raw(&pk_quoted);
+                output_insert.push_raw(" AS ");
+                output_insert.push_raw(&self.dialect().quote_identifier("__created_pk"));
+                output_insert.push_raw(" VALUES (");
+                output_insert.push_raw(&placeholders);
+                output_insert.push_raw(")");
+                output_insert.binds = bind_values;
+                let rows = match tx.fetch_rows(&output_insert).await {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        tx.rollback().await;
+                        return Err(db_error(error));
+                    }
+                };
+                rows.into_iter()
+                    .next()
+                    .and_then(|row| row.get("__created_pk").cloned())
+                    .map(|value| match value {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    })
+                    .ok_or(DirectusError::Internal)?
+            }
+            Dialect::MySql => {
+                insert.binds = bind_values;
+                if let Err(error) = tx.execute(&insert).await {
+                    tx.rollback().await;
+                    return Err(db_error(error));
+                }
+                // Same connection, same scope: LAST_INSERT_ID is this
+                // insert's key even under concurrent creators. An
+                // explicit pk in the payload wins over the identity.
+                if let Some(explicit) = fields.get(&meta.primary) {
+                    match explicit {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    }
+                } else {
+                    let rows = match tx
+                        .fetch_rows(&Sql::raw("SELECT LAST_INSERT_ID() AS __created_pk"))
+                        .await
+                    {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            tx.rollback().await;
+                            return Err(db_error(error));
+                        }
+                    };
+                    rows.into_iter()
+                        .next()
+                        .and_then(|row| row.get("__created_pk").cloned())
+                        .map(|value| match value {
+                            Value::String(text) => text,
+                            other => other.to_string(),
+                        })
+                        .ok_or(DirectusError::Internal)?
+                }
+            }
+            Dialect::Oracle => {
+                // Recorded residual: the oracle driver surface here
+                // has no RETURNING bind-out, so the key rides an
+                // explicit payload pk or the in-scope max(pk) probe.
+                // Concurrent oracle creators without explicit pks can
+                // still cross read-backs — labelled, not hidden.
+                insert.binds = bind_values;
+                if let Err(error) = tx.execute(&insert).await {
+                    tx.rollback().await;
+                    return Err(db_error(error));
+                }
+                if let Some(explicit) = fields.get(&meta.primary) {
+                    match explicit {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    }
+                } else {
+                    let mut probe = Sql::empty();
+                    probe.push_raw("SELECT max(");
+                    probe.push_raw(&pk_quoted);
+                    probe.push_raw(") AS ");
+                    probe.push_raw(&self.dialect().quote_identifier("__created_pk"));
+                    probe.push_raw(" FROM ");
+                    probe.push_raw(&self.dialect().quote_identifier(collection));
+                    let rows = match tx.fetch_rows(&probe).await {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            tx.rollback().await;
+                            return Err(db_error(error));
+                        }
+                    };
+                    rows.into_iter()
+                        .next()
+                        .and_then(|row| row.get("__created_pk").cloned())
+                        .map(|value| match value {
+                            Value::String(text) => text,
+                            other => other.to_string(),
+                        })
+                        .ok_or(DirectusError::Internal)?
+                }
+            }
+        };
+        tx.commit().await.map_err(db_error)?;
 
-        Ok(Value::Object(row))
+        // Read-back by the inserted key only (registry field order +
+        // shaping ride read_back_by_key).
+        self.read_back_by_key(collection, &key).await
     }
 
     /// Key bind with the PG uuid cast (sqlx declares text; the fork's
@@ -727,6 +828,42 @@ impl Engine<'_> {
             }
             _ => sql.push_bind(Value::String(key.to_owned())),
         }
+    }
+
+    /// Lane C race hunt (2026-12-25): fold the gate rows' merged
+    /// permission filter into the write WHERE as a pk subquery, so
+    /// authorization is re-proved by the database at write time.
+    /// The pre-write visibility read alone is a TOCTOU window (batch
+    /// prepare + writer-gate queue widen it to seconds): a row that
+    /// leaves the filter — or a permission revoked — between check
+    /// and write must affect 0 rows, which callers treat as refusal.
+    /// The derived-table wrap keeps MySQL from rejecting an UPDATE
+    /// whose subquery reads the target table (error 1093).
+    fn push_permission_predicate(
+        &self,
+        statement: &mut Sql,
+        collection: &str,
+        meta: &RegistryCollection,
+    ) -> Result<(), DirectusError> {
+        let Some(filter) = self.merged_permission_filter()? else {
+            return Ok(());
+        };
+        let mut sub = crate::lower::Statement::new(self.dialect());
+        sub.set_from(collection);
+        sub.select_column(collection, &meta.primary, None);
+        build_where(&mut sub, self.schema, collection, meta, None, Some(&filter))?;
+        let sub_sql = sub.into_sql();
+        statement.push_raw(" AND ");
+        statement.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        statement.push_raw(" IN (SELECT ");
+        statement.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        statement.push_raw(" FROM (");
+        statement.push_raw(&sub_sql.text);
+        statement.push_raw(") AS ");
+        statement.push_raw(&self.dialect().quote_identifier("__perm_scope"));
+        statement.push_raw(")");
+        statement.binds.extend(sub_sql.binds);
+        Ok(())
     }
 
     /// One UPDATE statement for `key` (batch callers compose several into
@@ -791,6 +928,7 @@ impl Engine<'_> {
         statement.push_raw(&self.dialect().quote_identifier(&meta.primary));
         statement.push_raw(" = ");
         self.push_key_bind(&mut statement, meta, key);
+        self.push_permission_predicate(&mut statement, collection, meta)?;
         Ok(statement)
     }
 
@@ -809,6 +947,7 @@ impl Engine<'_> {
         statement.push_raw(&self.dialect().quote_identifier(&meta.primary));
         statement.push_raw(" = ");
         self.push_key_bind(&mut statement, meta, key);
+        self.push_permission_predicate(&mut statement, collection, meta)?;
         Ok(statement)
     }
 

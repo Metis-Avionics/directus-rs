@@ -112,17 +112,10 @@ impl McpToolSpec {
     }
 }
 
-/// The fork's `ALL_TOOLS` — the 12 legacy tools, in fork order.
-pub const TOOLS: [McpToolSpec; 12] = [
-    tool(
-        "system-prompt",
-        "Returns the AI usage guidance configured by this project's administrator, if any.",
-        hints("Directus - System Prompt", false, false),
-        false,
-        ReadRule::Always,
-        false,
-        Exposure::Catalog,
-    ),
+/// The fork's `ALL_TOOLS` — the 11 legacy tools, in fork order.
+/// Directus 12.8.0 removed the `system-prompt` tool (and its two
+/// settings); it is absent here unconditionally, not gated.
+pub const TOOLS: [McpToolSpec; 11] = [
     tool(
         "items",
         "Reads and changes items in user collections. Use for content records like articles, products, pages, and other non-system collection data.",
@@ -304,6 +297,14 @@ mod tests {
         );
     }
 
+    /// 12.8.0: the `system-prompt` tool is removed, unconditionally.
+    #[test]
+    fn system_prompt_tool_is_absent_12_8() {
+        assert!(TOOLS.iter().all(|spec| spec.name != "system-prompt"));
+        assert!(find_spec("system-prompt").is_none());
+        assert_eq!(TOOLS.len(), 11);
+    }
+
     /// Legacy catalog has no root exposure except the schema tool
     /// (`exposure: 'root'` — tools/schema/index.ts:99).
     #[test]
@@ -323,7 +324,7 @@ mod tests {
         assert!(ROOT_TOOLS[0].is_read_only(None));
         assert!(!ROOT_TOOLS[1].is_read_only(None));
         // Action tools: reads are read-only, deletes are not.
-        let items = &TOOLS[1];
+        let items = &TOOLS[0];
         assert_eq!(items.name, "items");
         assert!(items.is_read_only(Some("read")));
         assert!(!items.is_read_only(Some("delete")));

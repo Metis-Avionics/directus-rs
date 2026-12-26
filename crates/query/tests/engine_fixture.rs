@@ -279,8 +279,16 @@ async fn sort_limit_offset_page_match_capture() {
         json!([{"title": "parity gamma"}, {"title": "parity delta"}])
     );
 
+    // Lane A hard cap: limit=-1 refuses at sanitize (bounded-gate
+    // divergence from the fork's unbounded read); a bounded limit
+    // still returns every fixture row.
+    let capped = directus_query::sanitize_query(
+        &directus_query::parse_qs("fields=title&sort=id&limit=-1"),
+        &directus_query::QueryLimits::default(),
+    );
+    assert!(capped.is_err(), "limit=-1 must refuse under the hard cap");
     let unlimited: Value = Value::Array(
-        e.read_by_query("blog_posts", &query_from("fields=title&sort=id&limit=-1"))
+        e.read_by_query("blog_posts", &query_from("fields=title&sort=id&limit=100"))
             .await
             .unwrap(),
     );

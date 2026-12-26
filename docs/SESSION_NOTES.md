@@ -1802,6 +1802,83 @@ same lane (below), not copied forward.
 - Custom permission rows for non-admin file writes not honoured
   (admin/app only); tiff/avif transform valve; no tus resumable.
 
+## 2026-12-25 GraphQL rung (local branch, not pushed)
+
+**done**
+- Full GraphQL: `/graphql` items + `/graphql/system`, permission-
+  filtered schema (unreadable collection = absent root = validation
+  error), list/by-id/aggregated, filter/sort/limit/offset/page/
+  search/deep, variables/aliases/fragments/directives, create/
+  update/delete item+batch mutations, system roots/mutations,
+  users_me, settings, introspection subset. Execution reuses REST
+  item/management handlers (same gate/writer/masking).
+- Differential Node 11.17.4: status 54/54, body 53/54 normalized;
+  sole diff pre-existing oauth system-collection synthesis in
+  collections list. PG 16.16 proof items/system/mutations.
+
+**next**
+- Leo: merge decision with parallel rungs; full gate.
+
+**risks**
+- Batch create not atomic (per-row handler loop); subscriptions/
+  persisted queries refuse typed; introspection subset.
+## 2026-12-25 nested relational writes rung (local branch, not pushed)
+
+**done**
+- m2o object / o2m array + structure payloads on item create/update
+  (incl. update-many rows), one transaction, per-collection
+  create/update/delete gates + validation, omitted o2m children
+  unlink, pk-only/missing-pk upsert-create (oracle semantics),
+  depth/row caps, duplicate child pk refusal, m2m junction valve.
+- Node differential + Postgres proof in pack
+  `directus-nested-relational-2026-12-25`.
+
+**next**
+- Leo: merge with GraphQL rung; m2m junction payloads; full gate.
+
+**risks**
+- Malformed m2o array refuses typed (Node creates empty related);
+  batch nested rows commit per-row tree, scalar batch one tx.
+## 2026-12-25 schema diff/apply rung (local branch, not pushed)
+
+**done**
+- Snapshot/diff/apply completion on files-assets `6ebadd9`:
+  oracle-shaped snapshot, deep-diff, hash-verified one-transaction
+  apply (collections/fields/relations create/delete, meta updates).
+- Differential Node 11.17.4: status 24/24, body 19/24. PG 16.16
+  apply proof incl. relation FK; null-bind cast fix in meta inserts.
+- Scoped gates in pack README. Full `cargo xtask ci` owed.
+
+**next**
+- Leo: merge decision; full gate; GraphQL/Studio rungs.
+
+**risks**
+- Field schema-shape alter, systemFields apply, sqlite relation
+  delete refuse typed (ledgered valves, no partial apply).
+## 2026-12-25 import/export + tus + utils rung (local branch, not pushed)
+
+**done**
+- `utils.rs`: random/string + hash generate/verify (oracle-open in
+  11.17.4), cache/clear admin-only, sort (update-gated, `to` = target
+  item pk), export (204 + async-swallow delivery to file library,
+  json/csv/xml/yaml oracle serializers), import (multipart JSON/CSV,
+  create-gated per row, upsert by pk, one transaction), revert valve.
+- `tus.rs`: env-gated `TUS_ENABLED` (default off = oracle 404),
+  creation/HEAD/PATCH/DELETE, admin-only legs, offset-exact.
+- Differential Node 11.17.4 SQLite: status 69/75, body 69/75;
+  utils/import/export 59/59, tus 10/16 (oracle admin create refuses
+  every probed metadata shape `INVALID_METADATA` — unresolved cell,
+  protocol-correct implementation ledgered). PG 16.16 replay pass.
+  Pack `directus-parity-continue-2026-12-25/lanes/import-export-tus`.
+
+**next**
+- Leo: merge decision; resolve oracle tus metadata shape (Studio
+  capture); 12.8 utils delta (collection-less import, hash removal).
+
+**risks**
+- Export delivery admin-only (files-create posture); relational
+  import, tus expiry/checksum/concatenation, revision revert absent
+  typed valves. Full `cargo xtask ci` owed on merged tip.
 ## 2026-12-25 THC-01..04 static fix (local branch, not pushed)
 
 **done** Owner/row scoping + admin-only GraphQL/flows/operations/
@@ -1838,3 +1915,168 @@ Corpus jsonl in reports/. Static/unit scope labelled in report.
 **next** Leo merge decision; live/oracle differential; full gate.
 **risks** No nested selections/fragments/directives/mutations/
 anon GraphQL; in-process row gating, no SQL pushdown.
+
+## 2026-12-25 threat-hunt A+B+C reconciliation + settings masking (local, not pushed)
+
+**done** Defensive line `37e86a2` + lane A `5ed21fd` + B `7ca8e43`
++ C `37081e6` merged in isolated clone, overlaps decided once:
+one bounded argon2 gate (4 permits, spawn_blocking, 2s shed;
+defensive throttle + no lockout-suspension kept, fork limiter not
+reintroduced); transform input 25Mpx/output 16.7Mpx strictest
+union; identity invalidation prefix planes + /shares, success
+only; QUERY_LIMIT hard cap 10,000 is ceiling operator config may
+only lower (limit=-1 refuses); management list cap 1,000,
+activity admin-only. Settings credential masking
+(NODECVE-02/03): credential-shaped settings values never serve,
+headers hidden from app. Fail-open sweep: GraphQL materialisation
+cap, positional create read-back removed, schema snapshot/diff
+DB errors propagate. Double-insert merge artefact in permissions
+batch removed.
+**next** Full `cargo xtask ci` uncontended; PG differential;
+nested/schema/full-GraphQL branch merge decisions (Leo);
+36-advisory disposition ledger.
+**risks** Scoped gates only (api/auth/query); in-process
+registries unchanged; GraphQL over-cap tables refuse until
+SQL pushdown/pagination.
+## 2026-12-25 Directus 12.8.0 delta (local branch, not pushed)
+
+**done** Base defensive-merged `37e86a2` (GraphQL rung `ccebb2f`
+merge attempted, conflicts in management.rs/SESSION_NOTES, aborted —
+defensive line kept). Case-insensitive filter operators completed
+(GraphQL + `_json` inner; SQL/validation already carried them);
+MCP OAuth+CIMD default-on config, discovery + fail-closed valves,
+system-prompt tool/settings removed; `inactive-license` gate +
+settings licence-key rejection + admin-only divergence-labelled
+`GET /license/status` (own state, fail-closed unknown).
+**next** Scoped gates labelled in lane report; full `cargo xtask ci`
+owed uncontended; Leo merge decision vs `ccebb2f`.
+**risks** Full OAuth/CIMD fetch, licence resolution, MCP protocol
+2026-07-28 format, `_some`/`_none` application not implemented
+(valves/labels in code + CONFORMANCE.md).
+## 2026-12-25 websockets + GraphQL subscriptions rung (local branch, not pushed)
+
+**done**
+- REST `/websocket` + GraphQL-ws `/graphql` controllers behind
+  `WEBSOCKETS_ENABLED` (fork default off): handshake/strict/public
+  auth (access_token, email+password, refresh_token), subscribe
+  init + create/update/delete dispatch, permission-filtered
+  re-read through the items gate (row filter + field mask),
+  heartbeat ping/pong with deadline close, typed error frames,
+  bounded conns/messages/rate/subscriptions, lag closure.
+- GraphQL `subscription { <collection>_mutated { key event data } }`
+  next frames, connection_init/ack/ping/pong/complete, typed
+  validation refusals; queries/mutations over WS refuse typed.
+- Items create/update/delete (one + batch) publish bus events
+  after commit.
+
+**next**
+- Leo: merge decision; full gate; differential evidence in pack.
+
+**risks**
+- Items-over-WS CRUD, logs/collab, system-collection payloads,
+  cross-process bus, mid-connection token-expiry re-auth unbuilt
+  (typed refusals / ledgered). Delete dispatch carries keys only
+  (fork shape); subscribe-time permission probe refuses no-access
+  subscribers the fork would register.
+## 2026-12-26 extensions/import-export advance (local branch, not pushed)
+
+**done**
+- Tus metadata RESOLVED: comma-no-space separator + required
+  `filename_download` (comma-space was the whole blocker).
+  Oracle-shaped refusals/Location/conflict/not-found/title in
+  `tus.rs`; id/replace_id never replaces (advisory), storage
+  metadata valves.
+- Storage typed valves (`storage.rs`): non-local default refuses
+  boot, named-location uploads valve, no silent local fallback.
+- Flows cap: opt-in `ENTITLEMENT_FLOWS_LIMIT` labelled seam;
+  unset = 11.17.4 parity, recorded 12.8 Core divergence.
+- Evidence: `directus-parity-automate-2026-12-26/lanes/extensions-import-export/`
+  (tus-probe{,2,3}.log/json). Extensions/Studio slice remains on
+  stale `bff35ce` base — union merge is the integration lane's;
+  exec/request/ext-host execution-risk block unchanged.
+
+**next**
+- Union merge + differential replay (tus correct-shape cells) +
+  full `cargo xtask ci` on merged tip; PG replay of tus lifecycle.
+
+**risks**
+- Storage drivers unimplemented valves; tus expiry/checksum/
+  concatenation absent; Studio shell only, no module UI.
+## 2026-12-26 WS merge onto full-scope + management writes (local, not pushed)
+
+**done**
+- Merged feat/donkey-ws-subs-2026-12-25 (4468d66) onto
+  merge/full-scope-2026-12-25 (45fb550): GET /graphql dispatches
+  upgrade→GraphQL-ws, plain→HTTP GraphQL; publish post-commit on
+  create/update/delete incl. nested root + batch written-keys only;
+  GraphQL mutations publish once via shared item handlers.
+- Management writes: translations/dashboards/panels CRUD
+  (dashboards/panels admin-only reads, oracle), notifications
+  recipient-own + status-only update, presets app own CRUD
+  (for-other FAILED_VALIDATION), shares admin CRUD + info +
+  POST /shares/auth session mint (window/max_uses/password
+  fail-closed, share accountability never admin/app), activity
+  own-scoped, revisions admin-only (oracle has no revert route:
+  404 matched absence). Item mutations capture activity+revision.
+- Differential Node 11.17.4 SQLite: management status 71/71,
+  body 71/71; WS merged-tip 21/22 (sole diff intentional typed
+  FORBIDDEN vs Node silence). PG replay script ready in lane pack,
+  blocked: no Postgres binaries in current environment. Gates
+  scoped: api lib 64/64, WS integration 6/6, clippy/fmt clean,
+  no-default-features.
+
+**next**
+- PG replay evidence; full cargo xtask ci on merged tip; Leo
+  union/merge decision vs defensive/12.8 lines.
+
+**risks**
+- Custom permission rows widening non-admin management writes not
+  honoured (fail-closed); panel query execution, preset
+  application on item writes, folders app writes unbuilt;
+  activity capture post-commit, not in-transaction.
+## 2026-12-26 OAuth/extensions/Studio/storage/versions/panels lane (local, not pushed)
+
+**done**
+- Union-2 merges: 1e28531 (storage valves/tus/flows cap),
+  d609e91 (panels/dashboards/shares writes), 6171f50 (hunt) onto
+  a4db087. All four tips ancestors of lane tip.
+- OAuth2/OIDC driver (auth-code + PKCE S256, hashed single-use
+  state, HS256 + manual RS256/JWKS, exact redirect allowlist,
+  segment-boundary callback base, allow-public-registration gate
+  default-off oracle-captured, no auto-link by email default).
+  Discovery `{data:[{name,driver}],disableDefault}`; disable-
+  default 404s password login (oracle). Auth surfaces aligned to
+  captured bytes: INVALID_TOKEN 403, invite role-required 400
+  before permission, TFA generate/enable/disable + admin
+  TFA-disable, register verify-email lifecycle.
+- Extensions: `GET /extensions` admin-only, data = discovered
+  manifests under EXTENSIONS_PATH (never loaded/executed,
+  sha256 reported), op registry under meta. Studio: `/admin`
+  public original shell (fork shape), `/studio` gated shell,
+  12-module manifest. Ext-host/exec remain not-mounted/refused.
+- Storage: S3 SigV4 driver (put/get/delete, path-style endpoint
+  or AWS virtual-host, credentials redacted, incomplete config
+  valves by field name); tus to non-local valves typed. Other
+  drivers remain typed valves.
+- Versions: CRUD + promote + `?version=` delta read/write seam.
+  Oracle 11.17.4 observed applying `?version=` writes to main
+  (delta stayed null); delta isolation here is a ledgered
+  divergence, promote success shape uncaptured.
+- Panels: CRUD + aggregate data path differential-matched.
+- Evidence (scoped): differential vs Node 11.17.4 SQLite
+  loopback 53/58 status, 53/58 body (5 diffs ledgered
+  divergences); mock-IdP battery 3/3, auth_providers 6/6,
+  extensions_studio 6/6 (integration scope); api lib 96/0,
+  auth lib 49/0 (crate-lib scope); clippy api+auth all-targets
+  clean; S3 mock e2e upload/asset/delete pass.
+
+**next**
+- Full `cargo xtask ci` on merged tip + differential replay
+  before any parity number moves; 12.8 labelled cells; PG
+  replay (pg-gate lane); SAML/LDAP/mail transport; ext-host
+  execution-risk decision (Leo); Studio module UI.
+
+**risks**
+- Callback errors typed JSON vs fork redirect `?reason=`;
+  endpoint origin pinning refuses cross-origin IdP endpoints;
+  versions hash input uncaptured (self-consistent only).
