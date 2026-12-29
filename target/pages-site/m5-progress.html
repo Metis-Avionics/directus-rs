@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M5 checklist progress — Track C</title>
+<style>
+body{font-family:ui-monospace,monospace;max-width:80ch;margin:1rem auto;padding:0 1rem;line-height:1.5;color:#1a1a1a;background:#fbfbfb}
+header h1{margin:.2rem 0}
+nav a{margin-right:.6rem}
+code{background:#eee;padding:.1em .3em}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ccc;padding:.3em .5em;text-align:left;vertical-align:top}
+footer{margin-top:2rem;border-top:1px solid #ccc;padding-top:.8rem;font-size:.85em;color:#555}
+</style>
+</head>
+<body>
+<header><h1>directus-rs</h1>
+<nav><a href="index.html">Architecture</a> · <a href="compatibility.html">Compatibility &amp; quirk ledger</a> · <a href="m5-progress.html">M5 checklist progress</a></nav></header>
+<main>
+<p>Checklist progress markers from <code>living.toml</code> Track C (the Track C console waves' interface rows). Statuses are the program's loud vocabulary: <code>planned</code> | <code>in-progress</code> | <code>enforced</code> — every <code>enforced</code> claims a machine-checked gate in <code>cargo xtask ci</code>.</p>
+<table>
+<thead><tr><th>Checklist row</th><th>Marker</th><th>What it gates (record verbatim)</th></tr></thead>
+<tbody>
+<tr><td>web console scaffold (Dioxus fullstack)</td><td><code>in-progress</code></td><td>Track C console crate (crates/web, dioxus =0.7.10 exact — user-signed-off) is compile-green with real seams: an axum merge point the api crate mounts with one call (crate::router(), nested /console scope, the API's ROUTE_NOT_FOUND fallback intact outside it), SSR-first render target (hydration targets documented M2), landing + auth-gate placeholder + parity-health routes, envelope rendering in wire order (message, extensions, code last), and the consumer rule — the UI is a direct API consumer, the only internal dependency is directus-core (no data-plane crates), mirroring the agents' tools-over-DataAccess-only invariant.</td></tr>
+<tr><td>web e2e dual-driver harness</td><td><code>in-progress</code></td><td>Runner-agnostic e2e scenario defs (TOML schema: login → content browse → error-surface) with Ladybird WebDriver as PRIMARY and Playwright chromium+webkit as BACKSTOP adapters — typed, loud stubs until M2 (DriverError::NotWired, no fake passes) — plus a deterministic engine-compat divergence report module (stable sort, classification: engine-compat | a11y-finding | layout | envelope-render), matrix format in docs/TRACK_C.md §5.</td></tr>
+<tr><td>WCAG 2.2 AA accessibility gate</td><td><code>planned</code></td><td>Full WCAG 2.2 AA scope (user decision) enforced at the e2e layer: every scenario's a11y steps must carry the AA tag set TODAY (schema-enforced, cross-checked against crates/web/CONTRACT.toml [a11y] by the --check gate); the runner layer — axe-core under the Playwright backstop plus the Ladybird a11y probe — is declared and typed-refusing until M2 wiring, never half-wired.</td></tr>
+<tr><td>M5 Studio-replacement parity gate</td><td><code>planned</code></td><td>The Dioxus console REPLACES the Vue Studio by M5; retirement is gated on a functional-parity definition that is OPEN — docs/TRACK_C.md §7 enumerates candidate definitions (A envelope-and-flow parity, B curated feature-surface checklist, C visual parity, D hybrid) for the user to choose; the gate stays planned until the choice is on the record.</td></tr>
+<tr><td>web console wiring — M2 stage (the live dual-driver battery)</td><td><code>enforced</code></td><td>The runner is WIRED: `web-e2e --run` boots a REAL directus_api (fixture-seeded throwaway sqlite via the SAME selftest fixture APIs the scan-target harness uses — scan_target.rs's seed is mirror-pinned, and the runner's seed is mirror-pinned to scan_target.rs), merges the console (the scaffold's one-call hook — crates/api server.rs::merge_console under the default-ON `console` feature; --no-default-features = byte-identical API-only posture), mounts the committed console shell via the DIOXUS_PUBLIC_PATH convention (crates/web/public/index.html: lang, viewport, title; unset env = SSR-only, no walk), and drives the committed scenarios on the Playwright backstop — chromium 160.0.8.19 + webkit 27.2 (playwright pin 1.66.0, sequential, one browser process per battery) — evaluating every expectation against the live DOM. The axe-core 4.14.1 WCAG 2.2 AA gate runs per page with the contract's tag set under the baseline threshold policy: EVERY violation is reported; the run fails only on violations tests/web/.a11y/baseline.json lacks — the committed baseline is EMPTY because the console was FIXED to pass (the real first run caught target-size failures on the nav/auth links; fixed in the console with gate-compliant hit areas, not waived). Honest gaps stay LOUD in the divergence matrix, never averaged away: login steps are milestone-pending (M4 /auth/login seam — real native submits, unmet expectations recorded), and the LADYBIRD PRIMARY is driver-pending-acquisition (PATH / WEB_E2E_LADYBIRD_WEBDRIVER checked; not obtainable on the provisioning machine — acquisition candidates: official SerenityOS LibWeb build, a maintained WebDriver container, or a distro package; never faked).</td></tr>
+</tbody>
+</table>
+
+</main>
+<footer>
+<p><em>directus-rs</em> is an independent MIT-licensed Rust reimplementation of the Directus experience, distributed as an MSCL-1.0-GPL product derivative (notices: THIRD_PARTY_LICENSES.md); <em>Directus</em> is referenced nominatively as the behavioral source of truth. No affiliation, no endorsement, no product use of the name beyond factual reference.</p>
+<p>Static site — no JavaScript, no client code, generated from repository docs by <code>cargo xtask pages</code>.</p>
+</footer>
+</body>
+</html>
