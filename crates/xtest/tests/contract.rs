@@ -247,14 +247,18 @@ fn required_gates_list_equals_the_ci_steps() {
         .filter_map(toml::Value::as_str)
         .collect();
     // Mirrors xtask/src/main.rs GATE_FULL — reorderings must update BOTH.
-    // The rayon boundary joined as slot 7 (perf wave): a source-rule gate
-    // closes the record before the record gate itself runs (policy last).
+    // The machete slot (DRS-G1) joined as slot 6, immediately after deny: the
+    // peer battery order (mitred's scripts/ci-battery.sh runs machete right
+    // after its deny slot). The rayon boundary stays between contract and
+    // policy: a source-rule gate closes the record before the record gate
+    // itself runs (policy last).
     let ci_steps = [
         "fmt-check",
         "clippy",
         "test",
         "doc",
         "deny",
+        "machete",
         "loom-compile",
         "contract",
         "lint-rayon",

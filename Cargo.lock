@@ -2125,7 +2125,6 @@ version = "0.1.1"
 dependencies = [
  "openssl",
  "oracledb",
- "serde",
  "serde_json",
  "sqlx",
  "sqlx-mssql-rs",
@@ -2170,7 +2169,6 @@ dependencies = [
  "proptest",
  "regex",
  "rquickjs",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -2196,7 +2194,6 @@ dependencies = [
  "tokio",
  "toml",
  "tower",
- "tracing",
 ]
 
 [[package]]
@@ -2219,7 +2216,6 @@ dependencies = [
  "directus-permissions",
  "directus-schema",
  "proptest",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -2318,7 +2314,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "serde",
  "serde_json",
  "tokio",
  "toml",

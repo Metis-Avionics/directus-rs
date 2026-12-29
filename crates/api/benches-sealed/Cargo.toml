@@ -38,14 +38,9 @@ license = "MIT"
 [dependencies]
 # The shipped api, default features (console ON — byte-matching the plain
 # bench's router posture).
-directus_api = { path = ".." }
 # boot.rs's seed surface + the boundary-pattern percentile dispatcher
 # (`#[path]`/path deps — the rayon boundary consumer lives in exactly one
 # place: crates/xtest/src/loadgen.rs).
-directus-core = { path = "../../../crates/core" }
-directus-db = { path = "../../../crates/db" }
-directus-auth = { path = "../../../crates/auth" }
-directus-schema = { path = "../../../crates/schema" }
 directus-xtest = { path = "../../../crates/xtest" }
 axum = "=0.8.9"
 tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time"] }
