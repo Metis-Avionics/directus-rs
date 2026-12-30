@@ -1275,6 +1275,53 @@ fn now_iso() -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{sec:02}.000Z")
 }
 
+/// Days-since-epoch → civil split (Howard Hinnant's algorithm, the same
+/// one `directus-auth`'s session write uses for its PG timestamp binds).
+fn civil_parts(unix_ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let secs = unix_ms.div_euclid(1_000);
+    let millis = unix_ms.rem_euclid(1_000) as u32;
+    let days = secs.div_euclid(86_400);
+    let seconds_of_day = secs.rem_euclid(86_400);
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let rendered_year = if month <= 2 { year + 1 } else { year };
+
+    (
+        rendered_year,
+        month,
+        day,
+        (seconds_of_day / 3_600) as u32,
+        ((seconds_of_day % 3_600) / 60) as u32,
+        (seconds_of_day % 60) as u32,
+        millis,
+    )
+}
+
+/// `Date.toJSON()` shape — the PG `timestamptz` bind for a unix-ms instant.
+fn iso8601_from_unix_ms(unix_ms: i64) -> String {
+    let (year, month, day, hour, minute, second, millis) = civil_parts(unix_ms);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// mysql2's Date binding shape (`YYYY-MM-DD HH:mm:ss.SSS`).
+fn mysql_datetime_from_unix_ms(unix_ms: i64) -> String {
+    let (year, month, day, hour, minute, second, millis) = civil_parts(unix_ms);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}")
+}
+
 fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1759,18 +1806,38 @@ pub async fn shares_auth(
         let refresh_token = directus_auth::nanoid64();
         let expires_ms = now_unix_ms() + state.config.refresh_token_ttl_ms;
         let d = state.db.dialect();
+        // PG schema types (fork migrations): `expires` is timestamptz and
+        // `share` is uuid. Binding raw unix-ms / text there is rejected by
+        // the server (SQLite accepts both, so this only failed on PG —
+        // POST /shares/auth 500, pg-gate-matrix 2026-12-26). Mirror the
+        // login session write in directus-auth (`push_timestamp` + uuid
+        // cast suffix): ISO-8601 + ::timestamptz on PG, datetime string
+        // on MySQL, integer ms elsewhere; ::uuid on the share bind.
+        let (expires_bind, expires_cast) = match d {
+            Dialect::Postgres => (
+                Value::String(iso8601_from_unix_ms(expires_ms)),
+                directus_db::cast_suffix(d, "timestamptz"),
+            ),
+            Dialect::MySql => (
+                Value::String(mysql_datetime_from_unix_ms(expires_ms)),
+                String::new(),
+            ),
+            _ => (Value::Number(expires_ms.into()), String::new()),
+        };
         let mut sql = Sql::raw(format!(
-            "INSERT INTO {} ({}, {}, {}, {}, {}) VALUES (?, NULL, ?, ?, ?)",
+            "INSERT INTO {} ({}, {}, {}, {}, {}) VALUES (?, NULL, ?{}, ?, ?{})",
             d.quote_identifier("directus_sessions"),
             d.quote_identifier("token"),
             d.quote_identifier("user"),
             d.quote_identifier("expires"),
             d.quote_identifier("ip"),
             d.quote_identifier("share"),
+            expires_cast,
+            directus_db::cast_suffix(d, "uuid"),
         ));
         sql.binds = vec![
             Value::String(refresh_token.clone()),
-            Value::Number(expires_ms.into()),
+            expires_bind,
             Value::String(acc.0.ip.clone()),
             Value::String(share_id.clone()),
         ];
@@ -1904,6 +1971,27 @@ mod tests {
         for bad in ["role", "policies", "admin_access", "status", "id"] {
             assert!(!ALLOWED.contains(&bad));
         }
+    }
+
+    #[test]
+    fn session_expires_binds_render_timestamptz_shapes() {
+        // The shares/auth PG fix: unix-ms must render as the ISO /
+        // MySQL datetime strings the timestamptz/datetime columns
+        // accept, never as a raw integer bind.
+        assert_eq!(iso8601_from_unix_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            iso8601_from_unix_ms(1_735_689_600_123),
+            "2025-01-01T00:00:00.123Z"
+        );
+        assert_eq!(
+            mysql_datetime_from_unix_ms(1_735_689_600_123),
+            "2025-01-01 00:00:00.123"
+        );
+        // Leap-day civil split (Hinnant month<=2 year correction).
+        assert_eq!(
+            iso8601_from_unix_ms(1_709_164_800_000),
+            "2024-02-29T00:00:00.000Z"
+        );
     }
 
     #[test]

@@ -2080,3 +2080,46 @@ owed uncontended; Leo merge decision vs `ccebb2f`.
 - Callback errors typed JSON vs fork redirect `?reason=`;
   endpoint origin pinning refuses cross-origin IdP endpoints;
   versions hash input uncaptured (self-consistent only).
+
+---
+
+## Session dec-streams-directus-fixes (2026-12-29)
+
+**done**
+- Branch `fix/directus-next-2026-12-29` off `3589841` (OAuth lane tip;
+  contains union `a4db087` + shares lane `d609e91`; advisory tip
+  `00580d6` NOT included). Local only, nothing pushed/merged.
+- GRC stale assertion fixed (`crates/api/tests/grc_control_test.rs`):
+  persona-user lookup now binds `hash_static_token(persona)` —
+  hashed-at-rest is the intended behaviour (`grc.rs` defensive rung) —
+  plus a new assertion that no plaintext token row exists.
+- `POST /shares/auth` PG 500 root cause fixed in
+  `crates/api/src/management.rs`: the hand-rolled `directus_sessions`
+  INSERT bound `expires` as raw unix-ms integer and `share` as text
+  with no cast; on the PG fork schema `expires` is `timestamptz` and
+  `share` is `uuid`, so PG rejected both (SQLite accepts both — hence
+  71/71 SQLite vs 500 PG). Now mirrors the directus-auth login write:
+  ISO-8601 + `::timestamptz` on PG, MySQL datetime string on MySQL,
+  integer ms elsewhere; `::uuid` cast on the share bind. New unit
+  test pins the rendered bind shapes.
+- Scoped gates (this tip): `grc_control_test` 5/5 (test-target scope,
+  SQLite hermetic; PG variant env-gated, not exercised — no PG
+  binaries in sandbox), `directus_api` lib 97/0 (crate-lib scope),
+  clippy `-p directus_api --all-targets -D warnings` clean,
+  `cargo fmt --all -- --check` clean (workspace scope).
+
+**next**
+- Full `cargo xtask ci` rerun on this tip (the 817/1 workspace-scope
+  failure on `a4db087` does not transfer; no green full-gate claim).
+- PG 16.16 replay of shares/auth + management differential once PG
+  binaries exist in the environment — the fix is code-level +
+  SQLite/unit proven only until then.
+- Merge advisory tip `00580d6` line, differential replay, parity
+  recount — unchanged from the 2026-12-26 packs.
+
+**risks**
+- PG root cause is inferred from source + the fork-schema DDL in
+  `migration_gaps_2026_12_25.rs`, not from a live PG error log (the
+  2026-12-26 lane logged no rs error detail). If PG replay still
+  500s, next suspects are the `date_start`/`date_end` timestamptz
+  read-back comparisons in `shares_auth`.
