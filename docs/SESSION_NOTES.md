@@ -2123,3 +2123,43 @@ owed uncontended; Leo merge decision vs `ccebb2f`.
   2026-12-26 lane logged no rs error detail). If PG replay still
   500s, next suspects are the `date_start`/`date_end` timestamptz
   read-back comparisons in `shares_auth`.
+
+---
+
+## Session union4-seam-repair (2026-12-31)
+
+**done**
+- Union-4 fusion seam repaired on branch `union/union-4-2026-12-31`:
+  `crates/api/src/state.rs` carried the WebSocket env-parsing block
+  twice (fusion duplication; every individual tip carries exactly one
+  copy, tip-f9366ce none). The dead first copy (old lines 512–565) was
+  deleted after verifying the two blocks were byte-identical and the
+  second block's bindings are the ones the `ApiConfig` construction
+  consumes. Post-repair `state.rs` is byte-identical to tip-654fbf1's.
+- Gate re-run (`cargo xtask ci`, full nine-step): fmt PASS, clippy PASS
+  (the 12 unused-variable errors are gone), test FAIL — two failures in
+  `crates/api/tests/auth_login.rs`, both classified as tip-side, NOT
+  fusion seams (see risks). Remaining gate steps (doc/deny/loom/
+  contract/lint-rayon/policy) not reached.
+
+**next**
+- Decide the `GET /auth` contradiction on the OAuth line: either the
+  providers route (`lib.rs` `.route("/auth", get(auth::surfaces::providers))`)
+  is the intended surface and `unrouted_get_auth_is_the_fork_route_not_found`
+  is updated/removed, or the route comes out. Until then no green
+  full-gate claim for the fused branch.
+- PG/dual-oracle replay still owed (no PG in sandbox); parity recount
+  waits on a green gate.
+
+**risks**
+- `unrouted_get_auth_is_the_fork_route_not_found` is a genuine defect
+  of tip-3589841, inherited by tip-654fbf1: the tip wired the
+  `GET /auth` providers route but kept the stale test asserting the
+  route is unimplemented (expects 404, gets 200). The test is
+  byte-identical across all five tips; left as-is per instructions —
+  named, not rewritten.
+- `login_writes_the_exact_session_row_set` failed in-gate only on its
+  own 30 s wall-clock tolerance (delta −30,813 ms) under host load
+  average ~20; it passes standalone on a quiet host (11.52 s). The
+  session-write code under test is byte-identical to tip-654fbf1's.
+  Load-sensitive tip test, not a code defect.

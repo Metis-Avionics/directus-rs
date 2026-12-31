@@ -563,60 +563,6 @@ impl AppState {
             Err(_) => 1024,
         };
 
-        // WebSocket surface (fork env defaults: master switch OFF,
-        // rest+graphql on, handshake auth, 10s timeout, heartbeat
-        // 30s). Invalid mode/path/period refuses boot loud.
-        let env_bool = |name: &str, default: bool| -> bool {
-            std::env::var(name)
-                .map(|raw| to_boolean(&raw))
-                .unwrap_or(default)
-        };
-        let env_secs = |name: &str, default: u64| -> Result<u64, String> {
-            match std::env::var(name) {
-                Ok(raw) => raw
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|v| (1..=3600).contains(v))
-                    .ok_or_else(|| format!("invalid {name}: {raw:?} (1..=3600 seconds)")),
-                Err(_) => Ok(default),
-            }
-        };
-        let websockets_enabled = env_bool("WEBSOCKETS_ENABLED", false);
-        let ws_rest_enabled = env_bool("WEBSOCKETS_REST_ENABLED", true);
-        let ws_graphql_enabled = env_bool("WEBSOCKETS_GRAPHQL_ENABLED", true);
-        let ws_rest_auth = WsAuthMode::parse(
-            &std::env::var("WEBSOCKETS_REST_AUTH").unwrap_or_else(|_| "handshake".into()),
-        )?;
-        let ws_graphql_auth = WsAuthMode::parse(
-            &std::env::var("WEBSOCKETS_GRAPHQL_AUTH").unwrap_or_else(|_| "handshake".into()),
-        )?;
-        let ws_rest_auth_timeout_secs = env_secs("WEBSOCKETS_REST_AUTH_TIMEOUT", 10)?;
-        let ws_graphql_auth_timeout_secs = env_secs("WEBSOCKETS_GRAPHQL_AUTH_TIMEOUT", 10)?;
-        let ws_rest_path = parse_ws_path(
-            "WEBSOCKETS_REST_PATH",
-            std::env::var("WEBSOCKETS_REST_PATH").ok().as_deref(),
-            "/websocket",
-        )?;
-        let ws_graphql_path = parse_ws_path(
-            "WEBSOCKETS_GRAPHQL_PATH",
-            std::env::var("WEBSOCKETS_GRAPHQL_PATH").ok().as_deref(),
-            "/graphql",
-        )?;
-        let ws_heartbeat_enabled = env_bool("WEBSOCKETS_HEARTBEAT_ENABLED", true);
-        let ws_heartbeat_period_secs = env_secs("WEBSOCKETS_HEARTBEAT_PERIOD", 30)?;
-        let ws_conn_limit = match std::env::var("WEBSOCKETS_REST_CONN_LIMIT")
-            .or_else(|_| std::env::var("WEBSOCKETS_GRAPHQL_CONN_LIMIT"))
-        {
-            Ok(raw) => raw
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|v| (1..=100_000).contains(v))
-                .ok_or_else(|| format!("invalid WEBSOCKETS_*_CONN_LIMIT: {raw:?}"))?,
-            Err(_) => 1024,
-        };
-
         let db = Db::connect(dialect, &location)
             .await
             .map_err(|error| format!("db connect failed: {error}"))?;
