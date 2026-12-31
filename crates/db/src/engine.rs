@@ -15,6 +15,34 @@ use sqlx::{Column, Row, TypeInfo, ValueRef};
 
 use crate::Dialect;
 
+/// Sqlite pool cap (round-six state-growth fix, 2026-12-19; rationale
+/// at the connect site): every DDL bumps the schema cookie and each
+/// pooled connection re-parses the whole schema on next use, so pool
+/// size multiplies reparse work per collection create.
+pub const SQLITE_POOL_MAX_CONNECTIONS: u32 = 4;
+
+/// SQLite `synchronous` posture (Leo decision 2026-12-25): FULL is
+/// the default — every commit fsyncs, slower writes accepted for
+/// durability. NORMAL is explicit opt-in only
+/// (`DIRECTUS_RS_SQLITE_SYNCHRONOUS=NORMAL`): WAL syncs at
+/// checkpoint/close instead of every commit, so an OS crash/power
+/// loss may roll back the last commits (process crash stays safe).
+/// Unknown values refuse boot (fail-closed), never silently downgrade.
+pub fn sqlite_synchronous_from_env(
+    raw: Option<&str>,
+) -> Result<sqlx::sqlite::SqliteSynchronous, DbError> {
+    match raw
+        .map(|value| value.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        None | Some("") | Some("FULL") => Ok(sqlx::sqlite::SqliteSynchronous::Full),
+        Some("NORMAL") => Ok(sqlx::sqlite::SqliteSynchronous::Normal),
+        Some(other) => Err(DbError::Configuration(format!(
+            "invalid DIRECTUS_RS_SQLITE_SYNCHRONOUS: {other:?} (expected FULL or NORMAL)"
+        ))),
+    }
+}
+
 /// A database handle for one dialect. Cloned handles share the pool.
 #[derive(Debug, Clone)]
 pub enum Db {
@@ -132,8 +160,40 @@ impl Db {
                 // fixture DB is created by the reference bootstrap, so missing
                 // files must surface as an error rather than a silent empty DB.
                 options = options.foreign_keys(true);
+                // Round-five collections-collapse fix (2026-12-19) set
+                // WAL + synchronous NORMAL; Leo decision 2026-12-25
+                // reverses the durability half: synchronous FULL is
+                // the default (slower writes accepted), NORMAL only
+                // via explicit opt-in env — see
+                // `sqlite_synchronous_from_env` for the tradeoff.
+                // WAL stays: readers run during writes either way.
+                // busy_timeout 30 s (sqlx default 5 s) lets a queued
+                // writer wait out a burst instead of failing
+                // SQLITE_BUSY into a 500.
+                let synchronous = sqlite_synchronous_from_env(
+                    std::env::var("DIRECTUS_RS_SQLITE_SYNCHRONOUS")
+                        .ok()
+                        .as_deref(),
+                )?;
+                options = options
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                    .synchronous(synchronous)
+                    .busy_timeout(std::time::Duration::from_secs(30));
+                // Round-six state-growth fix (2026-12-19): sqlite pool is
+                // 4, not 10. Every DDL bumps the schema cookie, and each
+                // pooled connection re-parses the ENTIRE schema on its
+                // next statement — measured ~200 ms per connection at
+                // ~6,000 tables (offline probe, round-six report), while
+                // the scoped-refresh queries themselves are sub-ms warm.
+                // Total reparse work per DDL therefore scales with pool
+                // size, paid by whichever request checks a stale
+                // connection out next (mixed 64+64 at ~6,000 collections
+                // pre-fix: readers 3.1 ok rps, p95 15 s, transport
+                // errors). WAL still lets the 4 connections read in
+                // parallel during writes; writers serialize on the
+                // single-writer lock regardless of pool size.
                 let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                    .max_connections(10)
+                    .max_connections(SQLITE_POOL_MAX_CONNECTIONS)
                     .connect_with(options)
                     .await?;
                 Ok(Self::Sqlite(pool))
@@ -264,16 +324,35 @@ impl Db {
     /// per the fork's service shape. The scope commits when this returns `Ok`
     /// and rolls back otherwise.
     pub async fn execute_in_transaction(&self, statements: &[crate::Sql]) -> Result<(), DbError> {
+        self.execute_in_transaction_affected(statements)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Db::execute_in_transaction`] returning per-statement
+    /// rows-affected (lane C race hunt 2026-12-25): write paths whose
+    /// WHERE carries an authorization predicate must prove the row
+    /// still matched at write time — 0 affected is the TOCTOU refusal
+    /// signal, never a silent success.
+    pub async fn execute_in_transaction_affected(
+        &self,
+        statements: &[crate::Sql],
+    ) -> Result<Vec<u64>, DbError> {
         let mut tx = self.begin_transaction().await?;
+        let mut affected = Vec::with_capacity(statements.len());
 
         for statement in statements {
-            if let Err(error) = tx.execute(statement).await {
-                tx.rollback().await;
-                return Err(error);
+            match tx.execute_affected(statement).await {
+                Ok(rows) => affected.push(rows),
+                Err(error) => {
+                    tx.rollback().await;
+                    return Err(error);
+                }
             }
         }
 
-        tx.commit().await
+        tx.commit().await?;
+        Ok(affected)
     }
 
     /// Begin an explicit single-request transaction scope. Dropping the scope
@@ -286,8 +365,19 @@ impl Db {
             Self::MySql(pool) => Ok(Transaction {
                 inner: TxInner::MySql(Some(pool.begin().await?)),
             }),
+            // BEGIN IMMEDIATE (round-five fix): every caller of this seam
+            // is a write scope. A deferred sqlite transaction that reads
+            // first and writes later fails its lock upgrade with
+            // SQLITE_BUSY_SNAPSHOT the moment a concurrent writer commits
+            // — busy_timeout does not retry snapshot errors — which
+            // surfaced as instant 500s on concurrent batch collection
+            // creates (98% at concurrency 4). Taking the RESERVED lock at
+            // BEGIN makes writers queue under busy_timeout instead.
             Self::Sqlite(pool) => Ok(Transaction {
-                inner: TxInner::Sqlite(Some(pool.begin().await?)),
+                inner: TxInner::Sqlite(Some(
+                    pool.begin_with(sqlx::AssertSqlSafe("BEGIN IMMEDIATE"))
+                        .await?,
+                )),
             }),
             #[cfg(feature = "mssql")]
             Self::MsSql(pool) => Ok(Transaction {
@@ -313,6 +403,28 @@ impl Db {
                     inner: TxInner::Oracle(Some(conn?)),
                 })
             }
+        }
+    }
+
+    /// Begin a read-only scope pinned to ONE pooled connection
+    /// (round-six state-growth fix, 2026-12-19). The schema registry's
+    /// scoped refresh reads three catalog/meta slices per collection
+    /// create; run as separate pool checkouts, each checkout can land
+    /// on a connection whose schema cookie the create's own DDL just
+    /// bumped, so one create paid up to three full schema re-parses
+    /// (~200 ms each at ~6,000 tables, measured) for sub-ms queries.
+    /// One pinned connection pays at most one reparse and reads a
+    /// single snapshot. Sqlite `BEGIN` is deferred — no RESERVED lock,
+    /// writers are not blocked (unlike [`Db::begin_transaction`]'s
+    /// `BEGIN IMMEDIATE` write scopes); other dialects reuse the plain
+    /// transaction scope. Caller ends the scope with
+    /// [`Transaction::rollback`] (nothing to commit).
+    pub async fn begin_read_scope(&self) -> Result<Transaction<'_>, DbError> {
+        match self {
+            Self::Sqlite(pool) => Ok(Transaction {
+                inner: TxInner::Sqlite(Some(pool.begin_with(sqlx::AssertSqlSafe("BEGIN")).await?)),
+            }),
+            _ => self.begin_transaction().await,
         }
     }
 
@@ -420,14 +532,23 @@ impl Transaction<'_> {
 
     /// Execute one fragment inside the scope.
     pub async fn execute(&mut self, sql: &crate::Sql) -> Result<(), DbError> {
+        self.execute_affected(sql).await.map(|_| ())
+    }
+
+    /// Execute one fragment, returning rows affected. Oracle's driver
+    /// surface here does not report a count, so it returns 1
+    /// (unknown-as-applied, recorded residual — predicate-checked
+    /// writes on oracle cannot distinguish a predicate miss).
+    pub async fn execute_affected(&mut self, sql: &crate::Sql) -> Result<u64, DbError> {
         match &mut self.inner {
             TxInner::Postgres(tx) => {
                 let text = sql.resolve(|i| format!("${i}"));
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
-                query
+                let result = query
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
+                Ok(result.rows_affected())
             }
             TxInner::MySql(tx) => {
                 // Knex runs DML inside `` START TRANSACTION `` scopes on mysql2
@@ -438,17 +559,19 @@ impl Transaction<'_> {
                 let text = sql.resolve(|_| "?".to_string());
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
-                query
+                let result = query
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
+                Ok(result.rows_affected())
             }
             TxInner::Sqlite(tx) => {
                 let text = sql.resolve(|_| "?".to_string());
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
-                query
+                let result = query
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
+                Ok(result.rows_affected())
             }
             #[cfg(feature = "mssql")]
             TxInner::MsSql(tx) => {
@@ -459,9 +582,10 @@ impl Transaction<'_> {
                 let text = sql.resolve(|_| "?".to_string());
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(text));
                 query = bind_all!(query, &sql.binds);
-                query
+                let result = query
                     .execute(&mut **tx.as_mut().expect("transaction still open"))
                     .await?;
+                Ok(result.rows_affected())
             }
             #[cfg(feature = "oracle")]
             TxInner::Oracle(tx) => {
@@ -486,9 +610,9 @@ impl Transaction<'_> {
                 .map_err(|e| DbError::Oracle(format!("join: {e}")))?;
                 *tx = Some(conn);
                 result?;
+                Ok(1)
             }
         }
-        Ok(())
     }
 
     /// Commits the transaction (each dialect's own commit). Consumes the tx.
@@ -545,7 +669,7 @@ impl Transaction<'_> {
         };
 
         #[cfg(not(feature = "oracle"))]
-        let _ = match inner {
+        let result = match inner {
             TxInner::Postgres(mut slot) => {
                 slot.take()
                     .expect("transaction still open")
@@ -574,7 +698,7 @@ impl Transaction<'_> {
         };
 
         #[cfg(feature = "oracle")]
-        let _ = match inner {
+        let result = match inner {
             TxInner::Postgres(mut slot) => {
                 slot.take()
                     .expect("transaction still open")
@@ -602,6 +726,13 @@ impl Transaction<'_> {
             }
             TxInner::Oracle(_) => unreachable!("oracle rollback handled above"),
         };
+
+        // Loud-degrade (2026-12-19 sweep): the doc promised rollback
+        // failures log at error, but the non-oracle arms discarded the
+        // result silently. Log it; the caller still never sees it.
+        if let Err(error) = result {
+            tracing::error!(error = %error, "txn rollback failed");
+        }
     }
 }
 
@@ -1095,6 +1226,10 @@ pub enum DbError {
     #[error("invalid configuration: {0}")]
     /// A configuration value the engine cannot act on.
     Configuration(String),
+    #[error("storage full: {0}")]
+    /// Disk/volume full (SQLITE_FULL, PG 53100, MySQL 1021/1114, ENOSPC):
+    /// typed so callers surface 503, never a generic 500 (lane C 2026-12-25).
+    StorageFull(String),
     #[error("oracle driver failure: {0}")]
     /// The oracle rung's TNS driver surfaced an error (`oracledb` crate —
     /// connect strings, pool acquisition, ORA- server errors, decode
@@ -1103,14 +1238,92 @@ pub enum DbError {
     Oracle(String),
 }
 
+impl DbError {
+    /// True when this error is a disk/volume-full condition, including
+    /// string-wrapped paths that lost the driver code.
+    #[must_use]
+    pub fn is_storage_full(&self) -> bool {
+        match self {
+            Self::StorageFull(_) => true,
+            Self::Query(error) | Self::Pool(error) => storage_full_signal(
+                error.as_database_error().and_then(|e| e.code()).as_deref(),
+                &error.to_string(),
+            ),
+            other => storage_full_signal(None, &other.to_string()),
+        }
+    }
+}
+
+/// Disk-full signals per dialect: SQLite SQLITE_FULL (13) / message,
+/// Postgres SQLSTATE 53100, MySQL 1021 (disk full) / 1114 (table full),
+/// plus raw ENOSPC text from IO layers.
+#[must_use]
+pub fn storage_full_signal(code: Option<&str>, message: &str) -> bool {
+    if matches!(code, Some("13" | "53100" | "1021" | "1114")) {
+        return true;
+    }
+    let text = message.to_ascii_lowercase();
+    text.contains("database or disk is full")
+        || text.contains("disk is full")
+        || text.contains("no space left on device")
+        || text.contains("sqlite_full")
+        || text.contains("53100")
+}
+
 impl From<sqlx::Error> for DbError {
     fn from(error: sqlx::Error) -> Self {
+        let code = error
+            .as_database_error()
+            .and_then(|e| e.code())
+            .map(|c| c.into_owned());
+        if storage_full_signal(code.as_deref(), &error.to_string()) {
+            return Self::StorageFull(error.to_string());
+        }
         match error {
             sqlx::Error::Configuration(_) | sqlx::Error::InvalidArgument(_) => {
                 Self::Configuration(error.to_string())
             }
             other => Self::Query(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod synchronous_tests {
+    use super::sqlite_synchronous_from_env;
+    use sqlx::sqlite::SqliteSynchronous;
+
+    #[test]
+    fn storage_full_signals_are_typed() {
+        use super::{DbError, storage_full_signal};
+        assert!(storage_full_signal(Some("13"), "x"));
+        assert!(storage_full_signal(Some("53100"), "x"));
+        assert!(storage_full_signal(None, "database or disk is full"));
+        assert!(storage_full_signal(
+            None,
+            "No space left on device (os error 28)"
+        ));
+        assert!(!storage_full_signal(Some("19"), "UNIQUE constraint failed"));
+        assert!(DbError::Configuration("database or disk is full".into()).is_storage_full());
+        assert!(!DbError::Configuration("generic".into()).is_storage_full());
+    }
+
+    #[test]
+    fn full_is_default_normal_is_explicit_opt_in() {
+        assert_eq!(
+            sqlite_synchronous_from_env(None).expect("default"),
+            SqliteSynchronous::Full
+        );
+        assert_eq!(
+            sqlite_synchronous_from_env(Some("FULL")).expect("full"),
+            SqliteSynchronous::Full
+        );
+        assert_eq!(
+            sqlite_synchronous_from_env(Some(" normal ")).expect("normal"),
+            SqliteSynchronous::Normal
+        );
+        assert!(sqlite_synchronous_from_env(Some("OFF")).is_err());
+        assert!(sqlite_synchronous_from_env(Some("EXTRA")).is_err());
     }
 }
 

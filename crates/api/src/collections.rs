@@ -39,7 +39,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use directus_core::error::DirectusError;
-use directus_db::Db;
 use directus_db::DbError;
 use directus_db::Dialect;
 use directus_db::RowMap;
@@ -48,7 +47,6 @@ use directus_db::ddl::{CreateTablePlan, DdlColumn, DdlType, IndexKind, index_nam
 use directus_db::{Sql, SqlDialect};
 use directus_permissions::Accountability;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
 
 use crate::items::error_response;
 use crate::translate::translate_db_error;
@@ -70,6 +68,84 @@ fn truthy(value: &Value) -> bool {
 /// (the same early return in `addColumnToTable`).
 const ALIAS_TYPES: &[&str] = &["alias", "o2m", "m2m", "m2a", "o2a", "files", "translations"];
 
+/// Bounded concurrency for collection creates (round-five fix,
+/// 2026-12-19). Creates serialize on the database writer lock and the
+/// schema-rebuild flight; unbounded admission lets hundreds of queued
+/// creators hold pool connections while waiting (starving reads — mixed
+/// arm: pairwise fell to 20 rps, p95 3.4 s) and pushes queueing latency
+/// past client timeouts, which is how the round-four collapse presented.
+/// The gate admits a small working set, queues briefly in-process
+/// (holding no connection), then sheds with the fork's typed
+/// `HitRateLimitError` (429 `REQUESTS_EXCEEDED`) — fail-closed
+/// backpressure the client can retry, instead of 500s and timeouts.
+/// Process-wide: one api process serves one database in this rung.
+fn create_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(CREATE_GATE_PERMITS)))
+}
+
+/// Concurrent creates admitted past the gate. Round-six state-growth
+/// fix (2026-12-19): 4, aligned with the sqlite pool (also 4). Each
+/// admitted create's DDL bumps the schema cookie and forces a full
+/// schema reparse (~200 ms at ~6,000 tables, measured) on every pooled
+/// connection's next statement, so concurrent creators multiply
+/// reparse work superlinearly while the writer lock serializes them
+/// anyway; 8 permits bought shed latency, not throughput (mixed
+/// 64+64 at ~6,000 collections pre-fix: create ok 0.7 rps, readers
+/// p95 15 s with transport errors). Excess still sheds typed 429.
+const CREATE_GATE_PERMITS: usize = 4;
+/// How long a create may queue for admission before shedding (429).
+/// Round-six lane C (2026-12-19): 1 s was too short under mixed load —
+/// shed creators immediately retried through the full auth path
+/// (session/roles/access queries), so most creator-side work was
+/// churn that starved readers while serving nobody (64 readers +
+/// 64 creators: creator ok rps ~0.3-0.5x creator-only, ~75% shed).
+/// Queueing in-process holds no pool connection and costs no queries,
+/// so a 5 s queue absorbs the burst instead: replicated mixed
+/// creator ok rps rose ~1.5x, shed fell to near zero at 64+64, and
+/// reader throughput/p95 improved with it. The tradeoff is named:
+/// queued creators wait seconds (p50 ~5 s at saturation in the
+/// debug-build fixture) instead of failing fast — still bounded,
+/// still typed 429 past the bound, never an unbounded queue.
+const CREATE_GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Maximum collection-name length in bytes (Postgres identifier floor;
+/// see the validation chain).
+const MAX_COLLECTION_NAME_BYTES: usize = 63;
+
+/// Batch-shape pre-gate: admin only, and an empty array refuses typed
+/// BEFORE the create gate/transaction/schema-invalidate. Pre-fix, an
+/// empty batch still rode the invalidate, whose empty pending set
+/// upgraded to a FULL schema rebuild — zero work, O(schema) cost
+/// (reinvestigation 2026-12-25; unauthenticated on the pre-fix tip,
+/// admin-only-but-wasteful on the merge tip).
+fn validate_batch_shape(
+    payloads: &[Value],
+    accountability: &Accountability,
+) -> Result<(), DirectusError> {
+    if !accountability.admin {
+        return Err(DirectusError::Forbidden { reason: None });
+    }
+    if payloads.is_empty() {
+        return Err(DirectusError::InvalidPayload {
+            reason: "\"collections\" must be a non-empty array".to_owned(),
+        });
+    }
+    // Lane A: each batch entry is DDL + meta writes in one
+    // transaction; cap the batch (admin-only, but one request must
+    // not hold the writer/schema path unboundedly).
+    if payloads.len() > 100 {
+        return Err(DirectusError::InvalidPayload {
+            reason: format!(
+                "Batch size {} exceeds the maximum of 100 collections per request",
+                payloads.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// The `POST /collections` handler: object bodies create one, array bodies
 /// create many (fork `createMany`).
 pub async fn create(
@@ -84,11 +160,47 @@ pub async fn create(
         }
     };
 
-    handle(&state, &body, &accountability.0)
+    // Gate ordering (round-six lane C, closing the fail-open sweep's
+    // permit-before-admin-check item): the admin gate and the pure
+    // payload-shape validation run BEFORE queueing for a permit, so
+    // non-admin or invalid creates get their typed 403/400 immediately
+    // and never occupy the queue (or shed as 429) — fork order, since
+    // the fork has no gate. Array bodies pre-check admin only:
+    // per-payload validation inside the batch transaction preserves
+    // fork error precedence against earlier payloads' DB checks.
+    // `create_payload` re-validates inside the gate (defense in depth;
+    // the checks are pure and idempotent).
+    let pre_gate = if let Some(payloads) = body.as_array() {
+        validate_batch_shape(payloads, &accountability.0)
+    } else {
+        validate_create_shape(&body, &accountability.0)
+    };
+    if let Err(error) = pre_gate {
+        return error_response(&crate::ladder::resolve_valve("POST /collections", error));
+    }
+
+    let permit = match tokio::time::timeout(CREATE_GATE_WAIT, create_gate().acquire()).await {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            let reset = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_default()
+                + CREATE_GATE_WAIT.as_millis() as i64;
+            return error_response(&DirectusError::hit_rate_limit(
+                CREATE_GATE_PERMITS as u32,
+                reset,
+            ));
+        }
+    };
+
+    let response = handle(&state, &body, &accountability.0)
         .await
         .unwrap_or_else(|error| {
             error_response(&crate::ladder::resolve_valve("POST /collections", error))
-        })
+        });
+    drop(permit);
+    response
 }
 
 async fn handle(
@@ -99,6 +211,9 @@ async fn handle(
     let (registry_schema, _) = state.schema.schema();
 
     if let Some(payloads) = body.as_array() {
+        // Defense in depth: the pre-gate already refused empty batches;
+        // never let one reach the transaction or schema invalidate.
+        validate_batch_shape(payloads, accountability)?;
         // Fork createMany: every payload rides the SAME outer transaction
         // scope (the fork builds the per-payload service on `trx`; the nested
         // `transaction(this.knex, …)` re-enters that one scope) — commit on
@@ -112,7 +227,7 @@ async fn handle(
             .begin_transaction()
             .await
             .map_err(translate_db_error)?;
-        let mut scope = ApplyScope::Tx(tx);
+        let mut scope = ApplyScope(tx);
 
         for payload in payloads {
             match create_payload(state, &registry_schema, payload, accountability, &mut scope).await
@@ -128,7 +243,7 @@ async fn handle(
         scope.commit().await.map_err(translate_db_error)?;
         state
             .schema
-            .invalidate(&state.db)
+            .invalidate_created(&state.db, &names)
             .await
             .map_err(translate_db_error)?;
 
@@ -142,14 +257,35 @@ async fn handle(
         return Ok((StatusCode::OK, Json(serde_json::json!({ "data": records }))).into_response());
     }
 
-    let mut scope = ApplyScope::Pool(&state.db);
-    let name = create_payload(state, &registry_schema, body, accountability, &mut scope).await?;
+    // Round-six state-growth fix (2026-12-19): single create rides ONE
+    // transaction scope, like createMany and the fork's createOne
+    // (`transaction(this.knex, …)`). The old pool scope checked out a
+    // fresh connection per read/execute; after a DDL each such
+    // checkout could pay a full schema reparse (~200 ms at ~6,000
+    // tables, measured). One scope = the connection that ran the DDL
+    // already holds the new schema. Atomicity also matches the fork
+    // exactly (existing-check + DDL + meta in one scope).
+    let tx = state
+        .db
+        .begin_transaction()
+        .await
+        .map_err(translate_db_error)?;
+    let mut scope = ApplyScope(tx);
+    let name = match create_payload(state, &registry_schema, body, accountability, &mut scope).await
+    {
+        Ok(name) => name,
+        Err(error) => {
+            scope.rollback().await;
+            return Err(error);
+        }
+    };
+    scope.commit().await.map_err(translate_db_error)?;
 
     // Fork finally-block: cache clears + action events; the registry
     // re-snapshots (invalidate → generation bump) after the scope closes.
     state
         .schema
-        .invalidate(&state.db)
+        .invalidate_created(&state.db, std::slice::from_ref(&name))
         .await
         .map_err(translate_db_error)?;
     let record = read_one_collection(state, &name).await?;
@@ -158,64 +294,46 @@ async fn handle(
 }
 
 /// The write scope one create applies within (fork `transaction(this.knex,
-/// …)`): a createOne opens its OWN single-request pool scope; the createMany
-/// loop rides ONE outer scope (knex's re-entrant `transaction` returns the
-/// same scope for the nested createOne) — so reads (the
-/// `directus_collections` keys, the mysql lowering probe) and writes ride the
-/// SAME open scope.
-enum ApplyScope<'a> {
-    /// The pool: each [`ApplyScope::execute`] opens its own scope.
-    Pool(&'a Db),
-    /// The open batch scope (owned; commit/rollback consume it).
-    Tx(Transaction<'a>),
-}
+/// …)`): createOne opens its own single-request transaction scope; the
+/// createMany loop rides ONE outer scope (knex's re-entrant `transaction`
+/// returns the same scope for the nested createOne) — so reads (the
+/// `directus_collections` keys, the mysql lowering probe) and writes ride
+/// the SAME open scope and ONE pooled connection (round-six: per-checkout
+/// schema reparse at thousands of tables made the old pool scope the
+/// dominant create cost).
+struct ApplyScope<'a>(Transaction<'a>);
 
 impl ApplyScope<'_> {
     async fn execute(&mut self, statements: &[Sql]) -> Result<(), DbError> {
-        match self {
-            Self::Pool(db) => db.execute_in_transaction(statements).await,
-            Self::Tx(tx) => {
-                for statement in statements {
-                    tx.execute(statement).await?;
-                }
-                Ok(())
-            }
+        for statement in statements {
+            self.0.execute(statement).await?;
         }
+        Ok(())
     }
 
     async fn fetch_rows(&mut self, sql: &Sql) -> Result<Vec<RowMap>, DbError> {
-        match self {
-            Self::Pool(db) => db.fetch_rows(sql).await,
-            Self::Tx(tx) => tx.fetch_rows(sql).await,
-        }
+        self.0.fetch_rows(sql).await
     }
 
-    /// Commit the open batch scope (pool scopes commit per execute).
+    /// Commit the open scope.
     async fn commit(self) -> Result<(), DbError> {
-        match self {
-            Self::Pool(_) => Ok(()),
-            Self::Tx(tx) => tx.commit().await,
-        }
+        self.0.commit().await
     }
 
-    /// Roll the open batch scope back (pool scopes roll back on execute error).
+    /// Roll the open scope back.
     async fn rollback(self) {
-        if let Self::Tx(tx) = self {
-            tx.rollback().await;
-        }
+        self.0.rollback().await;
     }
 }
 
-/// The fork's createOne — validation, then the DDL + meta writes in the
-/// caller's scope. Returns the created collection name; the caller commits /
-/// rolls back and re-seals the registry.
-async fn create_payload(
-    state: &AppState,
-    registry_schema: &directus_schema::RegistrySchema,
+/// The pure (no-DB) head of the fork's createOne: object shape, admin
+/// gate, and the byte-exact validation chain (collections.ts:66-91).
+/// Run before the create gate (ordering: typed 403/400 never queue or
+/// shed as 429) and again inside `create_payload` (defense in depth).
+fn validate_create_shape(
     payload: &Value,
     accountability: &Accountability,
-    scope: &mut ApplyScope<'_>,
-) -> Result<String, DirectusError> {
+) -> Result<(), DirectusError> {
     let Value::Object(body) = payload else {
         // Fork: a non-object payload fails the `'collection' in payload`
         // property check — the same missing-collection reason.
@@ -268,6 +386,19 @@ async fn create_payload(
         });
     }
 
+    // Identifier-length bound (reinvestigation 2026-12-25: a 500-char
+    // name was accepted). 63 BYTES is the cross-dialect floor:
+    // Postgres truncates identifiers at 63 bytes (NAMEDATALEN-1)
+    // silently — meta row and table would diverge; MySQL caps at 64
+    // chars; the meta column itself is varchar(64). Refuse typed
+    // rather than truncate (fail-closed, fork has no such check —
+    // recorded divergence, engineering hardening).
+    if collection_name.len() > MAX_COLLECTION_NAME_BYTES {
+        return Err(DirectusError::InvalidPayload {
+            reason: format!("\"collection\" must be at most {MAX_COLLECTION_NAME_BYTES} bytes"),
+        });
+    }
+
     // JS truthiness: `null` (and `0`/`""`) schema/meta are ABSENT.
     let schema = body.get("schema").filter(|value| truthy(value));
     let meta = body.get("meta").filter(|value| truthy(value));
@@ -286,24 +417,48 @@ async fn create_payload(
         });
     }
 
+    Ok(())
+}
+
+/// The fork's createOne — validation, then the DDL + meta writes in the
+/// caller's scope. Returns the created collection name; the caller commits /
+/// rolls back and re-seals the registry.
+async fn create_payload(
+    state: &AppState,
+    registry_schema: &directus_schema::RegistrySchema,
+    payload: &Value,
+    accountability: &Accountability,
+    scope: &mut ApplyScope<'_>,
+) -> Result<String, DirectusError> {
+    validate_create_shape(payload, accountability)?;
+
+    let Value::Object(body) = payload else {
+        // Unreachable: validate_create_shape refused non-objects above.
+        return Err(DirectusError::InvalidPayload {
+            reason: "\"collection\" is required".to_owned(),
+        });
+    };
+    let collection_name = body
+        .get("collection")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // JS truthiness: `null` (and `0`/`""`) schema/meta are ABSENT —
+    // same derivation `validate_create_shape` checked.
+    let schema = body.get("schema").filter(|value| truthy(value));
+    let meta = body.get("meta").filter(|value| truthy(value));
+
     // 3. parseCollectionName — identity except the mysql lowering.
     let collection_name = parse_collection_name(state, scope, collection_name).await?;
 
     // 4. existing-collections check (collections.ts:102-110): meta rows +
-    //    the request schema's keys.
-    let mut existing = HashSet::new();
+    //    the request schema's keys. Round-five fix: the meta probe is
+    //    targeted (`WHERE collection = ?`) instead of reading every
+    //    `directus_collections` row into a set per create — same verdict,
+    //    O(1) rows as collections accumulate.
+    let in_meta = directus_collection_exists(state, scope, &collection_name).await?;
+    let in_schema = registry_schema.collections.contains_key(&collection_name);
 
-    for row in directus_collection_keys(state, scope).await? {
-        if let Some(name) = row.get("collection").and_then(Value::as_str) {
-            existing.insert(name.to_owned());
-        }
-    }
-
-    for name in registry_schema.collections.keys() {
-        existing.insert(name.clone());
-    }
-
-    if existing.contains(collection_name.as_str()) {
+    if in_meta || in_schema {
         return Err(DirectusError::InvalidPayload {
             reason: format!("Collection \"{collection_name}\" already exists"),
         });
@@ -311,10 +466,20 @@ async fn create_payload(
 
     // 5-9. build every statement, then run the list in the caller's scope.
     let statements = plan_create(state, registry_schema, &collection_name, schema, meta, body)?;
-    scope
-        .execute(&statements)
-        .await
-        .map_err(translate_db_error)?;
+    scope.execute(&statements).await.map_err(|error| {
+        // Concurrent-duplicate race (round-five hunt): two creates of the
+        // same name can both pass the existing-check; the loser hits the
+        // DDL/meta uniqueness wall. That is the same client error as the
+        // check's verdict, not a 500 — render the identical typed reason.
+        let text = error.to_string();
+        if text.contains("already exists") {
+            DirectusError::InvalidPayload {
+                reason: format!("Collection \"{collection_name}\" already exists"),
+            }
+        } else {
+            translate_db_error(error)
+        }
+    })?;
 
     Ok(collection_name)
 }
@@ -524,7 +689,7 @@ fn insert_pk_field_if_missing(fields: &mut Vec<Value>, collection: &str) {
     );
 }
 
-fn is_alias(field: &Value) -> bool {
+pub(crate) fn is_alias(field: &Value) -> bool {
     let node_type = field.get("type").and_then(Value::as_str).unwrap_or("");
     ALIAS_TYPES.contains(&node_type) || node_type == "unknown"
 }
@@ -643,7 +808,7 @@ fn sorted_field_meta_payloads(fields: &[Value]) -> Vec<Value> {
 /// # Errors
 /// `InvalidPayload` with the fork's `Illegal type passed` reason for node
 /// types outside the KNEX_TYPES + csv/hash vocabulary.
-fn ddl_column(field: &Value) -> Result<DdlColumn, DirectusError> {
+pub(crate) fn ddl_column(field: &Value) -> Result<DdlColumn, DirectusError> {
     let node_type = field.get("type").and_then(Value::as_str).unwrap_or("");
     let schema = field.get("schema").and_then(Value::as_object);
 
@@ -791,6 +956,31 @@ pub(crate) fn meta_row_insert(
 
         column_names.push_str(&dialect.quote_identifier(key));
         placeholders.push('?');
+        // Postgres typed columns reject sqlx TEXT binds (2026-12-25
+        // G1/G4: uuid policy ids, jsonb rule containers): cast the
+        // placeholder to the column family, mirroring the untyped
+        // knex/pg param. Numbers/booleans already bind typed.
+        if !matches!(value, Value::Bool(_) | Value::Number(_)) {
+            // Null binds ride as text in the db layer, so a null into
+            // a typed column needs the family cast too (schema-apply
+            // PG proof 2026-12-25: directus_collections.sort null).
+            let cast = match field.r#type.as_str() {
+                "uuid" => Some("uuid"),
+                "json" => Some("jsonb"),
+                "timestamp" => Some("timestamptz"),
+                "dateTime" => Some("timestamp"),
+                "date" => Some("date"),
+                "time" => Some("time"),
+                "integer" if value.is_null() => Some("integer"),
+                "bigInteger" if value.is_null() => Some("bigint"),
+                "boolean" if value.is_null() => Some("boolean"),
+                "float" | "decimal" if value.is_null() => Some("double precision"),
+                _ => None,
+            };
+            if let Some(cast) = cast {
+                placeholders.push_str(&directus_db::cast_suffix(dialect, cast));
+            }
+        }
         insert.binds.push(value);
     }
 
@@ -823,18 +1013,24 @@ fn cast_special_csv(value: &Value) -> Value {
     }
 }
 
-/// The `directus_collections` key read (the existing-collections source) —
-/// rides the caller's open scope (`state.db` supplies the quoting dialect
-/// without touching the pool).
-async fn directus_collection_keys(
+/// The `directus_collections` existence probe (the existing-collections
+/// source) — rides the caller's open scope (`state.db` supplies the
+/// quoting dialect without touching the pool).
+async fn directus_collection_exists(
     state: &AppState,
     scope: &mut ApplyScope<'_>,
-) -> Result<Vec<Map<String, Value>>, DirectusError> {
+    collection: &str,
+) -> Result<bool, DirectusError> {
     let quoted = state.db.dialect().quote_identifier("directus_collections");
-    scope
-        .fetch_rows(&Sql::raw(format!("SELECT collection FROM {quoted}")))
+    let mut select = Sql::raw(format!(
+        "SELECT collection FROM {quoted} WHERE collection = ?"
+    ));
+    select.binds.push(Value::String(collection.to_owned()));
+    let rows = scope
+        .fetch_rows(&select)
         .await
-        .map_err(translate_db_error)
+        .map_err(translate_db_error)?;
+    Ok(!rows.is_empty())
 }
 
 /// The fork controller's post-create read (`readOne`): the meta row plus
@@ -865,7 +1061,14 @@ async fn read_one_collection(state: &AppState, collection: &str) -> Result<Value
     // `"meta":null`). The pre-fix rung answered the false FORBIDDEN for the
     // meta-less create (a 4xx for an authorized operation — the
     // findings-row defect; fixed with the replay evidence).
-    if registry_schema.collection(collection).is_none() {
+    // Round-five hunt finding: a meta-only create (no `schema`, so no
+    // physical table) inserts its meta row, then this readback answered
+    // 403 because the introspection-driven registry has no entry for it —
+    // a success reported as forbidden (client retry then hits
+    // already-exists). The fork serves meta-only collections (folders)
+    // with `schema: null`; when a meta row exists, serve it. Forbidden
+    // remains for collections known to neither registry nor meta.
+    if registry_schema.collection(collection).is_none() && rows.is_empty() {
         return Err(DirectusError::Forbidden { reason: None });
     }
 
@@ -964,4 +1167,73 @@ async fn parse_collection_name(
     } else {
         collection.to_owned()
     })
+}
+
+#[cfg(test)]
+mod create_gate_tests {
+    use super::*;
+
+    /// Round-six lane C fairness contract: the gate queue absorbs a
+    /// burst in-process (holding no pool connection) for
+    /// `CREATE_GATE_WAIT` before shedding — a queued creator is
+    /// admitted when a permit frees inside the wait, and the wait is
+    /// long enough that shed-and-retry auth churn does not starve
+    /// readers, yet bounded so excess still sheds typed 429.
+    #[tokio::test]
+    async fn create_gate_queues_burst_then_admits_on_release() {
+        assert!(
+            CREATE_GATE_WAIT >= std::time::Duration::from_secs(5),
+            "gate queue must absorb bursts, not shed into auth churn"
+        );
+        assert!(
+            CREATE_GATE_WAIT <= std::time::Duration::from_secs(10),
+            "gate queue stays bounded: excess sheds typed 429"
+        );
+
+        let gate = create_gate();
+        let mut held = Vec::new();
+        for _ in 0..CREATE_GATE_PERMITS {
+            held.push(gate.acquire().await.expect("permit"));
+        }
+
+        // Saturated: a further creator queues rather than shedding
+        // instantly, and is admitted once a permit frees.
+        let queued = tokio::spawn(async move {
+            tokio::time::timeout(CREATE_GATE_WAIT, create_gate().acquire()).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!queued.is_finished(), "queued creator waits in-process");
+        drop(held.pop());
+        let admitted = queued.await.expect("queue task");
+        assert!(
+            matches!(admitted, Ok(Ok(_permit))),
+            "queued creator admitted on release, not shed"
+        );
+    }
+    /// Gate ordering: admin/shape validation is pure and runs before
+    /// the gate queue, so non-admin and invalid creates refuse typed
+    /// (403/400) without occupying a permit or shedding as 429.
+    #[test]
+    fn validate_create_shape_refuses_non_admin_and_invalid_before_gate() {
+        let valid = serde_json::json!({"collection": "widgets", "meta": {}, "schema": {}});
+        let invalid = serde_json::json!({"collection": "directus_nope", "meta": {}, "schema": {}});
+        let mut admin = Accountability::public("127.0.0.1");
+        admin.admin = true;
+        let public = Accountability::public("127.0.0.1");
+
+        assert!(validate_create_shape(&valid, &admin).is_ok());
+        assert!(matches!(
+            validate_create_shape(&valid, &public),
+            Err(DirectusError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            validate_create_shape(&invalid, &admin),
+            Err(DirectusError::InvalidPayload { .. })
+        ));
+        // Non-admin wins over shape (fork order: admin gate first).
+        assert!(matches!(
+            validate_create_shape(&invalid, &public),
+            Err(DirectusError::Forbidden { .. })
+        ));
+    }
 }

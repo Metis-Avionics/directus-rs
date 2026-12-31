@@ -13,18 +13,23 @@
 //! * refresh rotation + logout 204-empty + cookie modes,
 //! * the Track C unblock assertion: login → access token → items read via
 //!   the same token,
-//! * the auth_login_attempts limiter (fork install default 25; the
-//!   exhaustion semantics verified against knex/rlf behavior).
+//! * the login throttle (defensive rung: per-(ip, account) +
+//!   per-ip failure windows, no account suspension),
+//! * the fail-closed refusal table: expired refresh, refresh-after-logout,
+//!   tampered/expired access tokens, TFA + non-default-provider closures,
+//!   empty-SECRET mint refusal with no session-row side effects.
 //!
 //! `LOGIN_STALL_TIME` rides the same config field the env parses; the
 //! battery shrinks it (30 ms) except where the stall itself is pinned.
 
-#![cfg(feature = "loom-tests")]
+// Executed by the workspace test slot (2026-12-19 fail-open sweep: this
+// hermetic battery was cfg-gated behind `loom-tests`, which no gate slot
+// enabled for it — coverage that never ran).
 
 use axum::body::Body;
 use axum::http::Request;
 use directus_api::state::{ApiConfig, AppState};
-use directus_auth::jwt::verify_access_jwt;
+use directus_auth::jwt::{sign_access_jwt, verify_access_jwt};
 use directus_auth::login::LoginAttemptsLimiter;
 use directus_db::{Db, Sql, SqlDialect};
 use serde_json::{Value, json};
@@ -94,6 +99,16 @@ async fn fixture() -> Fixture {
 }
 
 async fn fixture_with_attempts(attempts: u32) -> Fixture {
+    fixture_inner(attempts, SECRET).await
+}
+
+/// The empty-SECRET posture fixture (fork refuses to boot without SECRET;
+/// the port's env surface defaults it empty — mint paths must refuse).
+async fn fixture_with_secret(secret: &str) -> Fixture {
+    fixture_inner(FORK_AUTH_LOGIN_ATTEMPTS, secret).await
+}
+
+async fn fixture_inner(attempts: u32, secret: &str) -> Fixture {
     let db = Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
         .await
         .expect("sqlite pool");
@@ -119,7 +134,7 @@ async fn fixture_with_attempts(attempts: u32) -> Fixture {
             .expect("registry"),
     );
 
-    let mut config = ApiConfig::fork_login_defaults(SECRET);
+    let mut config = ApiConfig::fork_login_defaults(secret);
     config.login_stall_ms = 30; // battery-sized; the stall itself is pinned below
 
     let app = directus_api::router(AppState {
@@ -153,9 +168,18 @@ async fn post_json(
             builder = builder.header("Cookie", cookie);
         }
 
-        builder
+        let mut request = builder
             .body(Body::from(body.to_owned()))
-            .expect("static request")
+            .expect("static request");
+        // The fork's local runs resolve the peer as loopback; in-process
+        // dispatch carries the same connect info explicitly (the api no
+        // longer hardcodes it — dogfood 2026-12-18).
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:51000"
+                .parse::<std::net::SocketAddr>()
+                .expect("loopback peer"),
+        ));
+        request
     };
 
     let response = app.clone().oneshot(request).await.expect("dispatch");
@@ -635,14 +659,12 @@ async fn session_mode_mints_the_session_cookie_jwt() {
 #[tokio::test]
 async fn refresh_rotates_the_session_and_invalidates_the_old_token() {
     let fx = fixture().await;
-    let (access, refresh, _) = login_ok(&fx).await;
+    let (_access, refresh, _) = login_ok(&fx).await;
 
     let (status, body, _) = post_json(
         &fx.app,
         "/auth/refresh",
-        &serde_json::json!({ "refresh_token": refresh, "mode": "json" })
-            .to_string()
-            .as_str(),
+        &serde_json::json!({ "refresh_token": refresh, "mode": "json" }).to_string(),
         None,
     )
     .await;
@@ -677,9 +699,7 @@ async fn refresh_rotates_the_session_and_invalidates_the_old_token() {
     let (again_status, again_body, _) = post_json(
         &fx.app,
         "/auth/refresh",
-        &serde_json::json!({ "refresh_token": refresh, "mode": "json" })
-            .to_string()
-            .as_str(),
+        &serde_json::json!({ "refresh_token": refresh, "mode": "json" }).to_string(),
         None,
     )
     .await;
@@ -749,9 +769,7 @@ async fn refresh_unknown_mode_falls_through_to_the_missing_token_bytes() {
     let (status, body, _) = post_json(
         &fx.app,
         "/auth/refresh",
-        &serde_json::json!({ "refresh_token": refresh, "mode": "banana" })
-            .to_string()
-            .as_str(),
+        &serde_json::json!({ "refresh_token": refresh, "mode": "banana" }).to_string(),
         None,
     )
     .await;
@@ -769,7 +787,7 @@ async fn refresh_unknown_mode_falls_through_to_the_missing_token_bytes() {
 #[tokio::test]
 async fn refresh_via_cookie_rotates_and_sets_the_cookie() {
     let fx = fixture().await;
-    let (status, body, cookies) = post_json(
+    let (status, _body, cookies) = post_json(
         &fx.app,
         "/auth/login",
         r#"{"email":"admin@example.com","password":"directusrspass","mode":"cookie"}"#,
@@ -824,9 +842,7 @@ async fn logout_deletes_the_row_answers_204_and_has_no_id() {
     let (status, body, _) = post_json(
         &fx.app,
         "/auth/logout",
-        &serde_json::json!({ "refresh_token": refresh })
-            .to_string()
-            .as_str(),
+        &serde_json::json!({ "refresh_token": refresh }).to_string(),
         None,
     )
     .await;
@@ -983,19 +999,23 @@ async fn login_then_items_read_via_the_same_access_token() {
     assert_eq!(status, 403, "{body}");
 }
 
-// ── the auth_login_attempts limiter ──────────────────────────────────────────
+// ── the login throttle (defensive rung 2026-12-25) ───────────────────────────
+//
+// Divergence from fork parity, deliberate: the fork's
+// auth_login_attempts exhaustion SUSPENDS the account
+// (authentication.ts:140-193) — a lockout DoS for anyone who knows
+// an email. This port throttles per (ip, account) + per-ip instead,
+// checked before Argon2, and never suspends. In-process dispatch
+// has no connect info, so every attempt here shares the "unknown"
+// ip bucket — the pair key still separates accounts.
 
-/// The fork's suspension semantics (`authentication.ts:140-193`) at
-/// auth_login_attempts=1: the first failed attempt consumes the point; the
-/// second SUSPENDS the user (consume exhausted → status='suspended') — and
-/// the fork still verifies the password on the suspending attempt (fork
-/// `provider.login` at :195 has no early return), then the NEXT attempt hits
-/// the status gate.
+/// auth_login_attempts=1: one failure throttles the (ip, account)
+/// pair — even the correct password then refuses with the same
+/// credentials bytes (no oracle) — and the account is NOT suspended.
 #[tokio::test]
-async fn auth_login_attempts_one_suspends_on_the_second_attempt() {
+async fn auth_login_attempts_one_throttles_without_suspending() {
     let fx = fixture_with_attempts(1).await;
 
-    // attempt 1: consume ok (remaining 0) → wrong password → 401
     let (status, body, _) = post_json(
         &fx.app,
         "/auth/login",
@@ -1005,11 +1025,11 @@ async fn auth_login_attempts_one_suspends_on_the_second_attempt() {
     .await;
     assert_eq!(status, 401, "{body}");
 
-    // attempt 2: consume exhausted → SUSPEND; the verify still runs and fails
+    // Correct password, throttled pair: same 401 bytes, no tokens.
     let (status, body, _) = post_json(
         &fx.app,
         "/auth/login",
-        r#"{"email":"admin@example.com","password":"wrong"}"#,
+        r#"{"email":"admin@example.com","password":"directusrspass"}"#,
         None,
     )
     .await;
@@ -1030,85 +1050,15 @@ async fn auth_login_attempts_one_suspends_on_the_second_attempt() {
         .expect("user");
     assert_eq!(
         rows[0]["status"],
-        json!("suspended"),
-        "fork suspension write"
-    );
-
-    // attempt 3: the status gate (fork 128-133)
-    let (status, body, _) = post_json(
-        &fx.app,
-        "/auth/login",
-        r#"{"email":"admin@example.com","password":"directusrspass"}"#,
-        None,
-    )
-    .await;
-    assert_eq!(status, 401);
-    assert_eq!(
-        body,
-        r#"{"errors":[{"message":"Invalid user credentials.","extensions":{"code":"INVALID_CREDENTIALS"}}]}"#
+        json!("active"),
+        "throttle never suspends the account"
     );
 }
 
-/// The fork quirk reproduced: the SUSPENDING attempt with the CORRECT
-/// password still returns tokens (the fork verifies at :195 before any
-/// status re-check; the suspension only bites at the NEXT login).
+/// The throttle keys by (ip, account): a second account from the
+/// same ip is unaffected by the first account's failures.
 #[tokio::test]
-async fn the_suspending_attempt_with_the_correct_password_still_logs_in() {
-    let fx = fixture_with_attempts(1).await;
-
-    // attempt 1: burn the point with a wrong password
-    let (status, _, _) = post_json(
-        &fx.app,
-        "/auth/login",
-        r#"{"email":"admin@example.com","password":"wrong"}"#,
-        None,
-    )
-    .await;
-    assert_eq!(status, 401);
-
-    // attempt 2: consume exhausted → suspension, then a CORRECT verify →
-    // tokens (fork-verified behavior)
-    let (status, body, _) = post_json(
-        &fx.app,
-        "/auth/login",
-        r#"{"email":"admin@example.com","password":"directusrspass"}"#,
-        None,
-    )
-    .await;
-    assert_eq!(
-        status, 200,
-        "fork semantics: suspension bites next attempt — {body}"
-    );
-    let parsed: Value = serde_json::from_str(&body).expect("body");
-    assert!(parsed["data"]["access_token"].is_string());
-
-    let rows = fx
-        .db
-        .fetch_rows(&{
-            let mut sql = Sql::raw("SELECT status FROM directus_users WHERE id = ");
-            sql.push_bind(json!("admin"));
-            sql
-        })
-        .await
-        .expect("user");
-    let _ = rows; // (the user id is 'user-admin'; checked in the next battery)
-
-    let rows = fx
-        .db
-        .fetch_rows(&{
-            let mut sql = Sql::raw("SELECT status FROM directus_users WHERE id = ");
-            sql.push_bind(json!("user-admin"));
-            sql
-        })
-        .await
-        .expect("user");
-    assert_eq!(rows[0]["status"], json!("suspended"));
-}
-
-/// The limiter is PER-USER (keyed by user id — fork `consume(user.id)`); a
-/// second user is unaffected.
-#[tokio::test]
-async fn the_limiter_keys_by_user_id() {
+async fn the_throttle_keys_by_ip_and_account() {
     let fx = fixture_with_attempts(1).await;
 
     let (status, _, _) = post_json(
@@ -1120,7 +1070,6 @@ async fn the_limiter_keys_by_user_id() {
     .await;
     assert_eq!(status, 401);
 
-    // the second user's bucket is untouched
     let (status, body, _) = post_json(
         &fx.app,
         "/auth/login",
@@ -1131,12 +1080,13 @@ async fn the_limiter_keys_by_user_id() {
     assert_eq!(status, 200, "{body}");
 }
 
-/// auth_login_attempts NULL → NO limiter (the fork's `allowedAttempts !==
-/// null` gate — `authentication.ts:144`).
+/// auth_login_attempts NULL no longer disables throttling (fail
+/// closed): successful logins are unaffected, failures still count
+/// toward the hard per-pair cap.
 #[tokio::test]
-async fn null_attempts_setting_disables_the_limiter() {
+async fn null_attempts_setting_still_throttles_failures() {
     let fx = fixture_with_attempts(FORK_AUTH_LOGIN_ATTEMPTS).await;
-    let mut set_null = Sql::raw("UPDATE directus_settings SET auth_login_attempts = NULL");
+    let set_null = Sql::raw("UPDATE directus_settings SET auth_login_attempts = NULL");
     fx.db
         .execute_in_transaction(&[set_null])
         .await
@@ -1150,7 +1100,7 @@ async fn null_attempts_setting_disables_the_limiter() {
             None,
         )
         .await;
-        assert_eq!(status, 200, "no limiter when NULL — {body}");
+        assert_eq!(status, 200, "successes are not throttled — {body}");
     }
 
     let rows = fx
@@ -1197,6 +1147,215 @@ async fn unrouted_get_auth_is_the_fork_route_not_found() {
     // GET /auth falls to the api fallback — ROUTE_NOT_FOUND with the path
     assert_eq!(status, 404, "{body}");
     assert!(body.contains("ROUTE_NOT_FOUND"));
+}
+
+// ── refusal table (fail-closed closures, 2026-12-18) ────────────────────────
+
+const CREDENTIALS_BYTES: &str = r#"{"errors":[{"message":"Invalid user credentials.","extensions":{"code":"INVALID_CREDENTIALS"}}]}"#;
+
+/// Expired refresh token → the exact InvalidCredentials bytes (the refresh
+/// select's `expires >= now` arm, `authentication.ts:364-366`); the row is
+/// NOT rotated or deleted by the refusal.
+#[tokio::test]
+async fn refresh_expired_token_is_the_exact_credentials_bytes() {
+    let fx = fixture().await;
+    let (_, refresh, _) = login_ok(&fx).await;
+
+    let mut expire = Sql::raw("UPDATE directus_sessions SET expires = 1 WHERE token = ");
+    expire.push_bind(json!(refresh));
+    fx.db
+        .execute_in_transaction(&[expire])
+        .await
+        .expect("expire the session row");
+
+    let (status, body, _) = post_json(
+        &fx.app,
+        "/auth/refresh",
+        &serde_json::json!({ "refresh_token": refresh, "mode": "json" }).to_string(),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body, CREDENTIALS_BYTES);
+
+    let rows = fx
+        .db
+        .fetch_rows(&Sql::raw("SELECT token FROM directus_sessions"))
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1, "refusal neither rotates nor deletes");
+    assert_eq!(rows[0]["token"], json!(refresh));
+}
+
+/// Logout invalidates the refresh token: reuse after logout → 401
+/// credentials bytes (the row is gone; silent-success logout does not
+/// resurrect it).
+#[tokio::test]
+async fn refresh_after_logout_is_refused() {
+    let fx = fixture().await;
+    let (_, refresh, _) = login_ok(&fx).await;
+
+    let (status, _, _) = post_json(
+        &fx.app,
+        "/auth/logout",
+        &serde_json::json!({ "refresh_token": refresh }).to_string(),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    let (status, body, _) = post_json(
+        &fx.app,
+        "/auth/refresh",
+        &serde_json::json!({ "refresh_token": refresh, "mode": "json" }).to_string(),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body, CREDENTIALS_BYTES);
+}
+
+/// Tampered and expired access tokens refuse on the read engine:
+/// tampered → 403 INVALID_TOKEN, expired → 401 TOKEN_EXPIRED (fork taxonomy).
+#[tokio::test]
+async fn tampered_and_expired_access_tokens_refuse_on_items() {
+    let fx = fixture().await;
+    let (access, _, _) = login_ok(&fx).await;
+
+    // flip the final signature character
+    let mut tampered = access.clone();
+    let last = tampered.pop().expect("token");
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    let (status, body) = get_bearer(&fx.app, "/items/tags", &tampered).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("INVALID_TOKEN"), "{body}");
+
+    // correctly signed but long expired
+    let mut claims = serde_json::Map::new();
+    claims.insert("id".into(), json!("user-admin"));
+    claims.insert("role".into(), json!("role-admin"));
+    claims.insert("app_access".into(), json!(true));
+    claims.insert("admin_access".into(), json!(true));
+    claims.insert("iat".into(), json!(1_000_000_000i64));
+    claims.insert("exp".into(), json!(1_000_000_900i64));
+    claims.insert("iss".into(), json!("directus"));
+    let expired = sign_access_jwt(&claims, SECRET);
+    let (status, body) = get_bearer(&fx.app, "/items/tags", &expired).await;
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("TOKEN_EXPIRED"), "{body}");
+}
+
+/// TFA gate: a user with `tfa_secret` refuses with InvalidOtp (401)
+/// without an `otp` or with a wrong one — TOTP verify is real
+/// (defensive rung), never a silent pass.
+#[tokio::test]
+async fn tfa_user_refuses_with_invalid_otp_with_or_without_otp() {
+    let fx = fixture().await;
+    fx.db
+        .execute_in_transaction(&[Sql::raw(
+            "UPDATE directus_users SET tfa_secret = 'seeded-tfa-secret' WHERE id = 'user-admin'",
+        )])
+        .await
+        .expect("seed tfa_secret");
+
+    for payload in [
+        r#"{"email":"admin@example.com","password":"directusrspass"}"#,
+        r#"{"email":"admin@example.com","password":"directusrspass","otp":"123456"}"#,
+    ] {
+        let (status, body, _) = post_json(&fx.app, "/auth/login", payload, None).await;
+        assert_eq!(status, 401, "payload {payload}: {body}");
+        assert!(body.contains("INVALID_OTP"), "payload {payload}: {body}");
+    }
+
+    let rows = fx
+        .db
+        .fetch_rows(&Sql::raw("SELECT COUNT(*) AS count FROM directus_sessions"))
+        .await
+        .expect("sessions");
+    assert_eq!(rows[0]["count"], json!(0), "no session minted on refusal");
+}
+
+/// Non-default provider refuses local login with the credentials bytes
+/// (status/provider gate, `authentication.ts:128-133`) — OAuth closure.
+#[tokio::test]
+async fn non_default_provider_refuses_local_login() {
+    let fx = fixture().await;
+    fx.db
+        .execute_in_transaction(&[Sql::raw(
+            "UPDATE directus_users SET provider = 'oauth-provider' WHERE id = 'user-admin'",
+        )])
+        .await
+        .expect("seed provider");
+
+    let (status, body, _) = post_json(
+        &fx.app,
+        "/auth/login",
+        r#"{"email":"admin@example.com","password":"directusrspass"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body, CREDENTIALS_BYTES);
+}
+
+/// Empty SECRET: login and refresh refuse 503 before any session-row write
+/// or rotation (fail-closed mint posture; the fork refuses to boot).
+#[tokio::test]
+async fn empty_secret_refuses_login_and_refresh_without_side_effects() {
+    let fx = fixture_with_secret("").await;
+
+    let (status, body, _) = post_json(
+        &fx.app,
+        "/auth/login",
+        r#"{"email":"admin@example.com","password":"directusrspass"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("SERVICE_UNAVAILABLE"), "{body}");
+
+    // seed a live session row directly; refresh must refuse WITHOUT
+    // rotating/invalidating it
+    let far_future_ms = 4_102_444_800_000i64;
+    let mut seed = Sql::raw(
+        "INSERT INTO directus_sessions (token, user, expires) VALUES ('seeded-refresh', 'user-admin', ",
+    );
+    seed.push_bind(json!(far_future_ms));
+    seed.push_raw(")");
+    fx.db.execute_in_transaction(&[seed]).await.expect("seed");
+
+    let (status, body, _) = post_json(
+        &fx.app,
+        "/auth/refresh",
+        r#"{"refresh_token":"seeded-refresh","mode":"json"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("SERVICE_UNAVAILABLE"), "{body}");
+
+    let rows = fx
+        .db
+        .fetch_rows(&Sql::raw("SELECT token FROM directus_sessions"))
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1, "login wrote no row; refresh rotated none");
+    assert_eq!(rows[0]["token"], json!("seeded-refresh"));
+}
+
+/// The seeded persona rows carry exactly the documented fork-DB hash
+/// (the const above is the provenance record; the seed strings duplicate it
+/// because they are `const` SQL).
+#[test]
+fn seed_rows_carry_the_documented_fork_db_hash() {
+    assert!(
+        SEED_ROWS
+            .iter()
+            .filter(|row| row.contains(FORK_DB_HASH))
+            .count()
+            == 2,
+        "both seeded personas ride the fork-DB hash"
+    );
 }
 
 #[tokio::test]
