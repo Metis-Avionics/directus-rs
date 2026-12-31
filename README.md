@@ -23,10 +23,10 @@ implementation proves byte-level conformance.
 |---|---|---|
 | **M0** | This scaffold: workspace, exception taxonomy + envelopes, `/server/ping` + `/server/info`, rung-ladder skeleton, CI gate. All crates compile green with real unit tests. | ✅ done |
 | **M1** | Items-read engine conformance (query AST → SQL per dialect, permission gate, shadow conformance vs the fork) | scaffolded |
-| **M2** | External router split + sealed cache tier (six-tier daf-six cache, generation rebind, governor policy) | designed (`crates/cache`) |
-| **M3** | Rust edge: TLS 1.3 + hybrid ML-KEM, ML-DSA mTLS, governor rung ladder native→proxy→node | designed (`crates/router`) |
+| **M2** | External router split + sealed cache tier (six-tier daf-six cache, generation rebind, governor policy) | partial: sealed local tier + governor kill-switch/cache-pins/metrics landed 2026-12-18; external process + daf-six tiers closure-recorded (`docs/MIGRATION_PHASES.md`) |
+| **M3** | Rust edge: TLS 1.3 + hybrid ML-KEM, ML-DSA mTLS, governor rung ladder native→proxy→node | partial: fallback metrics + passthrough-fidelity rule landed 2026-12-18; live proxy + TLS/PQC closure-recorded |
 | **M4+** | Writes, auth, assets, websocket, GraphQL + rig-based agents/MCP | designed (`crates/store`, `crates/agents`) |
-| **M5** | Node retirement | — |
+| **M5** | Node retirement | scoped: falsifiable milestones M5.1–M5.5 in `docs/MIGRATION_PHASES.md`; metrics slice landed, retirement not buildable yet |
 
 The phase contracts live in [`docs/MIGRATION_PHASES.md`](docs/MIGRATION_PHASES.md); conformance
 method (`blackbox` suite, shadow-diff harness, golden capture) in

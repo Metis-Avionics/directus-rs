@@ -21,6 +21,14 @@ use directus_db::DbError;
 /// apply path answers the fork's 500 for unexpected write failures).
 #[must_use]
 pub fn translate_db_error(error: DbError) -> DirectusError {
+    // Disk-full is typed 503 (operator-actionable), never the generic
+    // 500 envelope (lane C unhappy-path 2026-12-25).
+    if error.is_storage_full() {
+        return DirectusError::ServiceUnavailable {
+            service: "database".into(),
+            reason: "storage full".into(),
+        };
+    }
     match directus_query::lower::db_error(error) {
         DirectusError::ServiceUnavailable { .. } => DirectusError::Internal,
         translated => translated,
@@ -62,6 +70,13 @@ mod tests {
         assert!(matches!(
             translate_db_error(DbError::Configuration("generic pool failure".to_owned())),
             DirectusError::Internal
+        ));
+        // Lane C unhappy: disk-full is typed 503, never generic 500.
+        assert!(matches!(
+            translate_db_error(DbError::Configuration(
+                "database or disk is full".to_owned(),
+            )),
+            DirectusError::ServiceUnavailable { .. }
         ));
     }
 }

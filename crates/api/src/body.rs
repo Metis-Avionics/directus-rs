@@ -12,14 +12,20 @@
 //! special case); a whitespace-only body rides the EOF family
 //! (`Unexpected end of JSON input.`) exactly like a truncated `{`/`[` body —
 //! body-parser 2.4.0's `firstNonWhitespaceChar` is `undefined` there and the
-//! masked-string re-parse surfaces the EOF message. `{`-leading non-EOF
-//! parse failures pass the V8 positioned message through the same envelope
-//! (`Expected ':' after property name in JSON at position 5 (line 1 column
-//! 6).` — the live capture); the rung renders serde_json's positioned text
-//! for that family — the serde/V8 error-TEXT mapping is the documented
-//! residual (CONTRACT, the body-adapter seam): envelope, class, status and
-//! position shape verified live; message text upstream-verbatim only for the
-//! strict/EOF families.
+//! masked-string re-parse surfaces the EOF message. `{`/`[`-leading parse
+//! failures ride the V8 positioned family through the same envelope. Two
+//! positioned families are byte-mapped from serde_json's error to V8's text
+//! (2026-12-18, both recorded live in the goldens): `expected \`:\`` →
+//! `Expected ':' after property name in JSON at position P (line L column
+//! C)` (replay row 9) and the array-element family (`expected \`,\` or
+//! \`]\`` / `EOF while parsing a list`) → `Expected ',' or ']' after array
+//! element in JSON at position P (line L column C)` (the `[1,2` capture).
+//! Every OTHER positioned family (object EOF, `expected \`,\` or \`}\``,
+//! trailing characters, string escapes, …) still renders serde_json's text
+//! inside the same envelope/class/status — that remainder is the documented
+//! residual (CONTRACT, the body-adapter seam), narrowed but not closed: no
+//! fork bytes for those families are recorded in the goldens, and the fork
+//! checkout is unavailable in this environment to capture more.
 
 use directus_core::error::DirectusError;
 use serde_json::{Map, Value};
@@ -65,12 +71,7 @@ pub fn strict_json_body(raw: &[u8]) -> Result<Value, DirectusError> {
                 // V8's positioned pass-through, except the abrupt families it
                 // renders as EOF (live rows 8-9): the bare opener (`{`) and
                 // serde's `EOF while parsing a value` (the `{"a":`
-                // mid-value end). Deeper structural EOFs (`[1,2` → serde
-                // "EOF while parsing a list") are the positioned residual —
-                // V8 renders `Expected ',' or ']' after array element in
-                // JSON at position 4 (line 1 column 5).` for the same bytes
-                // (live row 13) — class/status/position shape verified,
-                // serde/V8 TEXT mapping documented.
+                // mid-value end).
                 let is_bare_opener = text.trim() == "{" || text.trim() == "[";
                 let is_value_eof =
                     error.is_eof() && error.to_string().starts_with("EOF while parsing a value");
@@ -81,8 +82,11 @@ pub fn strict_json_body(raw: &[u8]) -> Result<Value, DirectusError> {
                     });
                 }
 
+                // The two recorded positioned families map byte-exact onto
+                // V8's text; the unrecorded remainder keeps serde's text
+                // (the narrowed residual — see the module docs).
                 return Err(DirectusError::InvalidPayload {
-                    reason: error.to_string(),
+                    reason: v8_positioned_text(&text, &error).unwrap_or_else(|| error.to_string()),
                 });
             }
 
@@ -91,6 +95,59 @@ pub fn strict_json_body(raw: &[u8]) -> Result<Value, DirectusError> {
             // rows 3-5, 14); byte-exact.
             Err(strict_syntax(&text, first))
         }
+    }
+}
+
+/// Map serde_json's positioned error onto V8's `JSON.parse` text for the
+/// two families recorded live in the goldens; `None` for every other family
+/// (the caller keeps serde's text — the narrowed residual).
+///
+/// V8's `position` is the 0-based character offset of the offending token
+/// and its `column` is 1-based within the line; serde_json reports the same
+/// line/column for the token families, so the offset is re-derived from
+/// them. For the list-EOF family serde's column points at the last consumed
+/// character while V8 points one past the end, so the position/line/column
+/// are derived from the trimmed text length instead (`[1,2` → position 4,
+/// line 1 column 5 — the capture).
+fn v8_positioned_text(text: &str, error: &serde_json::Error) -> Option<String> {
+    let message = error.to_string();
+    let (family, _) = message.rsplit_once(" at line ")?;
+    let (line, column) = (error.line(), error.column());
+
+    // 0-based character offset of (line, column) in `text`.
+    let offset_of = |line: usize, column: usize| -> usize {
+        text.split_inclusive('\n')
+            .take(line.saturating_sub(1))
+            .map(|chunk| chunk.chars().count())
+            .sum::<usize>()
+            + column.saturating_sub(1)
+    };
+
+    match family {
+        // Replay row 9: `{"a" 1` → position 5 (line 1 column 6).
+        "expected `:`" => Some(format!(
+            "Expected ':' after property name in JSON at position {} (line {line} column {column})",
+            offset_of(line, column)
+        )),
+        // The array-element family, mid-text arm (`[1 2]`).
+        "expected `,` or `]`" => Some(format!(
+            "Expected ',' or ']' after array element in JSON at position {} (line {line} column {column})",
+            offset_of(line, column)
+        )),
+        // The array-element family, EOF arm (`[1,2` → position 4, column 5).
+        "EOF while parsing a list" => {
+            let trimmed = text.trim_end();
+            let position = trimmed.chars().count();
+            let line = trimmed.matches('\n').count() + 1;
+            let column = trimmed
+                .rsplit('\n')
+                .next()
+                .map_or(1, |tail| tail.chars().count() + 1);
+            Some(format!(
+                "Expected ',' or ']' after array element in JSON at position {position} (line {line} column {column})"
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -177,18 +234,39 @@ mod body_tests {
     }
 
     #[test]
-    fn positional_failures_pass_serde_text_through_the_envelope() {
-        // The documented residual: serde's positioned text (V8 renders
-        // `Expected ':' after property name in JSON at position 5 (line 1
-        // column 6).` for the same bytes — live row 9); the envelope/class/
-        // status and the position shape are the control surface.
-        assert_eq!(reason("{\"a\" 1"), "expected `:` at line 1 column 6");
+    fn recorded_positional_families_render_v8_text() {
+        // Replay row 9, byte-exact (the envelope adds the trailing period).
+        assert_eq!(
+            reason("{\"a\" 1"),
+            "Expected ':' after property name in JSON at position 5 (line 1 column 6)"
+        );
+        // The same family multi-line: position counts the newline.
+        assert_eq!(
+            reason("{\n\"a\" 1"),
+            "Expected ':' after property name in JSON at position 6 (line 2 column 5)"
+        );
+        // The `[1,2` capture, byte-exact: the structural list EOF rides the
+        // array-element family, NOT the EOF family.
         assert_eq!(
             reason("[1,2"),
-            // live row 13: V8 `Expected ',' or ']' after array element in
-            // JSON at position 4 (line 1 column 5)` — the structural EOF
-            // rides the positioned residual, NOT the EOF family.
-            "EOF while parsing a list at line 1 column 4"
+            "Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5)"
+        );
+        // The array-element family mid-text.
+        assert_eq!(
+            reason("[1 2]"),
+            "Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)"
+        );
+    }
+
+    #[test]
+    fn unrecorded_positional_families_keep_serde_text() {
+        // The narrowed residual, pinned so it cannot silently widen or
+        // close: no fork bytes for the object-EOF family are recorded, so
+        // serde's text rides the same envelope until a capture settles it.
+        assert!(
+            reason("{\"a\":1").starts_with("EOF while parsing an object"),
+            "object EOF stays serde-text (residual): {}",
+            reason("{\"a\":1")
         );
     }
 }
