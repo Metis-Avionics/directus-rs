@@ -96,7 +96,12 @@ impl ItemsQuery {
         }
 
         match (self.page, self.limit) {
-            (Some(page), Some(limit)) if page > 0 && limit > 0 => (page - 1) * limit,
+            (Some(page), Some(limit)) if page > 0 && limit > 0 => {
+                // Saturating: huge page/limit query values must not
+                // overflow-panic (debug) or wrap to a small offset
+                // (release) — 2026-12-19 sweep.
+                (page - 1).saturating_mul(limit)
+            }
             _ => 0,
         }
     }
@@ -799,4 +804,20 @@ pub fn flatten_filter(filter: &Value) -> Vec<Vec<String>> {
     }
 
     paths
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    /// Fail-open sweep 2026-12-19: page/limit overflow saturates.
+    #[test]
+    fn effective_offset_saturates_on_huge_page() {
+        let query = ItemsQuery {
+            page: Some(i64::MAX),
+            limit: Some(i64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(query.effective_offset(), i64::MAX);
+    }
 }

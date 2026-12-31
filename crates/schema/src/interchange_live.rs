@@ -417,6 +417,7 @@ mod tests {
                 ),
             ]
             .into_iter()
+            .map(|(name, entry)| (name, std::sync::Arc::new(entry)))
             .collect(),
             relations: vec![crate::registry::RegistryRelation {
                 collection: "authors".to_owned(),

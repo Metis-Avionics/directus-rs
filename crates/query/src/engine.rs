@@ -35,15 +35,30 @@ impl Engine<'_> {
         self.db.dialect()
     }
 
-    fn merged_permission_filter(&self) -> Option<Value> {
+    fn merged_permission_filter(&self) -> Result<Option<Value>, DirectusError> {
         let mut merged: Option<Value> = None;
 
         for row in &self.gate_rows {
             let Some(filter) = &row.permissions else {
                 continue;
             };
-            if filter.as_object().is_none_or(|map| map.is_empty()) {
+            // Fail closed (2026-12-19 sweep, HIGH): only a literal {}
+            // permission filter means unrestricted. A non-object filter
+            // (unparsed JSON text, array, scalar) was previously SKIPPED,
+            // silently dropping the row-level restriction. Refuse loud.
+            // A literal null filter is the stored "no restriction"
+            // (fork parity), like `{}`. Every other non-object refuses.
+            if filter.is_null() {
                 continue;
+            }
+            match filter.as_object() {
+                Some(map) if map.is_empty() => continue,
+                Some(_) => {}
+                None => {
+                    return Err(invalid_query(
+                        "Invalid permission filter: expected an object",
+                    ));
+                }
             }
 
             merged = Some(match merged {
@@ -52,7 +67,7 @@ impl Engine<'_> {
             });
         }
 
-        merged
+        Ok(merged)
     }
 
     /// `readByQuery` port — shaped items.
@@ -221,11 +236,14 @@ impl Engine<'_> {
             collection,
             meta,
             query.filter.as_ref(),
-            self.merged_permission_filter().as_ref(),
+            self.merged_permission_filter()?.as_ref(),
         )?;
 
         if let Some(search) = &query.search {
-            render_search_group(&mut statement, collection, meta, search)?;
+            // Non-admin search rides the permission rows' field allowlist
+            // (dogfood 2026-12-18); admin / `*` grants stay unrestricted.
+            let allowed = search_allowed_fields(&self.gate_rows);
+            render_search_group(&mut statement, collection, meta, search, allowed.as_ref())?;
         }
 
         // ORDER BY (fork sort; relational paths register their joins).
@@ -262,9 +280,15 @@ impl Engine<'_> {
         self.db.fetch_rows(&sql).await.map_err(db_error)
     }
 
-    /// m2o child reads + merge (`mergeWithParentItems` shape). The fork runs
-    /// the child query **per parent** (nested collection node with the parent
-    /// FK filter), so deep sub-params inherit per-parent semantics naturally.
+    /// m2o child reads + merge (`mergeWithParentItems` shape).
+    ///
+    /// N+1 fix (2026-12-26): the fork runs the child query **per parent**;
+    /// this port previously mirrored that (one SELECT per parent row).
+    /// Now distinct FK values are collected first and fetched with chunked
+    /// `pk IN (…)` queries (500 binds/chunk), indexed by pk, then merged.
+    /// Deep filter + gate filter + deep sort semantics are preserved:
+    /// rows arrive in deep-sort order and the first row per pk wins,
+    /// matching the old per-parent `ORDER BY … LIMIT 1`.
     pub async fn merge_m2o_children(
         &self,
         _collection: &str,
@@ -279,21 +303,43 @@ impl Engine<'_> {
         let deep = &child.deep;
         let child_sort = deep.get("sort").and_then(sort_entries_from_deep);
 
-        for row in items.iter_mut() {
-            let fk = row.get(&child.field).cloned().unwrap_or(Value::Null);
-
-            if fk.is_null() {
-                row.insert(child.field.clone(), Value::Null);
-                continue;
+        // Distinct non-null FKs, first-seen order (deterministic binds).
+        fn fk_key(v: &Value) -> String {
+            match v {
+                Value::String(s) => format!("s:{s}"),
+                Value::Number(n) => format!("n:{n}"),
+                other => format!("j:{other}"),
             }
+        }
+        let mut distinct: Vec<Value> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in items.iter() {
+            let fk = row.get(&child.field).cloned().unwrap_or(Value::Null);
+            if !fk.is_null() && seen.insert(fk_key(&fk)) {
+                distinct.push(fk);
+            }
+        }
+        if distinct.is_empty() {
+            for row in items.iter_mut() {
+                row.insert(child.field.clone(), Value::Null);
+            }
+            return Ok(());
+        }
 
-            // Per-parent child SELECT: requested leaves + pk (stripped after
-            // indexing), deep filter + gate filter, LIMIT 1.
+        let child_keys: Vec<String> = child
+            .children
+            .iter()
+            .filter(|leaf| related_meta.fields.contains_key(&leaf.column))
+            .map(|leaf| leaf.output.clone())
+            .collect();
+        let pk_requested = child_keys.contains(&related_meta.primary);
+
+        // Batched child SELECTs: requested leaves + pk (stripped after
+        // indexing when unrequested), deep filter + gate filter, pk IN chunk.
+        let mut by_pk: std::collections::HashMap<String, RowMap> = std::collections::HashMap::new();
+        for chunk in distinct.chunks(500) {
             let mut select = crate::lower::Statement::new(self.dialect());
             select.set_from(&child.related_collection);
-
-            let mut child_keys: Vec<String> = Vec::new();
-
             for leaf in &child.children {
                 if let Some(column) = related_meta.fields.get(&leaf.column) {
                     select.select_column(
@@ -301,16 +347,9 @@ impl Engine<'_> {
                         &column.field,
                         Some(&leaf.output),
                     );
-                    child_keys.push(leaf.output.clone());
                 }
             }
-
-            // Inject the child primary key (temp column) for the single-record
-            // merge — removed from the output afterwards (fork: parseCurrentLevel
-            // required fields + removeTemporaryFields).
-            let pk_injected = child_keys.contains(&related_meta.primary);
-
-            if !pk_injected && let Some(pk_column) = related_meta.fields.get(&related_meta.primary)
+            if !pk_requested && let Some(pk_column) = related_meta.fields.get(&related_meta.primary)
             {
                 select.select_column(
                     &child.related_collection,
@@ -318,26 +357,24 @@ impl Engine<'_> {
                     Some(&related_meta.primary),
                 );
             }
-
-            // WHERE: deep filter + gate rows + pk = fk
             crate::lower::build_where(
                 &mut select,
                 self.schema,
                 &child.related_collection,
                 related_meta,
                 deep.get("filter"),
-                self.merged_permission_filter().as_ref(),
+                self.merged_permission_filter()?.as_ref(),
             )?;
-
-            let mut pk_fragment = String::from('(');
-            pk_fragment.push_str(&crate::lower::Statement::qualified_for(
-                self.dialect(),
-                &child.related_collection,
-                &related_meta.primary,
-            ));
-            pk_fragment.push_str(" = ?)");
-            select.push_where_fragment(&pk_fragment, vec![fk.clone()]);
-
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let pk_fragment = format!(
+                "({} IN ({placeholders}))",
+                crate::lower::Statement::qualified_for(
+                    self.dialect(),
+                    &child.related_collection,
+                    &related_meta.primary,
+                )
+            );
+            select.push_where_fragment(&pk_fragment, chunk.to_vec());
             if let Some(sort_entries) = &child_sort {
                 for entry in sort_entries {
                     let trimmed = entry.trim();
@@ -352,28 +389,38 @@ impl Engine<'_> {
                     select.order_by(column, desc);
                 }
             }
-
-            select.limit_offset(Some(1), Some(0));
-
-            let child_sql = select.into_sql();
-            let child_rows = self.db.fetch_rows(&child_sql).await.map_err(db_error)?;
-
-            let mut merged = match child_rows.into_iter().next() {
-                Some(child_row) => child_row,
-                None => {
-                    row.insert(child.field.clone(), Value::Null);
-                    continue;
+            let child_rows = self
+                .db
+                .fetch_rows(&select.into_sql())
+                .await
+                .map_err(db_error)?;
+            for child_row in child_rows {
+                if let Some(pk) = child_row.get(&related_meta.primary) {
+                    // First row per pk in deep-sort order wins (LIMIT 1 parity).
+                    by_pk.entry(fk_key(pk)).or_insert(child_row);
                 }
-            };
-
-            // Strip the injected pk when it was not requested.
-            if !pk_injected {
-                merged.shift_remove(&related_meta.primary);
             }
-
-            row.insert(child.field.clone(), Value::Object(merged));
         }
 
+        for row in items.iter_mut() {
+            let fk = row.get(&child.field).cloned().unwrap_or(Value::Null);
+            if fk.is_null() {
+                row.insert(child.field.clone(), Value::Null);
+                continue;
+            }
+            match by_pk.get(&fk_key(&fk)) {
+                Some(child_row) => {
+                    let mut merged = child_row.clone();
+                    if !pk_requested {
+                        merged.shift_remove(&related_meta.primary);
+                    }
+                    row.insert(child.field.clone(), Value::Object(merged));
+                }
+                None => {
+                    row.insert(child.field.clone(), Value::Null);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -440,7 +487,7 @@ impl Engine<'_> {
             collection,
             meta,
             query.filter.as_ref(),
-            self.merged_permission_filter().as_ref(),
+            self.merged_permission_filter()?.as_ref(),
         )?;
 
         if let Some(group) = &query.group
@@ -554,7 +601,7 @@ impl Engine<'_> {
             collection,
             meta,
             filter,
-            self.merged_permission_filter().as_ref(),
+            self.merged_permission_filter()?.as_ref(),
         )?;
 
         let sql = statement.into_sql();
@@ -689,6 +736,239 @@ impl Engine<'_> {
         }
 
         Ok(Value::Object(row))
+    }
+
+    /// Key bind with the PG uuid cast (sqlx declares text; the fork's
+    /// untyped driver param coerces server-side — see `cast_suffix`).
+    fn push_key_bind(&self, sql: &mut Sql, meta: &RegistryCollection, key: &str) {
+        let pk_type = meta
+            .fields
+            .get(&meta.primary)
+            .map(|field| field.r#type.as_str())
+            .unwrap_or_default();
+        match pk_type {
+            "integer" | "bigInteger" => {
+                sql.push_bind(Value::from(key.parse::<i64>().unwrap_or_default()));
+            }
+            "uuid" => {
+                sql.push_bind(Value::String(key.to_owned()));
+                sql.push_raw(&directus_db::cast_suffix(self.dialect(), "uuid"));
+            }
+            _ => sql.push_bind(Value::String(key.to_owned())),
+        }
+    }
+
+    /// One UPDATE statement for `key` (batch callers compose several into
+    /// a single transaction). Unknown fields refuse with the create path's
+    /// field-access Forbidden bytes; the primary key itself is never
+    /// rewritten by an update payload (fork strips it in updateOne).
+    pub fn update_statement(
+        &self,
+        collection: &str,
+        key: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Sql, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+        validate_key(meta, key)?;
+
+        let mut statement = Sql::empty();
+        statement.push_raw("UPDATE ");
+        statement.push_raw(&self.dialect().quote_identifier(collection));
+        statement.push_raw(" SET ");
+
+        let mut first = true;
+        for (field, value) in payload {
+            if field == &meta.primary {
+                continue;
+            }
+            let Some(column) = meta.fields.get(field) else {
+                return Err(DirectusError::Forbidden {
+                    reason: Some(format!(
+                        "You don't have permission to access field \"{field}\" in collection \"{collection}\" or it does not exist. Queried in root."
+                    )),
+                });
+            };
+            if column.alias {
+                return Err(DirectusError::Forbidden {
+                    reason: Some(format!(
+                        "You don't have permission to access field \"{field}\" in collection \"{collection}\" or it does not exist. Queried in root."
+                    )),
+                });
+            }
+            if !first {
+                statement.push_raw(", ");
+            }
+            first = false;
+            statement.push_raw(&self.dialect().quote_identifier(&column.field));
+            statement.push_raw(" = ");
+            statement.push_bind(cast_write_value(column, value));
+            if column.r#type == "uuid" {
+                statement.push_raw(&directus_db::cast_suffix(self.dialect(), "uuid"));
+            }
+        }
+
+        if first {
+            return Err(DirectusError::InvalidPayload {
+                reason: "No fields were provided".into(),
+            });
+        }
+
+        statement.push_raw(" WHERE ");
+        statement.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        statement.push_raw(" = ");
+        self.push_key_bind(&mut statement, meta, key);
+        Ok(statement)
+    }
+
+    /// One DELETE statement for `key`.
+    pub fn delete_statement(&self, collection: &str, key: &str) -> Result<Sql, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+        validate_key(meta, key)?;
+
+        let mut statement = Sql::empty();
+        statement.push_raw("DELETE FROM ");
+        statement.push_raw(&self.dialect().quote_identifier(collection));
+        statement.push_raw(" WHERE ");
+        statement.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        statement.push_raw(" = ");
+        self.push_key_bind(&mut statement, meta, key);
+        Ok(statement)
+    }
+
+    /// Read-back of one row by key in registry field order (fork
+    /// updateOne → readByQuery on the key). Missing → plain Forbidden
+    /// (readOne privacy semantics).
+    pub async fn read_back_by_key(
+        &self,
+        collection: &str,
+        key: &str,
+    ) -> Result<Value, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+        validate_key(meta, key)?;
+
+        let mut select = Sql::empty();
+        select.push_raw("SELECT ");
+        select.push_raw(
+            &meta
+                .field_order
+                .iter()
+                .map(|field| self.dialect().quote_identifier(field))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        select.push_raw(" FROM ");
+        select.push_raw(&self.dialect().quote_identifier(collection));
+        select.push_raw(" WHERE ");
+        select.push_raw(&self.dialect().quote_identifier(&meta.primary));
+        select.push_raw(" = ");
+        self.push_key_bind(&mut select, meta, key);
+
+        let rows = self.db.fetch_rows(&select).await.map_err(db_error)?;
+        let mut row = rows
+            .into_iter()
+            .next()
+            .ok_or(DirectusError::Forbidden { reason: None })?;
+        for (name, value) in row.iter_mut() {
+            if let Some(field) = meta.fields.get(name) {
+                crate::lower::shape_payload_value(Some(field), value);
+            }
+        }
+        // Registry field order on the wire (RowMap order is driver order).
+        let mut object = Map::new();
+        for field in &meta.field_order {
+            if let Some(value) = row.remove(field) {
+                object.insert(field.clone(), value);
+            }
+        }
+        for (name, value) in row {
+            object.insert(name, value);
+        }
+        Ok(Value::Object(object))
+    }
+
+    /// Batched read-back by keys (N+1 fix 2026-12-26): chunked
+    /// `pk IN (…)` queries instead of one SELECT per key, returned in
+    /// the caller's key order. Any missing key refuses Forbidden,
+    /// matching per-key [`Engine::read_back_by_key`] semantics.
+    pub async fn read_back_by_keys(
+        &self,
+        collection: &str,
+        keys: &[String],
+    ) -> Result<Vec<Value>, DirectusError> {
+        let meta = self
+            .schema
+            .collection(collection)
+            .ok_or_else(|| collection_forbidden(collection))?;
+        for key in keys {
+            validate_key(meta, key)?;
+        }
+        let mut by_pk: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        for chunk in keys.chunks(500) {
+            let mut select = Sql::empty();
+            select.push_raw("SELECT ");
+            select.push_raw(
+                &meta
+                    .field_order
+                    .iter()
+                    .map(|field| self.dialect().quote_identifier(field))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            select.push_raw(" FROM ");
+            select.push_raw(&self.dialect().quote_identifier(collection));
+            select.push_raw(" WHERE ");
+            select.push_raw(&self.dialect().quote_identifier(&meta.primary));
+            select.push_raw(" IN (");
+            for (i, key) in chunk.iter().enumerate() {
+                if i > 0 {
+                    select.push_raw(", ");
+                }
+                self.push_key_bind(&mut select, meta, key);
+            }
+            select.push_raw(")");
+            let rows = self.db.fetch_rows(&select).await.map_err(db_error)?;
+            for mut row in rows {
+                for (name, value) in row.iter_mut() {
+                    if let Some(field) = meta.fields.get(name) {
+                        crate::lower::shape_payload_value(Some(field), value);
+                    }
+                }
+                let pk = row
+                    .get(&meta.primary)
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                let mut object = Map::new();
+                for field in &meta.field_order {
+                    if let Some(value) = row.remove(field) {
+                        object.insert(field.clone(), value);
+                    }
+                }
+                for (name, value) in row {
+                    object.insert(name, value);
+                }
+                by_pk.insert(pk, Value::Object(object));
+            }
+        }
+        keys.iter()
+            .map(|key| {
+                by_pk
+                    .get(key)
+                    .cloned()
+                    .ok_or(DirectusError::Forbidden { reason: None })
+            })
+            .collect()
     }
 
     /// Shaping with the selection's requested-key order (`*.*` capture:
@@ -899,3 +1179,68 @@ use crate::lower::Statement as LowerStatement;
 
 #[allow(unused)]
 fn _unused(_: RelationKind) {}
+
+/// Field allowlist for the search oracle: `None` = unrestricted (admin —
+/// no gate rows — or an explicit `*` grant); otherwise the union of the
+/// rows' granted fields. Round two (2026-12-19): a row whose `fields`
+/// cell was null/empty (`None`) previously counted as unrestricted here
+/// while `validate_path_permissions` granted it nothing — search became
+/// a substring oracle over fields the caller was never granted. `None`
+/// now contributes no fields, matching the gate.
+fn search_allowed_fields(
+    gate_rows: &[directus_permissions::policy::PermissionRow],
+) -> Option<std::collections::BTreeSet<String>> {
+    if gate_rows.is_empty()
+        || gate_rows.iter().any(|row| {
+            row.fields
+                .as_ref()
+                .is_some_and(|fields| fields.iter().any(|field| field == "*"))
+        })
+    {
+        return None;
+    }
+    Some(
+        gate_rows
+            .iter()
+            .filter_map(|row| row.fields.as_ref())
+            .flat_map(|fields| fields.iter().cloned())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+    use directus_permissions::policy::PermissionRow;
+
+    fn row(fields: Option<Vec<String>>) -> PermissionRow {
+        PermissionRow {
+            policy: "p".to_owned(),
+            collection: "posts".to_owned(),
+            action: "read".to_owned(),
+            fields,
+            permissions: None,
+            validation: None,
+            raw: Default::default(),
+        }
+    }
+
+    /// Round two: null-fields rows grant no search fields; only admin
+    /// (no rows) or an explicit `*` is unrestricted.
+    #[test]
+    fn search_allowlist_null_fields_grant_nothing() {
+        assert_eq!(search_allowed_fields(&[]), None);
+        assert_eq!(
+            search_allowed_fields(&[row(Some(vec!["*".to_owned()]))]),
+            None
+        );
+        assert_eq!(
+            search_allowed_fields(&[row(None)]),
+            Some(std::collections::BTreeSet::new())
+        );
+        assert_eq!(
+            search_allowed_fields(&[row(None), row(Some(vec!["title".to_owned()]))]),
+            Some(std::collections::BTreeSet::from(["title".to_owned()]))
+        );
+    }
+}

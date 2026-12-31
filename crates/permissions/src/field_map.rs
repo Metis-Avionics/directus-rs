@@ -218,8 +218,19 @@ pub fn field_map_from_query(
         }
     }
 
-    // Aggregate (other paths; `*` skipped; objects crash).
-    if let Some(aggregate) = &query.aggregate {
+    // Aggregate (other paths; `*` skipped as a FIELD; objects crash).
+    // The root entry itself is always anchored when an aggregate is
+    // present (2026-12-25 C1): selection is dropped for aggregates, so
+    // `aggregate[count]=*` otherwise produced an EMPTY field map — no
+    // collection was ever permission-checked and anonymous callers read
+    // existence + cardinality of any collection. An anchored root entry
+    // with no fields still requires a read-permission row for the
+    // collection (validate_path_permissions), exactly like a plain read,
+    // without demanding a specific field grant for count(*).
+    if let Some(aggregate) = &query.aggregate
+        && !aggregate.is_empty()
+    {
+        map.entry(Group::Other, "", collection);
         for (_operation, value) in aggregate {
             match value {
                 AggregateValue::InvalidObject(_) => return FieldMapOutcome::ForkAggregateCrash,
@@ -370,6 +381,17 @@ pub fn validate_path_permissions(
         .collect();
 
     if permissions_for_collection.is_empty() {
+        return Err(create_collection_forbidden_error(outcome_path, collection));
+    }
+
+    // A fieldless entry (aggregate count(*), C1) still needs a row that
+    // grants SOMETHING: a read row with fields NULL/empty grants no
+    // fields and no plain read, so it must not authorise cardinality.
+    if fields.is_empty()
+        && !permissions_for_collection
+            .iter()
+            .any(|row| row.fields.as_ref().is_some_and(|fields| !fields.is_empty()))
+    {
         return Err(create_collection_forbidden_error(outcome_path, collection));
     }
 
@@ -539,6 +561,43 @@ mod tests {
         let root = &map.other[""];
         assert!(root.fields.contains("views"));
         assert!(!root.fields.contains("*"));
+    }
+
+    /// C1 (2026-12-25): count(*) anchors the root entry so the gate
+    /// requires a read-permission row even though `*` names no field.
+    #[test]
+    fn aggregate_count_star_anchors_root_entry() {
+        let aggregate: AggregateInput =
+            vec![("count".to_owned(), AggregateValue::Fields(vec!["*".into()]))];
+        let outcome = field_map_from_query(
+            &FixtureResolver,
+            "blog_posts",
+            &FieldMapQuery {
+                aggregate: Some(aggregate),
+                ..Default::default()
+            },
+        );
+        let FieldMapOutcome::Map(map) = outcome else {
+            panic!("map expected");
+        };
+        let root = &map.other[""];
+        assert_eq!(root.collection, "blog_posts");
+        assert!(root.fields.is_empty());
+        assert!(map.collections().contains("blog_posts"));
+        // No permission rows -> collection forbidden, same as plain read.
+        let error = validate_path_permissions("", "blog_posts", &root.fields, &[]).unwrap_err();
+        assert_eq!(error.status(), 403);
+        // A read row granting no fields does not authorise count either.
+        let fieldless = vec![PermissionRow {
+            policy: "p".into(),
+            collection: "blog_posts".into(),
+            action: "read".into(),
+            fields: None,
+            permissions: None,
+            validation: None,
+            raw: Default::default(),
+        }];
+        assert!(validate_path_permissions("", "blog_posts", &root.fields, &fieldless).is_err());
     }
 
     #[test]

@@ -33,7 +33,7 @@ for req in "$urls_file" "$posts_tsv"; do
 done
 
 command -v sqlmap >/dev/null 2>&1 || {
-    echo "run_sqlmap.sh: SKIPPED — sqlmap not installed (loud skip, no fake success; install with: pip install sqlmap==1.10.12)" >&2
+    echo "run_sqlmap.sh: SKIPPED — sqlmap not installed (loud skip, no fake success; provision with: uv tool run --from sqlmap==1.10.12 sqlmap (uv from Astral; CI puts that behind a sqlmap shim on PATH))" >&2
     exit 2
 }
 command -v timeout >/dev/null 2>&1 || {

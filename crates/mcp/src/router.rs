@@ -140,6 +140,12 @@ pub fn router(runtime: McpRuntime) -> Router {
     let limiter = Arc::new(gate.limiter.clone());
     let auth = Arc::clone(&gate);
 
+    // Harden6b S3: axum layers wrap inside-out — the LAST layer added
+    // is outermost. Order added: gate (innermost), authenticate, then
+    // rate-limit outermost, so the fork order (limiter BEFORE
+    // authenticate, module docs) actually holds; previously auth ran
+    // first and unauthenticated floods reached token verification/DB
+    // before any shedding.
     Router::new()
         .nest_service("/mcp", service)
         .layer(middleware::from_fn(move |request: Request, next: Next| {
@@ -147,12 +153,12 @@ pub fn router(runtime: McpRuntime) -> Router {
             async move { gate_request(&gate, request, next).await }
         }))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
-            let limiter = Arc::clone(&limiter);
-            async move { limit_request(&limiter, request, next).await }
-        }))
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
             let auth = Arc::clone(&auth);
             async move { authenticate(&auth, request, next).await }
+        }))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let limiter = Arc::clone(&limiter);
+            async move { limit_request(&limiter, request, next).await }
         }))
 }
 
@@ -171,7 +177,10 @@ async fn limit_request(limiter: &McpRateLimiter, request: Request, next: Next) -
 /// through rmcp's injected http parts. Failures render the fork's auth
 /// taxonomy exactly as the api's auth layer does.
 async fn authenticate(deps: &McpRuntime, mut request: Request, next: Next) -> Response {
-    let token = token_of(&request);
+    let token = match token_of(&request) {
+        Ok(token) => token,
+        Err(error) => return auth_error_response(&error),
+    };
     let ip = client_ip(&request);
     let now = unix_millis_now();
     let resolved = accountability_for_token(&deps.auth, token.as_deref(), now, &ip).await;
@@ -197,7 +206,7 @@ async fn gate_request(runtime: &McpRuntime, request: Request, next: Next) -> Res
         .extensions()
         .get::<Accountability>()
         .cloned()
-        .unwrap_or_else(|| Accountability::public("127.0.0.1"));
+        .unwrap_or_else(|| Accountability::public(""));
     match GateDecision::evaluate(&runtime.settings, &accountability, &MCPOauthLane::Off, true) {
         GateDecision::Admit => next.run(request).await,
         GateDecision::Refuse(response) => response,
@@ -207,38 +216,103 @@ async fn gate_request(runtime: &McpRuntime, request: Request, next: Next) -> Res
 /// The RFC 6750 extraction the fork applies (`extract-token.ts` subset):
 /// query `access_token` otherwise the `Authorization` header. Multi-source
 /// conflict validation and the cookie rule unify with the M4 auth rung.
-fn token_of(request: &Request) -> Option<String> {
+/// Token extraction, same semantics as the api auth layer (dogfood
+/// 2026-12-18): query `access_token` (percent-decoded) XOR
+/// `Authorization: Bearer <token>` (prefix stripped — the raw header
+/// previously rode into verification, so Bearer auth never verified);
+/// both present is the RFC 6750 multi-method refusal.
+fn token_of(request: &Request) -> Result<Option<String>, DirectusError> {
     let query = request.uri().query().unwrap_or_default();
+    let mut query_token = None;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if key == "access_token" && !value.is_empty() {
-            return Some(value.to_owned());
+            // Harden6b S3: duplicate access_token params are ambiguous
+            // credentials — refuse, never last-wins.
+            if query_token.is_some() {
+                return Err(DirectusError::InvalidPayload {
+                    reason: "The request uses more than one method for including an access token"
+                        .into(),
+                });
+            }
+            query_token = Some(percent_decode(value));
         }
     }
-    request
+    // Duplicate Authorization headers are the same ambiguity.
+    if request
+        .headers()
+        .get_all(http::header::AUTHORIZATION)
+        .iter()
+        .count()
+        > 1
+    {
+        return Err(DirectusError::InvalidPayload {
+            reason: "The request uses more than one method for including an access token".into(),
+        });
+    }
+    let header_token = request
         .headers()
         .get(http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+        .map(|header| {
+            header
+                .strip_prefix("Bearer ")
+                .map(str::trim)
+                .unwrap_or(header)
+                .to_owned()
+        });
+    match (query_token, header_token) {
+        (Some(_), Some(_)) => Err(DirectusError::InvalidPayload {
+            reason: "The request uses more than one method for including an access token".into(),
+        }),
+        (Some(token), None) => Ok(Some(token)),
+        (None, header) => Ok(header),
+    }
 }
 
-/// The scan-target/fixture posture: the edge/proxy rung (M3) feeds real
-/// client ips; until then the loopback identity keys the limiter (a single
-/// window — the fork's memory store behind one proxy hop).
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => match bytes
+                .get(i + 1..i + 3)
+                .and_then(|slice| std::str::from_utf8(slice).ok())
+                .and_then(|slice| u8::from_str_radix(slice, 16).ok())
+            {
+                Some(byte) => {
+                    out.push(byte);
+                    i += 3;
+                }
+                None => {
+                    out.push(b'%');
+                    i += 1;
+                }
+            },
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The real peer address (dogfood 2026-12-18): `x-forwarded-for` is
+/// attacker-controlled without a trusted-proxy config, so it never
+/// feeds ip_access or the rate-limit key. Unknown peer = empty ip,
+/// which fails closed against restricted policies.
 fn client_ip(request: &Request) -> String {
     request
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(',')
-                .next()
-                .unwrap_or("127.0.0.1")
-                .trim()
-                .to_owned()
-        })
-        .unwrap_or_else(|| "127.0.0.1".to_owned())
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip().to_string())
+        .unwrap_or_default()
 }
 
 /// Auth-failure responses ride the fork's taxonomy.
@@ -252,7 +326,8 @@ fn unix_millis_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
+        // Pre-epoch clock fails closed for expiry comparisons (never 0).
+        .unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -344,6 +419,77 @@ mod tests {
         let runtime = sqlite_runtime(enabled).await;
         let response = post_mcp(&router(runtime), "{}").await;
         assert!(response.status() != axum::http::StatusCode::NOT_FOUND);
+    }
+
+    /// Harden6b S3: duplicate `access_token` query params are ambiguous
+    /// credentials — refuse (RFC 6750 multi-method), never last-wins.
+    #[test]
+    fn harden6b_duplicate_access_token_params_refuse() {
+        let request = axum::http::Request::builder()
+            .uri("/mcp?access_token=first&access_token=second")
+            .body(Body::empty())
+            .expect("request");
+        assert!(token_of(&request).is_err());
+        let single = axum::http::Request::builder()
+            .uri("/mcp?access_token=only")
+            .body(Body::empty())
+            .expect("request");
+        assert_eq!(token_of(&single).expect("single"), Some("only".to_owned()));
+    }
+
+    /// Harden6b S3: the rate limiter runs BEFORE authentication (fork
+    /// `app.ts` order, module docs): an exhausted window answers 429
+    /// even for a garbage token, so unauthenticated floods never reach
+    /// token verification / the DB.
+    #[tokio::test]
+    async fn harden6b_rate_limit_precedes_authentication() {
+        let db = directus_db::Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite");
+        let runtime = McpRuntime::new(
+            AuthDeps {
+                db,
+                secret: "s".to_owned(),
+            },
+            Arc::new(PlaceholderDataAccess),
+            McpSettings {
+                mcp_enabled: true,
+                mcp_oauth_enabled: false,
+                allow_deletes: false,
+                prompts_collection: None,
+                system_prompt: None,
+                system_prompt_enabled: true,
+                public_url: String::new(),
+            },
+            McpRateLimiterConfig {
+                points: 1,
+                duration_secs: 3600,
+            },
+        )
+        .expect("runtime");
+        let app = router(runtime);
+        // First request consumes the single point (auth then refuses the
+        // garbage token); the second must be shed by the limiter first.
+        let first = post_mcp_token(&app, "garbage").await;
+        assert_ne!(first, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        let second = post_mcp_token(&app, "garbage").await;
+        assert_eq!(second, axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    async fn post_mcp_token(app: &Router, token: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from("{}"))
+            .expect("request");
+        app.clone()
+            .oneshot(request)
+            .await
+            .expect("service")
+            .status()
     }
 
     async fn post_mcp(app: &Router, body: &str) -> axum::http::Response<Body> {
