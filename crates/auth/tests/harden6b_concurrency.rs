@@ -189,8 +189,9 @@ async fn harden6b_concurrent_stateful_refresh_converges_on_one_token() {
     assert!(session_exists(&db, &carried[0]).await);
 }
 
-/// S1 held pin: the login-attempts limiter admits exactly `allowed`
-/// concurrent consumes before exhaustion (mutex-atomic bucket).
+/// S1 held pin (defensive rung shape): the login throttle admits
+/// exactly `allowed` concurrent attempts for one (ip, account)
+/// pair before throttling (mutex-atomic admit-and-reserve).
 #[test]
 fn harden6b_limiter_concurrent_consume_admits_exactly_allowed() {
     let limiter = Arc::new(LoginAttemptsLimiter::default());
@@ -198,7 +199,7 @@ fn harden6b_limiter_concurrent_consume_admits_exactly_allowed() {
     for _ in 0..32 {
         let limiter = limiter.clone();
         handles.push(std::thread::spawn(move || {
-            limiter.consume("user-1", 5).is_ok()
+            limiter.admit("203.0.113.1", "user-1@example.com", Some(5))
         }));
     }
     let admitted = handles

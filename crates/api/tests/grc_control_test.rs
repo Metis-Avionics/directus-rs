@@ -240,6 +240,23 @@ async fn grc_control_matrix(db: Db) {
             "access row for {} landed",
             policy.policy
         );
+        // Static tokens are hashed at rest (defensive rung in
+        // `GrcPack::apply_statements`): the stored row matches the
+        // hashed form of the persona token, and no plaintext token
+        // row exists. The persona still presents the plaintext token
+        // to the router below.
+        assert_eq!(
+            fetch_scalar(
+                &db,
+                "SELECT COUNT(*) AS n FROM directus_users WHERE token = ",
+                &directus_auth::hash_static_token(persona(index)),
+                false
+            )
+            .await,
+            1,
+            "persona user for {} landed (hashed-at-rest token)",
+            policy.policy
+        );
         assert_eq!(
             fetch_scalar(
                 &db,
@@ -248,8 +265,8 @@ async fn grc_control_matrix(db: Db) {
                 false
             )
             .await,
-            1,
-            "persona user for {} landed",
+            0,
+            "no plaintext token at rest for {}",
             policy.policy
         );
         assert_eq!(

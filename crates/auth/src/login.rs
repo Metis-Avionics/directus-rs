@@ -240,6 +240,9 @@ pub fn hash_password(password: &str) -> Result<String, DirectusError> {
         })
 }
 
+// Lane C's duplicate bounded-argon2 gate (30 s queue) removed in
+// reconciliation: lane A's 2 s shed-fast gate above is the one gate.
+
 // ── public surface ───────────────────────────────────────────────────────────
 
 /// The fork's `DEFAULT_AUTH_PROVIDER` (`api/src/constants.ts:62`). The local
@@ -662,6 +665,12 @@ impl LoginAttemptsLimiter {
             stamps.pop();
         }
     }
+}
+
+/// Unknown peer (no connect info) shares one bucket: fail-safe for
+/// cost, and in-process dispatch is not a network attacker surface.
+fn ip_key(ip: &str) -> &str {
+    if ip.is_empty() { "unknown" } else { ip }
 }
 
 /// Fail-closed SECRET posture for the mint paths (login/refresh). The fork
@@ -1635,10 +1644,11 @@ pub async fn read_auth_login_attempts(db: &Db) -> Result<Option<u32>, DbError> {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_u64()
+            .filter(|value| *value > 0)
             .map(|value| Some(u32::try_from(value).unwrap_or(u32::MAX)))
             .ok_or_else(|| {
                 DbError::Configuration(format!(
-                    "auth_login_attempts is not a non-negative integer: {value}"
+                    "auth_login_attempts is not a positive integer: {value}"
                 ))
             }),
     }
@@ -2156,13 +2166,6 @@ fn civil_parts(unix_ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
         (seconds_of_day % 60) as u32,
         millis,
     )
-}
-
-fn unix_millis_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(i64::MAX)
 }
 
 /// `stall(ms, start)` port (`api/src/utils/stall.ts`): sleep the remaining

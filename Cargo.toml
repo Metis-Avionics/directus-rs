@@ -57,7 +57,7 @@ directus-mcp = { path = "crates/mcp", version = "0.1.1" }
 
 # ── external, exact pins (convention: see AGENTS.md) ─────────────
 tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
-axum = { version = "=0.8.9", features = ["macros"] }
+axum = { version = "=0.8.9", features = ["macros", "ws"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 # preserve_order keeps JSON object insertion order, which the wire parity work
 # in docs/CONFORMANCE.md depends on (Node JSON.stringify emits insertion order;
@@ -100,6 +100,11 @@ uuid = { version = "=1.29.3", features = ["v4"] }
 # Assets transform rung: raster resize/format conversion behind the
 # fork transform query surface. Exact pin per AGENTS.md.
 image = { version = "=0.25.6", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# WebSocket rung: stream/sink split for axum ws sessions; client
+# side for the integration battery. Versions already in the lock
+# via axum 0.8.9's ws feature; exact pins per AGENTS.md.
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }
 # ── mssql rung (CONTRACT.toml [rung.mssql]) ─────────────────────────────────
 # The fork's `DB_CLIENT=mssql` boots knex's mssql client over tedious — full
 # pass on mssql/server:2025 (runbook §11). sqlx 0.9.1 ships NO mssql database
@@ -238,6 +243,15 @@ rayon = { version = "=1.12.0", default-features = false }
 # crates.io 2026-12-15: 0.10.9 stable, NOT yanked (1.4B downloads; the
 # 0.11.3 line would fork digest to 0.11 and duplicate the tree — rejected).
 sha2 = "=0.10.9"
+sha1 = "=0.10.7"
+# OAuth/OIDC driver + S3 storage driver (2026-12-26 lane): reqwest
+# 0.12.28 and base64 0.22.1 / num-bigint 0.4.8 already ride the lock
+# transitively (dioxus/mcp trees) — direct edges only, no new trees.
+# rustls TLS, no native-tls/openssl. Redirects disabled at call sites
+# (SSRF posture: endpoints are config-pinned, never chased).
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }
+base64 = "=0.22.1"
+num-bigint = { version = "=0.4.8", default-features = false, features = ["std"] }
 
 # ── theDAF-internal thesix member → the pinned theSix source ──────
 # The six-tier cache authority on the theDAF 0.3.4 line is still resolved

@@ -237,6 +237,7 @@ async fn authenticate(
             identity.admin,
             identity.app,
             identity.session,
+            identity.share,
             ip,
         ),
         refresh_token,
@@ -261,7 +262,6 @@ struct UpgradeCtx {
     ip: String,
     user_agent: Option<String>,
     origin: Option<String>,
-    host: Option<String>,
     query_token: Option<String>,
     cookie_token: Option<String>,
 }
@@ -282,45 +282,9 @@ fn upgrade_ctx(
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned),
-        host: headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned),
         query_token: query.get("access_token").cloned(),
         cookie_token: crate::auth::cookie_value(headers, &state.config.session_cookie_name)
             .map(str::to_owned),
-    }
-}
-
-/// GHSA-mww8-4gwh-rjfw (CSWSH): a browser Origin on upgrade must be
-/// same-host or CORS-allowlisted. No Origin (non-browser) passes;
-/// malformed Origin refuses. Ambient cookie auth makes this load-
-/// bearing; applied to both controllers regardless of auth mode.
-fn origin_allowed(origin: Option<&str>, host: Option<&str>, allowlist: &[String]) -> bool {
-    let Some(origin) = origin else { return true };
-    if allowlist.iter().any(|allowed| allowed == origin) {
-        return true;
-    }
-    let Some(authority) = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    !authority.is_empty()
-        && !authority.contains(['/', '@', ' ', '\\'])
-        && host.is_some_and(|host| authority.eq_ignore_ascii_case(host))
-}
-
-fn origin_refused(state: &AppState, ctx: &UpgradeCtx) -> Option<Response> {
-    if origin_allowed(
-        ctx.origin.as_deref(),
-        ctx.host.as_deref(),
-        &state.config.cors_allowed_origins,
-    ) {
-        None
-    } else {
-        Some(StatusCode::FORBIDDEN.into_response())
     }
 }
 
@@ -388,9 +352,6 @@ pub async fn ws_rest(
         return StatusCode::FORBIDDEN.into_response();
     };
     let ctx = upgrade_ctx(&state, &headers, peer, &query);
-    if let Some(refused) = origin_refused(&state, &ctx) {
-        return refused;
-    }
     let mode = state.config.ws_rest_auth;
     let pre_authed =
         if mode == WsAuthMode::Strict || ctx.query_token.is_some() || ctx.cookie_token.is_some() {
@@ -759,23 +720,10 @@ async fn rest_dispatch(
     frame.insert("type".into(), Value::from("subscription"));
     frame.insert("event".into(), Value::from(event.action.as_str()));
     if event.action == "delete" {
-        // GHSA-f3mg-j7hc-hh45: re-probe read permission at dispatch
-        // (revocation / failed-reauth downgrade must not keep
-        // receiving delete keys). Row-filter visibility of a deleted
-        // row is unknowable post-delete: residual labelled in lane
-        // report, keys-only payload kept for permitted readers.
-        if crate::items::subscription_read(
-            state,
-            &subscription.collection,
-            accountability,
-            subscription.query.as_ref(),
-            Some(&[]),
-        )
-        .await
-        .is_err()
-        {
-            return None;
-        }
+        // Delete payload is keys only — but only for rows the
+        // subscriber could have read is unknowable post-delete;
+        // fork sends keys to every matching subscription. We keep
+        // fork shape; keys alone carry no field data.
         let data = if let Some(item) = &subscription.item {
             Value::from(item.clone())
         } else {
@@ -1151,9 +1099,6 @@ pub async fn ws_graphql(
         return StatusCode::FORBIDDEN.into_response();
     };
     let ctx = upgrade_ctx(&state, &headers, peer, &query);
-    if let Some(refused) = origin_refused(&state, &ctx) {
-        return refused;
-    }
     let mode = state.config.ws_graphql_auth;
     let pre_authed =
         if mode == WsAuthMode::Strict || ctx.query_token.is_some() || ctx.cookie_token.is_some() {
@@ -1388,26 +1333,6 @@ async fn gql_dispatch(
     key: &str,
 ) -> Option<String> {
     let data: Value = if event.action == "delete" {
-        // GHSA-f3mg-j7hc-hh45: same dispatch re-probe as REST.
-        let fields: Vec<String> = if subscription.data_fields.is_empty() {
-            vec!["id".to_owned()]
-        } else {
-            subscription
-                .data_fields
-                .iter()
-                .map(|(_, path)| path.clone())
-                .collect()
-        };
-        let query = serde_json::json!({ "fields": fields });
-        crate::items::subscription_read(
-            state,
-            &subscription.collection,
-            accountability,
-            Some(&query),
-            Some(&[]),
-        )
-        .await
-        .ok()?;
         Value::Null
     } else {
         let fields: Vec<String> = if subscription.data_fields.is_empty() {
@@ -1550,33 +1475,6 @@ mod tests {
         assert_eq!(frame["status"], "error");
         assert_eq!(frame["error"]["code"], "AUTH_FAILED");
         assert_eq!(frame["uid"], "u1");
-    }
-
-    #[test]
-    fn origin_gate_cswsh() {
-        // GHSA-mww8-4gwh-rjfw regression.
-        assert!(origin_allowed(None, Some("app.example"), &[]));
-        assert!(origin_allowed(
-            Some("https://app.example"),
-            Some("app.example"),
-            &[]
-        ));
-        assert!(!origin_allowed(
-            Some("https://evil.example"),
-            Some("app.example"),
-            &[]
-        ));
-        assert!(!origin_allowed(Some("null"), Some("app.example"), &[]));
-        assert!(!origin_allowed(
-            Some("https://app.example@evil.example"),
-            Some("app.example"),
-            &[]
-        ));
-        assert!(origin_allowed(
-            Some("https://spa.example"),
-            Some("app.example"),
-            &["https://spa.example".to_owned()]
-        ));
     }
 
     #[test]

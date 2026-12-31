@@ -16,12 +16,16 @@
 mod auth;
 mod body;
 pub mod collections;
+pub mod extensions_studio;
 pub mod files;
+pub mod graphql;
 pub mod grc;
 pub mod http;
 pub mod items;
 pub mod ladder;
+pub mod license_status;
 pub mod management;
+pub mod nested;
 pub mod permissions;
 pub mod reads;
 pub mod relations;
@@ -32,6 +36,7 @@ pub mod storage;
 pub mod translate;
 pub mod tus;
 pub mod utils;
+pub mod versions;
 pub mod websocket;
 
 pub use server::{router, serve};

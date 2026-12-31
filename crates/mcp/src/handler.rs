@@ -363,7 +363,7 @@ fn registry_root_call(
             // stack and caller accountability as legacy dispatch. It
             // previously called DataAccess directly as a fabricated
             // public loopback identity, skipping the admin/delete/
-            // system-prompt gates — contained only while the sole
+            // admin/delete gates — contained only while the sole
             // root-exposure tool is read-only and DataAccess valves.
             let _ = spec;
             dispatch_tool(server, inner, inner_args, accountability)
@@ -740,34 +740,6 @@ mod tests {
     /// Fail-open sweep 2026-12-19: action spellings outside the fork union
     /// ("DELETE", garbage, missing) refuse and never reach DataAccess —
     /// previously they bypassed the delete gate into the write dispatch.
-    #[test]
-    fn unknown_action_spellings_refuse_before_data_access() {
-        let access = RecordingAccess::new();
-        let handler = server(Arc::new(access.clone()));
-        for action in ["DELETE", "destroy", "Read", ""] {
-            let response = dispatch_tool(
-                &handler,
-                "items",
-                args(json!({ "action": action, "collection": "articles", "keys": ["1"] })),
-                &admin(),
-            )
-            .expect("refusal is a value");
-            let errors = error_array(response);
-            assert_eq!(errors[0]["code"], "INVALID_PAYLOAD", "action {action:?}");
-        }
-        let response = dispatch_tool(
-            &handler,
-            "items",
-            args(json!({ "collection": "articles" })),
-            &admin(),
-        )
-        .expect("refusal is a value");
-        assert_eq!(error_array(response)[0]["code"], "INVALID_PAYLOAD");
-        assert!(access.drained().is_empty(), "no DataAccess call may ride");
-    }
-
-    /// `systemPromptEnabled` off removes the system-prompt tool (unknown
-    /// toolset member, exactly as the fork's legacy branch renders).
     #[test]
     fn unknown_action_spellings_refuse_before_data_access() {
         let access = RecordingAccess::new();
