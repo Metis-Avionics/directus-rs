@@ -5,7 +5,7 @@
 //! slices keep the merge logic honest while the raw rows ride along for wire
 //! fidelity (`RegistryRelation.meta`, envelope payloads).
 
-use directus_db::{Db, DbError, RowMap, SqlDialect};
+use directus_db::{Db, DbError, Dialect, RowMap, SqlDialect, Transaction};
 use serde_json::Value;
 
 fn string(row: &RowMap, key: &str) -> String {
@@ -70,6 +70,57 @@ pub struct RelationRow {
     pub raw: RowMap,
 }
 
+/// Scoped variant of [`select_all`]: rows for the named collections only
+/// (round-five scoped registry refresh — same rows, `WHERE collection IN
+/// (…)` with bound names).
+fn select_for_collections_sql(
+    dialect: Dialect,
+    table: &str,
+    collections: &[String],
+) -> directus_db::Sql {
+    let quoted = dialect.quote_identifier(table);
+    let placeholders = vec!["?"; collections.len()].join(", ");
+    let mut sql = directus_db::Sql::raw(format!(
+        "SELECT * FROM {quoted} WHERE collection IN ({placeholders})"
+    ));
+    sql.binds = collections.iter().cloned().map(Value::String).collect();
+    sql
+}
+
+async fn select_for_collections(
+    db: &Db,
+    table: &str,
+    collections: &[String],
+) -> Result<Vec<RowMap>, DbError> {
+    if collections.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.fetch_rows(&select_for_collections_sql(
+        db.dialect(),
+        table,
+        collections,
+    ))
+    .await
+}
+
+/// [`select_for_collections`] inside a caller-pinned read scope
+/// ([`Db::begin_read_scope`], round-six state-growth fix): one
+/// connection for the whole registry refresh, at most one schema
+/// reparse per create instead of one per slice.
+async fn select_for_collections_in_scope(
+    scope: &mut Transaction<'_>,
+    dialect: Dialect,
+    table: &str,
+    collections: &[String],
+) -> Result<Vec<RowMap>, DbError> {
+    if collections.is_empty() {
+        return Ok(Vec::new());
+    }
+    scope
+        .fetch_rows(&select_for_collections_sql(dialect, table, collections))
+        .await
+}
+
 async fn select_all(db: &Db, table: &str) -> Result<Vec<RowMap>, DbError> {
     // Identifiers quote per dialect: mysql reads double quotes as string
     // literals (knex's mysql2 dialect emits backticks), so the fork's
@@ -81,12 +132,8 @@ async fn select_all(db: &Db, table: &str) -> Result<Vec<RowMap>, DbError> {
         .await
 }
 
-/// `SELECT * FROM directus_collections`.
-pub async fn read_collections(db: &Db) -> Result<Vec<CollectionRow>, DbError> {
-    let rows = select_all(db, "directus_collections").await?;
-
-    Ok(rows
-        .into_iter()
+fn collection_rows(rows: Vec<RowMap>) -> Vec<CollectionRow> {
+    rows.into_iter()
         .map(|row| CollectionRow {
             collection: string(&row, "collection"),
             singleton: bool_value(row.get("singleton")),
@@ -96,15 +143,28 @@ pub async fn read_collections(db: &Db) -> Result<Vec<CollectionRow>, DbError> {
             status: optional_string(&row, "status"),
             raw: row,
         })
-        .collect::<Vec<CollectionRow>>())
+        .collect::<Vec<CollectionRow>>()
 }
 
-/// `SELECT * FROM directus_fields` (fork filters `no-data` specials before use).
-pub async fn read_fields(db: &Db) -> Result<Vec<FieldRow>, DbError> {
-    let rows = select_all(db, "directus_fields").await?;
+/// `SELECT * FROM directus_collections`.
+pub async fn read_collections(db: &Db) -> Result<Vec<CollectionRow>, DbError> {
+    Ok(collection_rows(
+        select_all(db, "directus_collections").await?,
+    ))
+}
 
-    Ok(rows
-        .into_iter()
+/// Scoped [`read_collections`] for the named collections.
+pub async fn read_collections_for(
+    db: &Db,
+    collections: &[String],
+) -> Result<Vec<CollectionRow>, DbError> {
+    Ok(collection_rows(
+        select_for_collections(db, "directus_collections", collections).await?,
+    ))
+}
+
+fn field_rows(rows: Vec<RowMap>) -> Vec<FieldRow> {
+    rows.into_iter()
         .map(|row| {
             let special_raw = row.get("special").and_then(Value::as_str).unwrap_or("");
             let special: Vec<String> = if special_raw.is_empty() {
@@ -121,7 +181,44 @@ pub async fn read_fields(db: &Db) -> Result<Vec<FieldRow>, DbError> {
             }
         })
         .filter(|row| !row.special.iter().any(|marker| marker == "no-data"))
-        .collect::<Vec<FieldRow>>())
+        .collect::<Vec<FieldRow>>()
+}
+
+/// `SELECT * FROM directus_fields` (fork filters `no-data` specials before use).
+pub async fn read_fields(db: &Db) -> Result<Vec<FieldRow>, DbError> {
+    Ok(field_rows(select_all(db, "directus_fields").await?))
+}
+
+/// Scoped [`read_fields`] for the named collections.
+pub async fn read_fields_for(db: &Db, collections: &[String]) -> Result<Vec<FieldRow>, DbError> {
+    Ok(field_rows(
+        select_for_collections(db, "directus_fields", collections).await?,
+    ))
+}
+
+/// Scoped [`read_collections`] inside a caller-pinned read scope
+/// (round-six state-growth fix; see `select_for_collections_in_scope`).
+pub async fn read_collections_for_in_scope(
+    scope: &mut Transaction<'_>,
+    dialect: Dialect,
+    collections: &[String],
+) -> Result<Vec<CollectionRow>, DbError> {
+    Ok(collection_rows(
+        select_for_collections_in_scope(scope, dialect, "directus_collections", collections)
+            .await?,
+    ))
+}
+
+/// Scoped [`read_fields`] inside a caller-pinned read scope
+/// (round-six state-growth fix; see `select_for_collections_in_scope`).
+pub async fn read_fields_for_in_scope(
+    scope: &mut Transaction<'_>,
+    dialect: Dialect,
+    collections: &[String],
+) -> Result<Vec<FieldRow>, DbError> {
+    Ok(field_rows(
+        select_for_collections_in_scope(scope, dialect, "directus_fields", collections).await?,
+    ))
 }
 
 /// `SELECT * FROM directus_relations`.
@@ -153,11 +250,12 @@ pub fn bool_value(value: Option<&Value>) -> bool {
 }
 
 fn to_boolean_str(value: &str) -> bool {
-    match value {
-        "true" | "1" => true,
-        "false" | "0" => false,
-        _ => false,
-    }
+    // Case-insensitive/trimmed (fail-open hunt 2026-12-26):
+    // "TRUE" must not read false for singleton/searchable.
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "on"
+    )
 }
 
 /// `getDefaultValue` port (`api/src/utils/get-default-value.ts`) for the

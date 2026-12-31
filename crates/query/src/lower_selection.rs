@@ -657,10 +657,13 @@ mod tests {
 
         RegistrySchema {
             collections: BTreeMap::from([
-                ("blog_posts".to_owned(), collection.clone()),
+                (
+                    "blog_posts".to_owned(),
+                    std::sync::Arc::new(collection.clone()),
+                ),
                 (
                     "authors".to_owned(),
-                    RegistryCollection {
+                    std::sync::Arc::new(RegistryCollection {
                         collection: "authors".into(),
                         primary: "id".into(),
                         singleton: false,
@@ -670,7 +673,7 @@ mod tests {
                         status: "active".into(),
                         fields: authors_fields,
                         field_order: vec!["id".into(), "name".into(), "country".into()],
-                    },
+                    }),
                 ),
             ]),
             relations: vec![directus_schema::RegistryRelation {
@@ -787,31 +790,35 @@ mod tests {
             meta: Map::new(),
         });
         // give the o2m alias a field slot
-        schema
-            .collections
-            .get_mut("blog_posts")
-            .expect("blog_posts exists in the fixture registry")
-            .fields
-            .insert(
-                "comments".to_owned(),
-                RegistryField {
-                    field: "comments".into(),
-                    r#type: "alias".into(),
-                    db_type: None,
-                    default_value: Value::Null,
-                    nullable: true,
-                    generated: false,
-                    special: vec!["o2m".into()],
-                    alias: true,
-                    searchable: false,
-                },
-            );
-        schema
-            .collections
-            .get_mut("blog_posts")
-            .expect("blog_posts exists in the fixture registry")
-            .field_order
-            .push("comments".into());
+        std::sync::Arc::make_mut(
+            schema
+                .collections
+                .get_mut("blog_posts")
+                .expect("blog_posts exists in the fixture registry"),
+        )
+        .fields
+        .insert(
+            "comments".to_owned(),
+            RegistryField {
+                field: "comments".into(),
+                r#type: "alias".into(),
+                db_type: None,
+                default_value: Value::Null,
+                nullable: true,
+                generated: false,
+                special: vec!["o2m".into()],
+                alias: true,
+                searchable: false,
+            },
+        );
+        std::sync::Arc::make_mut(
+            schema
+                .collections
+                .get_mut("blog_posts")
+                .expect("blog_posts exists in the fixture registry"),
+        )
+        .field_order
+        .push("comments".into());
 
         let query = ItemsQuery {
             fields: Some(vec!["comments.id".into()]),
