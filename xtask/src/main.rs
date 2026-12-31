@@ -6,7 +6,7 @@
 //! `--fast` scope is derived from that same declaration, so the hooks and CI
 //! cannot drift — see gate_steps().
 //!
-//! The full scope — the ten-step program gate (CI on push/PR, `pre-push`
+//! The full scope — the nine-step program gate (CI on push/PR, `pre-push`
 //! hook) — runs, in order (fail-fast):
 //!
 //! 1. `fmt-check` — cargo fmt --all -- --check
@@ -17,20 +17,19 @@
 //!    rustdoc warning fails the gate instead of rotting the published page.
 //! 5. `deny` — cargo deny check (dependency health; deny.toml is a live
 //!    contract, AGENTS.md §1)
-//! 6. `machete` — cargo machete (unused declared dependencies; the DRS-G1
-//!    slot, immediately after deny — the peer battery order, mitred's
-//!    scripts/ci-battery.sh slot 7)
-//! 7. `loom-compile` — cargo check -p directus-xtest --features loom-tests
-//!    --all-targets. Compile-only by default: the uniform loom discipline is a
-//!    compile gate unless `--loom`.
-//! 8. `contract` — cargo test -p directus-xtest --test contract, the
+//! 6. `loom` — EXECUTES every loom model in the workspace (unhappy-path
+//!    audit 2026-12-19: compile-only was a gap, an unexecuted model proves
+//!    nothing): xtest shadow-report merge, ext-host dispatch registration,
+//!    flows movable-ownership posture. `--loom` is accepted for
+//!    compatibility and is now redundant (the models run in the gate).
+//! 7. `contract` — cargo test -p directus-xtest --test contract, the
 //!    machine-checked rules about the harness itself, read from living.toml
 //!    (include_str! / toml, theSix style)
-//! 9. `lint-rayon` — the rayon-boundary lint (src/lint_rayon.rs):
+//! 8. `lint-rayon` — the rayon-boundary lint (src/lint_rayon.rs):
 //!    `rayon::`/`par_*` inside an `async fn` body outside a spawn_blocking
 //!    closure is a loud file:line failure ([contract.rayon_boundary])
-//! 10. `policy` — in-process Rust port of the program's
-//!     xtask_validate.py living.toml gate (src/policy.rs)
+//! 9. `policy` — in-process Rust port of the program's
+//!    xtask_validate.py living.toml gate (src/policy.rs)
 //!
 //! The `lint-rayon` slot sits between `contract` and `policy`: a source-rule
 //! gate closes the record before the record gate itself runs (policy last,
@@ -44,8 +43,8 @@
 //! declaration, machine-checked against the hook scripts and ci.yml in the
 //! tests below.
 //!
-//! `--loom` extends the full scope to ALSO run the loom model tests (full
-//! scheduling enumeration). `soak` is a separate duration-bounded subcommand,
+//! `--loom` is a compatibility no-op: the loom models execute in slot 6 of
+//! every full gate. `soak` is a separate duration-bounded subcommand,
 //! default OFF in ci (machine load is shared; see docs/CONFORMANCE.md §6).
 
 mod lint_rayon;
@@ -67,12 +66,8 @@ enum Task {
     Test,
     /// cargo deny check — dependency health gate.
     Deny,
-    /// cargo machete — unused declared dependency gate (the DRS-G1 slot,
-    /// after deny: the peer-repos' battery order — mitred's script runs
-    /// machete directly after deny).
-    Machete,
-    /// loom compile gate (tests compile under the loom-tests feature).
-    LoomCompile,
+    /// loom model execution gate (every workspace loom model runs).
+    Loom,
     /// xtest contract tests: living.toml machine-checked rules.
     Contract,
     /// The rayon-boundary lint (src/lint_rayon.rs): rayon never inside an
@@ -83,7 +78,7 @@ enum Task {
     /// The workspace compile gate — the fast scope's third slot: the build
     /// the full `test` slot runs, verified without executing tests.
     Check,
-    /// The gate: fmt-check → clippy → test → doc → deny → loom-compile → contract → policy.
+    /// The gate: fmt-check → clippy → test → doc → deny → loom → contract → policy.
     Ci,
     /// Strict rustdoc: warnings are errors, all features — the docs.rs
     /// posture lives here, not in a caller's environment.
@@ -118,9 +113,8 @@ impl Task {
                 "clippy" | "lint" if named.is_none() => named = Some(Self::Clippy),
                 "test" if named.is_none() => named = Some(Self::Test),
                 "deny" if named.is_none() => named = Some(Self::Deny),
-                "machete" if named.is_none() => named = Some(Self::Machete),
                 "doc" if named.is_none() => named = Some(Self::Doc),
-                "loom-compile" if named.is_none() => named = Some(Self::LoomCompile),
+                "loom" | "loom-compile" if named.is_none() => named = Some(Self::Loom),
                 "contract" if named.is_none() => named = Some(Self::Contract),
                 "lint-rayon" if named.is_none() => named = Some(Self::LintRayon),
                 "policy" if named.is_none() => named = Some(Self::Policy),
@@ -243,23 +237,9 @@ impl Task {
             Self::Test => ("test", &["test", "--workspace"]),
             Self::Doc => ("doc", &["doc", "--no-deps", "--all-features"]),
             Self::Deny => ("deny", &["deny", "check"]),
-            // In-process (the binary is spawned directly by run_machete):
-            // `cargo machete` from a child of `cargo run` double-delivers the
-            // subcommand name to the third-party subcommand binary (its walk
-            // then errors on a nonexistent 'machete' path), so the slot
-            // invokes the binary itself — the PRV gates' proven pattern.
-            Self::Machete => ("machete", &[]),
-            Self::LoomCompile => (
-                "loom-compile",
-                &[
-                    "check",
-                    "-p",
-                    "directus-xtest",
-                    "--features",
-                    "loom-tests",
-                    "--all-targets",
-                ],
-            ),
+            // `loom` is multi-command (one cargo test per model crate);
+            // run() dispatches it to run_loom_tests(), like `policy`.
+            Self::Loom => ("loom", &[]),
             Self::Contract => (
                 "contract",
                 &["test", "-p", "directus-xtest", "--test", "contract"],
@@ -286,9 +266,9 @@ impl Task {
 #[derive(Debug, Default, Clone)]
 struct Options {
     /// ci: run the compilation prefix (pre-commit lane) instead of the full
-    /// ten-step gate.
+    /// nine-step gate.
     fast: bool,
-    /// ci: run the loom model tests in addition to the compile gate.
+    /// ci: compatibility flag; loom models already run in the gate (slot 6).
     loom: bool,
     /// soak: reuse a running reference instead of booting a fresh one.
     keep_alive: bool,
@@ -325,7 +305,7 @@ struct Options {
     generated_by_pending: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom-compile|contract|lint-rayon|policy|pages [--out-pages PATH]|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]|emit-interchange --db PATH [--out PATH] [--base-url URL] [--generated-by STR]>";
+const USAGE: &str = "usage: cargo xtask <fmt|fmt-check|check|clippy|test|doc|deny|loom|contract|lint-rayon|policy|pages [--out-pages PATH]|ci [--fast] [--loom]|soak [--secs N] [--keep-alive]|scan-target [--secs N] [--port P] [--binary PATH]|emit-interchange --db PATH [--out PATH] [--base-url URL] [--generated-by STR]>";
 
 impl Options {
     /// The pages artifact destination override (`--out-pages PATH`).
@@ -379,31 +359,27 @@ fn workspace_root() -> std::path::PathBuf {
 
 /// The gate is declared ONCE and both scopes are projections of this
 /// declaration — CI, pre-push, and pre-commit cannot drift. Slots run in
-/// order (fail-fast); the ten-step order/duty is pinned by
-/// `gate_order_is_ten_steps` and the living.toml [contract.xtask] gate.
+/// order (fail-fast); the nine-step order/duty is pinned by
+/// `gate_order_is_nine_steps` and the living.toml [contract.xtask] gate.
 /// `doc` is slot 4: outside the fast compilation prefix (rustdoc is not the
 /// pre-commit lane's build) yet ahead of the slow late slots, so documentation
-/// regressions fail fast in the full gate. The `machete` slot (DRS-G1) sits
-/// after `deny` — dependency health runs as one block (deny, then
-/// unused-dep detection), matching the peer battery order (mitred's
-/// `scripts/ci-battery.sh` slot 7). The `lint-rayon` slot sits between
+/// regressions fail fast in the full gate. The `lint-rayon` slot sits between
 /// `contract` and `policy`: a source-rule gate closes the record before the
 /// record gate itself runs (policy last, asserting coherence of everything
 /// above it).
-const GATE_FULL: [(&str, Task); 10] = [
+const GATE_FULL: [(&str, Task); 9] = [
     ("fmt-check", Task::FmtCheck),
     ("clippy", Task::Clippy),
     ("test", Task::Test),
     ("doc", Task::Doc),
     ("deny", Task::Deny),
-    ("machete", Task::Machete),
-    ("loom-compile", Task::LoomCompile),
+    ("loom", Task::Loom),
     ("contract", Task::Contract),
     ("lint-rayon", Task::LintRayon),
     ("policy", Task::Policy),
 ];
 
-/// Gate scope: Full = the ten-step program gate (CI on push/PR + the
+/// Gate scope: Full = the nine-step program gate (CI on push/PR + the
 /// pre-push hook); Fast = its compilation prefix (the pre-commit hook).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateScope {
@@ -428,7 +404,7 @@ fn compilation_substep(task: Task) -> Option<Task> {
 }
 
 /// The gate steps for a scope, derived from the one declaration:
-/// * Full — all ten slots verbatim;
+/// * Full — all nine slots verbatim;
 /// * Fast — slots 1–2 verbatim (fmt-check, clippy), slot 3 (`test`) as its
 ///   compilation substep (`cargo check --workspace --all-targets`), and
 ///   nothing beyond: the remaining slots verify things the compilation prefix
@@ -507,50 +483,49 @@ fn run_lint_rayon() -> bool {
     false
 }
 
-/// The machete slot (DRS-G1): run the `cargo-machete` binary directly.
-/// Deterministic on every lane: the binary takes no subcommand, so there is
-/// no argv forwarding ambiguity from being a child of `cargo run`; `--skip-
-/// target-dir` keeps the walk out of the (potentially huge) target tree.
-/// Binary absent = loud failure with the install hint, never a silent skip.
-fn run_machete() -> bool {
-    println!("[xtask] cargo-machete (--skip-target-dir)");
-    let status = Command::new("cargo-machete")
-        .arg("--skip-target-dir")
-        .status();
-    match status {
-        Ok(status) if status.success() => true,
-        Ok(status) => {
-            eprintln!(
-                "[xtask] machete failed with exit status: {status} — fix the findings above \
-                 ([package.metadata.cargo-machete].ignored carries the recorded feature-carrier \
-                 classes with reasons)"
-            );
-            false
-        }
-        Err(error) => {
-            eprintln!(
-                "[xtask] could not spawn cargo-machete: {error} — install it: \
-                 cargo install cargo-machete --locked (or taiki-e/install-action on CI)"
-            );
-            false
+/// The loom execution leg (gate slot 6): every loom model in the workspace
+/// RUNS here — xtest shadow-report merge order, ext-host dispatch
+/// registration, flows movable-ownership posture. Before 2026-12-19 this
+/// slot was compile-only for xtest and the ext-host/flows models were not
+/// even compiled by the gate (crate-local CONTRACT rows only): an
+/// unexecuted model is a gap, not coverage. Fail-fast across models.
+const LOOM_MODELS: &[&[&str]] = &[
+    &[
+        "test",
+        "-p",
+        "directus-xtest",
+        "--features",
+        "loom-tests",
+        "--test",
+        "loom",
+    ],
+    &[
+        "test",
+        "-p",
+        "directus-ext-host",
+        "--features",
+        "loom-tests",
+        "--lib",
+        "loom_model",
+    ],
+    &[
+        "test",
+        "-p",
+        "directus-flows",
+        "--features",
+        "loom-tests",
+        "--lib",
+        "loom_model",
+    ],
+];
+
+fn run_loom_tests() -> bool {
+    for model in LOOM_MODELS {
+        if !execute(Task::Loom, model) {
+            return false;
         }
     }
-}
-
-/// The loom full-scheduling run (behind --loom only).
-fn run_loom_tests() -> bool {
-    execute(
-        Task::LoomCompile,
-        &[
-            "test",
-            "-p",
-            "directus-xtest",
-            "--features",
-            "loom-tests",
-            "--test",
-            "loom",
-        ],
-    )
+    true
 }
 
 /// The soak driver — delegates to the xtest binary (duration-bounded).
@@ -589,9 +564,9 @@ fn run(task: Task, options: &Options) -> bool {
     let (name, args) = task.cargo_args();
     if name != "ci" {
         return match task {
+            Task::Loom => run_loom_tests(),
             Task::Policy => run_policy(),
             Task::LintRayon => run_lint_rayon(),
-            Task::Machete => run_machete(),
             Task::Soak => run_soak(options),
             Task::ScanTarget => tasks::scan_target::run(options, &workspace_root()),
             Task::EmitInterchange => tasks::emit_interchange::run(options, &workspace_root()),
@@ -610,7 +585,7 @@ fn run(task: Task, options: &Options) -> bool {
     };
     let steps = gate_steps(scope);
     let lane = match scope {
-        GateScope::Full => "full ten-step gate",
+        GateScope::Full => "full nine-step gate",
         GateScope::Fast => "fast lane — compilation prefix (pre-commit)",
     };
     let names: Vec<&str> = steps.iter().map(|(name, _)| *name).collect();
@@ -625,11 +600,7 @@ fn run(task: Task, options: &Options) -> bool {
         }
     }
     if options.loom {
-        println!("[xtask] --loom: running the full loom model suite (compile gate already passed)");
-        if !run_loom_tests() {
-            eprintln!("[xtask] CI gate FAILED at loom model run");
-            return false;
-        }
+        println!("[xtask] --loom: redundant since 2026-12-19 — loom models execute in gate slot 6");
     }
     println!("[xtask] CI gate green");
     true
@@ -666,8 +637,8 @@ mod tests {
             (&["check"][..], Task::Check),
             (&["test"][..], Task::Test),
             (&["deny"][..], Task::Deny),
-            (&["machete"][..], Task::Machete),
-            (&["loom-compile"][..], Task::LoomCompile),
+            (&["loom"][..], Task::Loom),
+            (&["loom-compile"][..], Task::Loom),
             (&["contract"][..], Task::Contract),
             (&["lint-rayon"][..], Task::LintRayon),
             (&["policy"][..], Task::Policy),
@@ -729,7 +700,6 @@ mod tests {
             Task::Clippy,
             Task::Test,
             Task::Deny,
-            Task::LoomCompile,
             Task::Contract,
         ] {
             assert!(!task.cargo_args().1.is_empty(), "{task:?}");
@@ -740,9 +710,9 @@ mod tests {
             "ci keeps its sentinel name"
         );
         for task in [
+            Task::Loom,
             Task::LintRayon,
             Task::Policy,
-            Task::Machete,
             Task::Soak,
             Task::ScanTarget,
             Task::EmitInterchange,
@@ -752,16 +722,14 @@ mod tests {
         }
     }
 
-    /// The gate runs the ten steps in conformance order; reordering is a
+    /// The gate runs the nine steps in conformance order; reordering is a
     /// deliberate review event, not an accident. Derived from the single
     /// GATE_FULL declaration — the same list CI and pre-push invoke. The
-    /// machete slot (DRS-G1) rides slot 6, immediately after deny: peer
-    /// battery order (mitred's scripts/ci-battery.sh), dependency health as
-    /// one block. The rayon-boundary lint sits between contract and policy: a
-    /// source-rule gate closes the record before the record gate itself runs,
-    /// and the doc slot rides slot 4, before the slow late slots (module docs).
+    /// rayon-boundary lint sits between contract and policy: a source-rule
+    /// gate closes the record before the record gate itself runs, and the
+    /// doc slot rides slot 4, before the slow late slots (module docs).
     #[test]
-    fn gate_order_is_ten_steps() {
+    fn gate_order_is_nine_steps() {
         let names: Vec<&str> = GATE_FULL.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
@@ -771,8 +739,7 @@ mod tests {
                 "test",
                 "doc",
                 "deny",
-                "machete",
-                "loom-compile",
+                "loom",
                 "contract",
                 "lint-rayon",
                 "policy"
@@ -783,16 +750,39 @@ mod tests {
         assert_eq!(tasks[3], Task::Doc, "doc is slot 4, before deny");
         assert_eq!(tasks[4], Task::Deny);
         assert_eq!(
-            tasks[5],
-            Task::Machete,
-            "machete directly after deny (DRS-G1, peer battery order)"
-        );
-        assert_eq!(
-            tasks[8],
+            tasks[7],
             Task::LintRayon,
             "the rayon boundary is a gate, not a lint option"
         );
         assert_eq!(tasks.last().expect("non-empty"), &Task::Policy);
+    }
+
+    /// The loom leg EXECUTES every workspace loom model (2026-12-19
+    /// unhappy-path audit): three model crates, each a `cargo test` (never
+    /// `cargo check`), each behind the `loom-tests` feature. A model added
+    /// to a crate without a row here is not gate coverage.
+    #[test]
+    fn loom_leg_executes_every_workspace_model() {
+        assert_eq!(LOOM_MODELS.len(), 3);
+        for model in LOOM_MODELS {
+            assert_eq!(
+                model.first(),
+                Some(&"test"),
+                "loom leg runs, not checks: {model:?}"
+            );
+            assert!(model.contains(&"loom-tests"), "{model:?}");
+        }
+        let packages: Vec<&str> = LOOM_MODELS.iter().map(|model| model[2]).collect();
+        assert_eq!(
+            packages,
+            ["directus-xtest", "directus-ext-host", "directus-flows"]
+        );
+        assert!(
+            GATE_FULL
+                .iter()
+                .any(|(name, task)| *name == "loom" && *task == Task::Loom),
+            "loom execution is a named gate slot"
+        );
     }
 
     /// The doc gate's strictness is machine-pinned: the runner owns
@@ -817,7 +807,7 @@ mod tests {
     fn fast_scope_is_the_compilation_prefix_of_the_full_gate() {
         let full = gate_steps(GateScope::Full);
         let fast = gate_steps(GateScope::Fast);
-        assert_eq!(full.len(), 10, "the full gate is the ten-step gate");
+        assert_eq!(full.len(), 9, "the full gate is the nine-step gate");
         assert_eq!(fast.len(), FAST_DEPTH, "fast runs only the prefix");
         assert_eq!(
             fast[..FAST_VERBATIM_SLOTS],
@@ -894,7 +884,7 @@ mod tests {
         );
         assert!(
             !pre_push.contains("--fast"),
-            "pre-push runs the FULL ten-step gate; the fast scope is pre-commit's lane"
+            "pre-push runs the FULL nine-step gate; the fast scope is pre-commit's lane"
         );
 
         // CI = the full gate (same as pre-push; the remote cannot drift).

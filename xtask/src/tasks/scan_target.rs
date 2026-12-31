@@ -12,13 +12,22 @@
 //!   whatever the scanner did in a previous run, and no shared instance is
 //!   touched. The seed statements are mirrored from the selftest and pinned
 //!   to it by a test (`tests::seed_statements_mirror_the_selftest_fixture`).
-//! * The admin credential is minted the same way the selftest mints it: a
-//!   fork-shaped HS256 session JWT signed with the fixture SECRET (a
-//!   committed test constant — NOT a credential) against a seeded
-//!   `directus_sessions` row. There is no login route yet (M4 seam —
-//!   crates/api/src/state.rs), so the known-fixture-token path is the honest
-//!   auth path for the scanners; it is minted per boot (deterministic bytes)
-//!   and published in the state file, not hardcoded in any workflow.
+//! * Authenticated scanning rides a REAL login (2026-12-18, replacing the
+//!   known-fixture-token crutch that predated the M4 login route): the seed
+//!   extends the fixture identity with the login-path columns/tables, the
+//!   scan persona's password is generated per boot and stored only as an
+//!   argon2 hash (`directus_auth::hash_password`), the api child boots with
+//!   a per-boot random `SECRET` (never the committed fixture constant), and
+//!   after `/server/ping` answers this task `POST /auth/login`s over
+//!   loopback and asserts an authenticated probe before publishing the
+//!   access token in the state file. Login or probe failure fails the boot
+//!   closed — scanners never run against a silently-unauthenticated target.
+//!   The persona is the seeded ADMIN because the scan surface is the admin
+//!   surface (fixture registry `auth=admin` rows); that is stated, not
+//!   implied. `ACCESS_TOKEN_TTL` is set scan-boot-only to cover the hold
+//!   window plus margin (static-header scanner tools cannot rotate
+//!   mid-stage; the trade-off is recorded in docs/SECURITY_SCANNING.md §3)
+//!   and the refresh token is published for rotation/logout at teardown.
 //! * The child api process is owned for the task's lifetime; cleanup on exit
 //!   is kill-on-drop plus tmpdir removal on ALL paths (boot failure, ping
 //!   timeout, bounded hold expiry, unexpected child death).
@@ -30,8 +39,10 @@
 //!
 //! The hold is BOUNDED by `--secs` (default [`DEFAULT_HOLD_SECS`]; 0 = hold
 //! until the api exits on its own) so the server can never outlive the scan
-//! it was booted for. Deterministic: same fixture seed ⇒ same bytes, same
-//! token, same endpoint manifest, every boot.
+//! it was booted for. The endpoint manifest is deterministic per fixture
+//! registry; the token is NOT byte-identical per boot any more (real login
+//! over per-boot credentials — the old determinism claim died with the
+//! fixture-token path).
 
 use crate::{Options, cargo_command};
 use std::io::{Read, Write};
@@ -48,18 +59,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// shared program instances — see living.toml handover notes).
 pub const DEFAULT_PORT: u16 = 8057;
 
-/// The fixture SECRET — a committed test constant (shadow_selftest.rs), not a
-/// credential. It signs the deterministic scan-session JWT.
-pub const FIXTURE_SECRET: &str = "super-secret-test-key-0123456789abc";
-
 const FIXTURE_USER_ID: &str = "user-admin";
+/// Mirror-pin only (the role rides SEED_ROWS as a literal).
+#[cfg(test)]
 const FIXTURE_ROLE_ID: &str = "role-admin";
-/// Far-future unix ms for the seeded session row / JWT exp (selftest value).
-const FAR_FUTURE_SESSION_MS: i64 = 4102444800000;
-const FAR_FUTURE_JWT_EXP_S: i64 = 4102444800;
 
-/// The seeded admin session id this boot mints the token for.
-pub const SCAN_SESSION_ID: &str = "scan-target-session-1";
+/// The scan persona's login email. The password is generated per boot
+/// (see [`ScanTargetConfig::scan_password`]) and never published: only its
+/// argon2 hash reaches the throwaway DB, and only the login-issued tokens
+/// reach the state file.
+pub const SCAN_EMAIL: &str = "scan-admin@example.com";
+
+/// Extra access-token lifetime beyond the hold window (seconds), so a scan
+/// stage that starts inside the window never rides an expired token.
+const TOKEN_TTL_MARGIN_SECS: u64 = 900;
+
+/// Per-boot random hex from `/dev/urandom` (the entropy posture
+/// `directus_auth::hash_password`/`nanoid64` already use — no RNG crate in
+/// the pinned surface). Fails loud: there is no deterministic fallback for
+/// credential material, by design.
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    let mut urandom =
+        std::fs::File::open("/dev/urandom").expect("[scan-target] entropy /dev/urandom opens");
+    urandom
+        .read_exact(&mut buf)
+        .expect("[scan-target] random credential bytes");
+    buf.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 /// Default hold (seconds) — generous; CI scans set their own budget.
 pub const DEFAULT_HOLD_SECS: u64 = 1800;
@@ -107,6 +134,27 @@ const SEED_ROWS: &[&str] = &[
     "INSERT INTO blog_posts_tags (post, tag) VALUES (1, 1), (1, 2), (2, 1), (2, 3)",
 ];
 
+/// The login-path extension of the fixture seed (2026-12-18): the columns
+/// and tables `POST /auth/login` reads/writes that the read-slice fixture
+/// lacks (shape per `crates/api/tests/auth_login.rs` SEED — email/password/
+/// provider/tfa_secret/last_access on the user, `directus_settings` for the
+/// login limiter, `directus_activity` for login/logout writes,
+/// `directus_shares` for the refresh join). Applied AFTER the mirrored
+/// SEED/SEED_ROWS so the selftest mirror pin above stays byte-exact; the
+/// persona row itself is completed by a bound UPDATE in `seed` (the
+/// password hash is per-boot material, never a committed literal).
+const AUTH_SEED: &[&str] = &[
+    "ALTER TABLE directus_users ADD COLUMN email VARCHAR(128)",
+    "ALTER TABLE directus_users ADD COLUMN password VARCHAR(255)",
+    "ALTER TABLE directus_users ADD COLUMN provider VARCHAR(128) DEFAULT 'default'",
+    "ALTER TABLE directus_users ADD COLUMN tfa_secret VARCHAR(255)",
+    "ALTER TABLE directus_users ADD COLUMN last_access INTEGER",
+    "CREATE TABLE directus_shares (id VARCHAR(36) PRIMARY KEY, date_start INTEGER, date_end INTEGER)",
+    "CREATE TABLE directus_settings (id INTEGER PRIMARY KEY AUTOINCREMENT, project_name VARCHAR(100) DEFAULT 'Directus', auth_login_attempts INTEGER DEFAULT 25)",
+    "INSERT INTO directus_settings (auth_login_attempts) VALUES (25)",
+    "CREATE TABLE directus_activity (id INTEGER PRIMARY KEY AUTOINCREMENT, action VARCHAR(45) NOT NULL, user VARCHAR(36), timestamp INTEGER, ip VARCHAR(50), user_agent TEXT, collection VARCHAR(64), item VARCHAR(255), origin VARCHAR(255))",
+];
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Deterministic configuration
 // ─────────────────────────────────────────────────────────────────────────────
@@ -129,6 +177,13 @@ pub struct ScanTargetConfig {
     /// True when `api_program` is the cargo build output (build before spawn).
     pub needs_build: bool,
     pub tmpdir: PathBuf,
+    /// Per-boot random `SECRET` for the api child (never the committed
+    /// fixture constant; never published — the state file carries only the
+    /// login-issued tokens).
+    pub secret: String,
+    /// Per-boot random scan-persona password (hash seeded, plaintext used
+    /// once for the loopback login, never published).
+    pub scan_password: String,
 }
 
 impl ScanTargetConfig {
@@ -178,6 +233,8 @@ pub fn config_from(options: &Options, root: &Path) -> ScanTargetConfig {
         ),
     };
     ScanTargetConfig {
+        secret: random_hex(32),
+        scan_password: random_hex(24),
         port: options.scan_port.unwrap_or(DEFAULT_PORT),
         // `--secs N` sets the maximum scan window; the window ends early the
         // moment the api exits. There is no unbounded mode by design — a scan
@@ -208,7 +265,15 @@ pub fn api_child_env(config: &ScanTargetConfig) -> Vec<(String, String)> {
     vec![
         ("HOST".to_owned(), "127.0.0.1".to_owned()),
         ("PORT".to_owned(), config.port.to_string()),
-        ("SECRET".to_owned(), FIXTURE_SECRET.to_owned()),
+        ("SECRET".to_owned(), config.secret.clone()),
+        // Scan-boot-only TTL covering the whole hold window + margin:
+        // static-header tools (ZAP/nuclei/sqlmap) cannot rotate mid-stage,
+        // and silently scanning unauthenticated after expiry is the failure
+        // this prevents. Recorded trade-off: docs/SECURITY_SCANNING.md §3.
+        (
+            "ACCESS_TOKEN_TTL".to_owned(),
+            ((config.hold_secs + TOKEN_TTL_MARGIN_SECS) * 1000).to_string(),
+        ),
         ("DB_CLIENT".to_owned(), "sqlite".to_owned()),
         (
             "DB_FILENAME".to_owned(),
@@ -293,13 +358,10 @@ pub fn run(options: &Options, root: &Path) -> bool {
     // Seed FIRST (before the api child exists): the DB file must exist and
     // carry the Directus tables before `Db::connect(..., mode=rw)` inside the
     // api will succeed (from_env → Db::connect on a `?mode=rw` sqlite file).
-    let token = match seed_and_mint(&config) {
-        Ok(token) => token,
-        Err(error) => {
-            eprintln!("[scan-target] seed failed: {error}");
-            return false;
-        }
-    };
+    if let Err(error) = seed(&config) {
+        eprintln!("[scan-target] seed failed: {error}");
+        return false;
+    }
 
     write_endpoints_manifest(root);
 
@@ -356,14 +418,14 @@ pub fn run(options: &Options, root: &Path) -> bool {
         .expect("[scan-target] api log fd duplication failed");
 
     println!("[scan-target] spawning api: {program} {}", args.join(" "));
-    // STATE VISIBILITY RACE CLOSURE: the state file is written BEFORE the child
-    // can possibly bind the port. The first runner-vs-local failure taught this
-    // the hard way — write_state_file after the boot-ping (the 0.6-era order)
-    // let an external /server/ping succeed while the state file was not yet
-    // visible, and the CI asserts raced it nondeterministically. Post-seed, all
-    // state fields (url/token/db/log/program) are final. (tetanus R7: expect
-    // with named invariant — the write itself panics loudly on failure).
-    write_state_file(root, &config, token, &program, &args);
+    // STATE VISIBILITY: the state file is written BEFORE the child can
+    // possibly bind the port, with `token: null` / `auth_mode:
+    // "login-pending"` — the real token does not exist until the loopback
+    // login below, so consumers must poll for a non-null token (the
+    // workflows and run-scans.sh do; a reader that races ahead sees the
+    // pending marker, never a stale fixture token). The file is rewritten
+    // with the login-issued tokens before the scan window opens.
+    write_state_file(root, &config, None, &program, &args);
     let child = Command::new(&program)
         .args(&args)
         .envs(api_child_env(&config))
@@ -384,6 +446,24 @@ pub fn run(options: &Options, root: &Path) -> bool {
         return false;
     }
 
+    // REAL LOGIN, fail-closed: no token, no scan window. The authenticated
+    // probe inside `login_and_probe` proves the issued token actually
+    // authorizes the seeded surface before anything is published.
+    let session = match login_and_probe(&config) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!(
+                "[scan-target] FAIL: loopback login/probe failed ({error}) — refusing to open \
+                 a scan window on an unauthenticated target; log tail:\n{}",
+                log_tail(&config, 40)
+            );
+            drop(child);
+            drop(tmp);
+            return false;
+        }
+    };
+    write_state_file(root, &config, Some(&session), &program, &args);
+
     // The scan window: hold until the bound expires or the api exits. A child
     // that dies DURING the window is a loud failure, never a clean exit —
     // the scanners would scan a target that no longer serves.
@@ -401,14 +481,29 @@ pub fn run(options: &Options, root: &Path) -> bool {
         return false;
     }
 
+    // Teardown logout (best-effort, loud): kills the refresh token/session
+    // row before the child dies; the access JWT then dies at its exp and
+    // the throwaway DB is removed with the tmpdir regardless.
+    match logout(&config, &session.refresh_token) {
+        Ok(()) => println!("[scan-target] scan session logged out (refresh token invalidated)"),
+        Err(error) => {
+            eprintln!(
+                "[scan-target] WARN: teardown logout failed ({error}); throwaway DB removal still applies"
+            )
+        }
+    }
     println!("[scan-target] scan window over — cleaning up");
     drop(child);
     drop(tmp);
     true
 }
 
-/// Seed the throwaway sqlite via the fixture APIs and mint the admin JWT.
-fn seed_and_mint(config: &ScanTargetConfig) -> Result<String, String> {
+/// Seed the throwaway sqlite via the fixture APIs: the mirrored read-slice
+/// fixture, then the login-path extension, then the scan persona's
+/// credential row (bound UPDATE — the per-boot argon2 hash never appears as
+/// a SQL literal). No session row is seeded and no JWT is minted here: the
+/// session is created by the real login after boot.
+fn seed(config: &ScanTargetConfig) -> Result<(), String> {
     // `?mode=rw` refuses to create files — create the empty sqlite file first
     // (the same reason the selftest's `sqlite::memory:` works while a file
     // backend needs an existing path).
@@ -418,6 +513,9 @@ fn seed_and_mint(config: &ScanTargetConfig) -> Result<String, String> {
             config.db_path().display()
         )
     })?;
+
+    let password_hash = directus_auth::hash_password(&config.scan_password)
+        .map_err(|error| format!("hash scan persona password: {error}"))?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -437,33 +535,158 @@ fn seed_and_mint(config: &ScanTargetConfig) -> Result<String, String> {
         let statements: Vec<directus_db::Sql> = SEED
             .iter()
             .chain(SEED_ROWS.iter())
+            .chain(AUTH_SEED.iter())
             .map(|statement| directus_db::Sql::raw(*statement))
             .collect();
         db.execute_in_transaction(&statements)
             .await
             .map_err(|error| format!("seed transaction: {error}"))?;
 
-        let session_row =
-            format!("INSERT INTO directus_sessions (token, user, expires) VALUES ('{SCAN_SESSION_ID}', '{FIXTURE_USER_ID}', {FAR_FUTURE_SESSION_MS})");
-        db.execute_in_transaction(&[directus_db::Sql::raw(&session_row)])
+        // Complete the persona row for the local login driver:
+        // status='active' + role/policy/access already ride SEED_ROWS.
+        let mut update = directus_db::Sql::raw("UPDATE directus_users SET email = ");
+        update.push_bind(serde_json::json!(SCAN_EMAIL));
+        update.push_raw(", password = ");
+        update.push_bind(serde_json::json!(password_hash));
+        update.push_raw(", provider = 'default', tfa_secret = NULL WHERE id = ");
+        update.push_bind(serde_json::json!(FIXTURE_USER_ID));
+        db.execute_in_transaction(&[update])
             .await
-            .map_err(|error| format!("session row: {error}"))?;
+            .map_err(|error| format!("scan persona credential row: {error}"))?;
 
-        // Fork-shaped JWT — identical minting path to the selftest fixture
-        // (crates/auth::sign_access_jwt). Key order matters for wire parity,
-        // so build the map in the same order the selftest does.
-        let mut claims = serde_json::Map::new();
-        claims.insert("id".to_owned(), serde_json::json!(FIXTURE_USER_ID));
-        claims.insert("role".to_owned(), serde_json::json!(FIXTURE_ROLE_ID));
-        claims.insert("app_access".to_owned(), serde_json::json!(true));
-        claims.insert("admin_access".to_owned(), serde_json::json!(true));
-        claims.insert("iss".to_owned(), serde_json::json!("directus"));
-        claims.insert("session".to_owned(), serde_json::json!(SCAN_SESSION_ID));
-        claims.insert("exp".to_owned(), serde_json::json!(FAR_FUTURE_JWT_EXP_S));
-        let token = directus_auth::jwt::sign_access_jwt(&claims, FIXTURE_SECRET);
-
-        Ok(token)
+        Ok(())
     })
+}
+
+/// The login-issued session published to scanners (state file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanSession {
+    pub access_token: String,
+    pub refresh_token: String,
+    /// `data.expires` from the login payload — the access-token TTL in ms.
+    pub expires_ms: i64,
+}
+
+/// Parse a `POST /auth/login` response body into the session. Pure (unit
+/// tested): anything but the fork payload shape
+/// `{data:{expires,refresh_token,access_token}}` with non-empty tokens is
+/// an error naming what was missing — never a partial session.
+pub fn parse_login_response(status: u16, body: &str) -> Result<ScanSession, String> {
+    if status != 200 {
+        return Err(format!("login answered {status}: {body}"));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("login body is not JSON: {error}"))?;
+    let data = value
+        .get("data")
+        .ok_or_else(|| format!("login body has no data object: {body}"))?;
+    let field = |name: &str| -> Result<String, String> {
+        data.get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("login data.{name} missing/empty: {body}"))
+    };
+    Ok(ScanSession {
+        access_token: field("access_token")?,
+        refresh_token: field("refresh_token")?,
+        expires_ms: data
+            .get("expires")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| format!("login data.expires missing/not an integer: {body}"))?,
+    })
+}
+
+/// Minimal raw HTTP/1.1 over loopback (no new dependency): returns
+/// (status, body). `Connection: close` so the read terminates.
+fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    json_body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|error| format!("connect {addr}: {error}"))?;
+    // Generous: argon2 verify + the fork login stall on a loaded CI runner
+    // can take seconds; a tight timeout here would fail healthy boots.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .map_err(|error| format!("read timeout: {error}"))?;
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(token) = bearer {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(body) = json_body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
+    if let Some(body) = json_body {
+        request.push_str(body);
+    }
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("write {method} {path}: {error}"))?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|error| format!("read {method} {path}: {error}"))?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response to {method} {path}: {text:?}"))?;
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| format!("no status in response to {method} {path}: {head:?}"))?;
+    Ok((status, body.to_owned()))
+}
+
+/// Real loopback login + authenticated probe. Both must succeed; the probe
+/// (`GET /items/authors` with the issued token) is the guard against
+/// publishing a token that does not authorize the seeded surface.
+fn login_and_probe(config: &ScanTargetConfig) -> Result<ScanSession, String> {
+    let payload = serde_json::json!({
+        "email": SCAN_EMAIL,
+        "password": config.scan_password,
+        "mode": "json",
+    })
+    .to_string();
+    let (status, body) = http_request(config.addr(), "POST", "/auth/login", None, Some(&payload))?;
+    let session = parse_login_response(status, &body)?;
+    let (probe_status, probe_body) = http_request(
+        config.addr(),
+        "GET",
+        "/items/authors",
+        Some(&session.access_token),
+        None,
+    )?;
+    if probe_status != 200 {
+        return Err(format!(
+            "authenticated probe GET /items/authors answered {probe_status}: {probe_body}"
+        ));
+    }
+    println!(
+        "[scan-target] real login ok ({SCAN_EMAIL}, admin persona) + authenticated probe 200; \
+         access-token TTL {}ms (scan-boot ACCESS_TOKEN_TTL)",
+        session.expires_ms
+    );
+    Ok(session)
+}
+
+/// Teardown `POST /auth/logout` with the refresh token (204 expected).
+fn logout(config: &ScanTargetConfig, refresh_token: &str) -> Result<(), String> {
+    let payload = serde_json::json!({ "refresh_token": refresh_token, "mode": "json" }).to_string();
+    let (status, body) = http_request(config.addr(), "POST", "/auth/logout", None, Some(&payload))?;
+    if status == 204 {
+        Ok(())
+    } else {
+        Err(format!("logout answered {status}: {body}"))
+    }
 }
 
 /// Raw HTTP GET /server/ping over a std TcpStream — no new dependency for the
@@ -546,7 +769,7 @@ pub fn endpoints_path(root: &Path) -> PathBuf {
 fn write_state_file(
     root: &Path,
     config: &ScanTargetConfig,
-    token: String,
+    session: Option<&ScanSession>,
     program: &str,
     args: &[String],
 ) {
@@ -555,7 +778,13 @@ fn write_state_file(
         "url": config.base_url(),
         "addr": format!("127.0.0.1:{}", config.port),
         "port": config.port,
-        "token": token,
+        // null until the real loopback login lands (auth_mode login-pending);
+        // consumers poll for a non-null token — never a fixture token.
+        "token": session.map(|s| s.access_token.as_str()),
+        "refresh_token": session.map(|s| s.refresh_token.as_str()),
+        "token_expires_ms": session.map(|s| s.expires_ms),
+        "auth_mode": if session.is_some() { "login" } else { "login-pending" },
+        "scan_email": SCAN_EMAIL,
         "endpoints_file": endpoints_path(root),
         "db_path": config.db_path(),
         "api_log": config.api_log(),
@@ -563,7 +792,7 @@ fn write_state_file(
         "program": program,
         "program_args": args,
         "started_epoch_ms": unix_millis(SystemTime::now()),
-        "fixture_secret_committed": true,
+        "fixture_secret_committed": false,
     });
     let path = state_path(root);
     let rendered = serde_json::to_string_pretty(&state).expect("state json serializes");
@@ -577,10 +806,15 @@ fn write_state_file(
         "[scan-target] state: {} (url/token/endpoints/paths)",
         path.display()
     );
-    println!(
-        "[scan-target] fixture token minted for session {SCAN_SESSION_ID:?} — known-fixture-token \
-         auth path (no login route yet, M4 seam); NOT a credential holder in any workflow file"
-    );
+    match session {
+        Some(_) => println!(
+            "[scan-target] authenticated via real POST /auth/login as {SCAN_EMAIL} (admin persona, \
+             per-boot credentials); token published in state file only"
+        ),
+        None => println!(
+            "[scan-target] state published login-pending (token null until the loopback login lands)"
+        ),
+    }
 }
 
 /// The seeded fixture surface as a scan-endpoint manifest — read from the
@@ -715,6 +949,8 @@ mod tests {
             api_program: "/tmp/directus-scan-target-8057-boot-0/api".to_owned(),
             needs_build: false,
             tmpdir: PathBuf::from("/tmp/directus-scan-target-8057-boot-0"),
+            secret: "per-boot-test-secret".to_owned(),
+            scan_password: "per-boot-test-password".to_owned(),
         }
     }
 
@@ -726,7 +962,9 @@ mod tests {
             vec![
                 ("HOST".to_owned(), "127.0.0.1".to_owned()),
                 ("PORT".to_owned(), "8057".to_owned()),
-                ("SECRET".to_owned(), FIXTURE_SECRET.to_owned()),
+                ("SECRET".to_owned(), "per-boot-test-secret".to_owned()),
+                // hold 60s + 900s margin, in ms — covers the whole window.
+                ("ACCESS_TOKEN_TTL".to_owned(), "960000".to_owned()),
                 ("DB_CLIENT".to_owned(), "sqlite".to_owned()),
                 (
                     "DB_FILENAME".to_owned(),
@@ -795,13 +1033,8 @@ mod tests {
                  crates/api/tests/shadow_selftest.rs:\n{statement}"
             );
         }
-        assert!(selftest.contains(FIXTURE_SECRET), "fixture SECRET drifted");
         assert!(selftest.contains(FIXTURE_USER_ID), "fixture user drifted");
         assert!(selftest.contains(FIXTURE_ROLE_ID), "fixture role drifted");
-        assert!(
-            selftest.contains(&FAR_FUTURE_SESSION_MS.to_string()),
-            "session expiry value drifted"
-        );
     }
 
     #[test]
@@ -882,5 +1115,75 @@ mod tests {
         let (_, options) = Task::parse(&args(&["scan-target", "--secs", "30"])).expect("parses");
         let config = config_from(&options, Path::new("/repo"));
         assert_eq!(config.hold_secs, 30, "--secs sets the explicit window");
+    }
+
+    #[test]
+    fn login_response_parse_accepts_only_the_fork_payload_shape() {
+        let ok = parse_login_response(
+            200,
+            r#"{"data":{"expires":960000,"refresh_token":"r64","access_token":"a.jwt"}}"#,
+        )
+        .expect("fork payload parses");
+        assert_eq!(ok.access_token, "a.jwt");
+        assert_eq!(ok.refresh_token, "r64");
+        assert_eq!(ok.expires_ms, 960_000);
+        // Fail-closed arms: error status, missing/empty tokens, no expires.
+        assert!(parse_login_response(401, r#"{"errors":[]}"#).is_err());
+        assert!(
+            parse_login_response(200, r#"{"data":{"expires":1,"refresh_token":"r"}}"#).is_err()
+        );
+        assert!(
+            parse_login_response(
+                200,
+                r#"{"data":{"expires":1,"refresh_token":"","access_token":"a"}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_login_response(200, r#"{"data":{"refresh_token":"r","access_token":"a"}}"#)
+                .is_err()
+        );
+        assert!(parse_login_response(200, "not json").is_err());
+    }
+
+    #[test]
+    fn per_boot_credentials_are_random_hex_never_the_fixture_constant() {
+        let a = random_hex(32);
+        let b = random_hex(32);
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b, "per-boot secrets must differ");
+        let config = config_from(&Options::default(), Path::new("/repo"));
+        assert_ne!(config.secret, "super-secret-test-key-0123456789abc");
+        assert_eq!(config.secret.len(), 64);
+        assert_eq!(config.scan_password.len(), 48);
+    }
+
+    #[test]
+    fn auth_seed_carries_the_login_path_and_no_seeded_session() {
+        // The login driver needs these; without any one, login fails closed.
+        for needle in [
+            "email VARCHAR(128)",
+            "password VARCHAR(255)",
+            "provider VARCHAR(128)",
+            "tfa_secret",
+            "directus_settings",
+            "auth_login_attempts",
+            "directus_activity",
+            "directus_shares",
+        ] {
+            assert!(
+                AUTH_SEED.iter().any(|stmt| stmt.contains(needle)),
+                "AUTH_SEED missing {needle}"
+            );
+        }
+        // No seeded session row anywhere in the seed surface: the session
+        // is created by the real login, not planted by the fixture.
+        for stmt in SEED.iter().chain(SEED_ROWS).chain(AUTH_SEED) {
+            assert!(
+                !stmt.contains("INSERT INTO directus_sessions"),
+                "seeded session row is the fixture-token crutch: {stmt}"
+            );
+        }
     }
 }

@@ -180,7 +180,7 @@ impl GateDecision {
         }
 
         if oauth.is_oauth() {
-            if !settings.mcp_oauth_enabled {
+            if !settings.oauth_effective() {
                 return Self::Refuse(oauth_disabled_response());
             }
             if !token_from_header_only {
@@ -234,8 +234,8 @@ mod tests {
             mcp_oauth_enabled: oauth,
             allow_deletes: false,
             prompts_collection: None,
-            system_prompt: None,
-            system_prompt_enabled: true,
+            mcp_oauth_cimd_enabled: true,
+            mcp_oauth_dcr_enabled: false,
             public_url: "https://api.example.com".to_owned(),
         }
     }

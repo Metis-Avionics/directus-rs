@@ -84,9 +84,7 @@ fn contract_gate_messages_match_the_fork() {
     );
     assert_eq!(
         contract["gates"]["system_prompt"]["rule"].as_str(),
-        Some(
-            "systemPromptEnabled === false → the system-prompt tool does not exist in the toolset"
-        )
+        Some("removed in Directus 12.8.0: the system-prompt tool and its settings do not exist")
     );
 }
 
@@ -96,7 +94,6 @@ fn catalog_order_and_gates_match_the_fork_all_tools() {
     assert_eq!(
         names,
         [
-            "system-prompt",
             "items",
             "files",
             "folders",
@@ -138,7 +135,6 @@ fn catalog_order_and_gates_match_the_fork_all_tools() {
     assert_eq!(
         rules,
         [
-            ReadRule::Always,
             ReadRule::ActionRead,
             ReadRule::ActionRead,
             ReadRule::ActionRead,
@@ -165,10 +161,9 @@ fn annotations_match_the_fork_definitions() {
     }
     assert_eq!(titles.get("items"), Some(&"Directus - Items"));
     assert_eq!(titles.get("assets"), Some(&"Directus - Assets"));
-    assert_eq!(
-        titles.get("system-prompt"),
-        Some(&"Directus - System Prompt")
-    );
+    // 12.8.0: system-prompt tool removed, title and all.
+    assert_eq!(titles.get("system-prompt"), None);
+    assert!(TOOLS.iter().all(|spec| spec.name != "system-prompt"));
     // Hints: assets (read-only), items (destructive), execute (open world),
     // search (read-only, derived).
     let assets = TOOLS.iter().find(|spec| spec.name == "assets").unwrap();

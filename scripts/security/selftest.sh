@@ -35,7 +35,7 @@ deny() { echo "selftest: FAIL — $*" >&2; exit 1; }
 [ -f "$schema" ] || deny "findings schema missing: $schema"
 
 echo "== 1. valid synthetic fixtures conform =="
-for fixture in findings-synthetic-nuclei.json findings-synthetic-zap.json findings-synthetic-sqlmap.json findings-synthetic-baseline.json; do
+for fixture in findings-synthetic-nuclei.json findings-synthetic-zap.json findings-synthetic-sqlmap.json findings-synthetic-native.json findings-synthetic-baseline.json; do
     "$python3" "$validator" --schema "$schema" "$fixtures/$fixture" \
         || deny "$fixture does not conform (it must)"
 done
@@ -82,6 +82,7 @@ echo "   all three normalizers emitted schema-conformant files"
 echo "== 4. the aggregate merges deterministically =="
 mkdir -p "$tmp/aggregate"
 cp "$tmp/findings-nuclei.json" "$tmp/findings-zap.json" "$tmp/findings-sqlmap.json" "$tmp/aggregate/"
+cp "$fixtures/findings-synthetic-native.json" "$tmp/aggregate/findings-native.json"
 "$python3" "$aggregator" --schema "$schema" --findings-dir "$tmp/aggregate" \
     --output "$tmp/findings-all.json" > "$tmp/summary.md" \
     || deny "aggregator failed"

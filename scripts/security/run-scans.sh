@@ -86,8 +86,14 @@ done
 
 state="target/scan-target.state.json"
 [ -f "$state" ] || deny "state file missing after boot: $state"
-TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$state")"
-[ -n "$TOKEN" ] || deny "no token in state file"
+# Real-login token: null while auth_mode=login-pending — poll, fail loud.
+TOKEN=""
+for i in $(seq 1 60); do
+    TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$state")"
+    [ -n "$TOKEN" ] && [ "$TOKEN" != "None" ] && break
+    sleep 0.5
+done
+[ -n "$TOKEN" ] && [ "$TOKEN" != "None" ] || deny "no login token in state file"
 
 summary_ran=()
 summary_skipped=()
@@ -161,7 +167,7 @@ scan_tool() {
             ;;
         sqlmap)
             if ! command -v sqlmap >/dev/null 2>&1; then
-                echo "run-scans.sh: SKIP sqlmap — no local binary (pip install sqlmap==1.10.12; CI pins the same version). Weekly ONLY — this script refuses sqlmap on --pr posture." >&2
+                echo "run-scans.sh: SKIP sqlmap — no local binary (provision via uv: uv tool run --from sqlmap==1.10.12 sqlmap; CI pins the same version through uv). Weekly ONLY — this script refuses sqlmap on --pr posture." >&2
                 summary_skipped+=("sqlmap")
                 return 0
             fi
