@@ -91,6 +91,9 @@
 //! mid-stage), publishes the refresh token for between-stage rotation, and
 //! logs out at teardown. The known-fixture-token path it replaced is retired;
 //! record: docs/SECURITY_SCANNING.md §3 + `.zap/README.md`.
+pub mod oauth;
+pub mod surfaces;
+
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -123,6 +126,14 @@ pub async fn login(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    // AUTH_DISABLE_DEFAULT: the local driver does not mount —
+    // oracle bytes are the ROUTE_NOT_FOUND closure (captured
+    // 2026-12-26), not a credentials refusal.
+    if state.config.auth_disable_default {
+        return error_response(&DirectusError::RouteNotFound {
+            path: "/auth/login".to_owned(),
+        });
+    }
     let start = Instant::now();
     let config = state.config.auth_config();
 
@@ -371,7 +382,7 @@ fn missing_refresh_token() -> Response {
 /// `req.body` as `{}` → the validation path renders the missing-email bytes,
 /// exactly like the fork. Non-object JSON bodies fold to `{}` — the Joi
 /// schema reports the same first error on them.
-fn parse_login_body(raw: &[u8]) -> Result<Map<String, Value>, DirectusError> {
+pub(crate) fn parse_login_body(raw: &[u8]) -> Result<Map<String, Value>, DirectusError> {
     if raw.is_empty() {
         return Ok(Map::new());
     }
@@ -926,7 +937,7 @@ pub async fn route_stall(stall_ms: i64, start: Instant) {
     }
 }
 
-fn unix_millis_now() -> i64 {
+pub(crate) fn unix_millis_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))

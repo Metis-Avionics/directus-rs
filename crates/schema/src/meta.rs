@@ -250,11 +250,12 @@ pub fn bool_value(value: Option<&Value>) -> bool {
 }
 
 fn to_boolean_str(value: &str) -> bool {
-    match value {
-        "true" | "1" => true,
-        "false" | "0" => false,
-        _ => false,
-    }
+    // Case-insensitive/trimmed (fail-open hunt 2026-12-26):
+    // "TRUE" must not read false for singleton/searchable.
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "on"
+    )
 }
 
 /// `getDefaultValue` port (`api/src/utils/get-default-value.ts`) for the

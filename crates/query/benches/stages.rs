@@ -638,6 +638,7 @@ fn accountability(user: &str, role: &str, admin: bool) -> Accountability {
         app: true,
         ip: "127.0.0.1".to_owned(),
         session: None,
+        share: None,
     }
 }
 

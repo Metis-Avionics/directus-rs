@@ -484,3 +484,60 @@ labelled shell-not-parity; DIVERGENCE: oracle serves its shell at
 `crates/api/tests/extensions_studio.rs` plus lane differential pack.
 Event/schedule/operation triggers, async queue, audit rows,
 extension loading: absent/valved. Full `cargo xtask ci` owed.
+
+## Tus metadata resolved + storage valves + flows cap seam (2026-12-26)
+
+Tus metadata shape resolved black-box vs Node 11.17.4 (fresh
+fixture, loopback): `Upload-Metadata` pairs joined by `,` with no
+following space (comma-tab accepted); `, ` refuses 400 JSON
+`INVALID_METADATA`; `filename_download` required (missing →
+400 plain-text). Canonical metadata `{filename_download, type}`.
+Location `//files/tus/<32-hex>`, wrong-offset 409
+`Upload-Offset conflict`, unknown PATCH/DELETE 404
+`The file for this url was not found`, HEAD-after-complete 404,
+title = capitalised `filename_download` whole. Intentional
+divergences: `id`/`replace_id` never replaces a row (fresh row
+always; 11.17.4 replace path advisory), non-local/unconfigured
+`storage` metadata valves typed (oracle accepts creation).
+
+Storage drivers are typed valves (`crates/api/src/storage.rs`):
+`STORAGE_LOCATIONS` + `STORAGE_<LOCATION>_DRIVER/ROOT` parsed;
+only `local` servable; non-local/unknown default refuses boot
+naming location+driver (no credential values); uploads naming a
+non-local/unconfigured location refuse typed instead of silently
+landing on local disk. S3/GCS/Azure/Cloudinary/Supabase drivers
+remain unimplemented valves, not parity.
+
+Flows cap decision: enforce labelled, opt-in only.
+`ENTITLEMENT_FLOWS_LIMIT=5` reproduces the captured 12.8.0 Core
+posture (6th create → 403 `LIMIT_EXCEEDED`, "flows limit
+exceeded."); unset = no cap (11.17.4 parity, recorded divergence
+from 12.8 Core). Counts across oracles never merged.
+
+## OAuth/extensions/Studio/storage/versions (2026-12-26 lane)
+
+Oracle-captured (Node 11.17.4, SQLite loopback, mock IdP):
+`GET /auth` → `{"data":[{"name","driver"}],"disableDefault":bool}`;
+unknown provider 404 ROUTE_NOT_FOUND; SSO success 302 `/`,
+collision/no-email 302 `?reason=INVALID_PROVIDER`, unknown user
+refused until `AUTH_<NAME>_ALLOW_PUBLIC_REGISTRATION=true`;
+`AUTH_DISABLE_DEFAULT=true` → `POST /auth/login` 404.
+Reset/invite-accept/verify-email bad token 403 INVALID_TOKEN;
+invite missing role 400 `"role" is required` before permission;
+TFA enable bad OTP 400 `"otp" is invalid`; TFA disable
+not-enrolled 400; admin TFA-disable other 204, app 403.
+`GET /extensions` admin 200 `{"data":[]}`, others collection
+FORBIDDEN; Studio shell at `/admin` anon 200 HTML, `/studio` 404.
+Versions: POST shape `{id,key,name,collection,item,hash,delta}`,
+delta PATCH 400 `"delta" is not allowed`, promote without
+mainHash 400, empty delta 422 `No changes to promote`,
+versioning-disabled collection 422. Observed fork applying
+`?version=` item writes to main (delta null) — our delta
+isolation is a deliberate divergence, not parity.
+
+Divergences (stricter/ours, ledgered): callback typed JSON
+errors vs fork reason redirects; TFA enable requires password
+proof; admin TFA-disable revokes target JWTs; no email
+auto-link by default; extensions meta.operations registry;
+`/studio` gated shell; S3 driver ours (SigV4, mock-proven,
+no AWS evidence); versions hash self-consistent only.

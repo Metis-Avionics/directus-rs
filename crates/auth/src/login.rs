@@ -973,6 +973,82 @@ async fn login_local_inner(
     })
 }
 
+/// Mint a session for an externally-authenticated (SSO) user —
+/// the same claims, session row and side-effects as local login,
+/// minus the password check (the IdP proof happened in the OAuth
+/// driver). Fail-closed gates, identical posture to local:
+/// unknown/inactive user refuses; TFA-enrolled or
+/// `enforce_tfa`-policy users refuse `InvalidOtp` (the redirect
+/// flow cannot collect an OTP — stricter than minting a full
+/// token and waiving the policy; ledgered divergence).
+pub async fn mint_external_session(
+    db: &Db,
+    user_id: &str,
+    context: &LoginContext,
+    config: &AuthConfig,
+    now_unix_ms: i64,
+) -> Result<LoginOutcome, DirectusError> {
+    require_signing_secret(config)?;
+    let user = fetch_login_user(db, user_id)
+        .await
+        .map_err(db_error_to_service)?
+        .ok_or(DirectusError::InvalidCredentials)?;
+    if user.status.as_deref() != Some("active") {
+        return Err(DirectusError::InvalidCredentials);
+    }
+    let ip = context.ip.clone().unwrap_or_default();
+    let roles = fetch_roles_tree(db, user.role.as_deref())
+        .await
+        .map_err(db_error_to_service)?;
+    let globals = fetch_policy_globals(db, Some(&user.id), &roles, &ip)
+        .await
+        .map_err(db_error_to_service)?;
+    let tfa_enrolled = user
+        .tfa_secret
+        .as_deref()
+        .is_some_and(|secret| !secret.trim().is_empty());
+    if tfa_enrolled || globals.enforce_tfa {
+        return Err(DirectusError::InvalidOtp);
+    }
+    let refresh_token = nanoid64();
+    let refresh_expiration_ms = checked_expiration(now_unix_ms, config.refresh_token_ttl_ms)?;
+    let mut claims = serde_json::Map::new();
+    claims.insert("id".into(), Value::String(user.id.clone()));
+    claims.insert(
+        "role".into(),
+        user.role.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    claims.insert("app_access".into(), Value::Bool(globals.app));
+    claims.insert("admin_access".into(), Value::Bool(globals.admin));
+    let ttl = config.access_token_ttl_ms;
+    claims.insert(
+        "iat".into(),
+        Value::Number(now_unix_ms.div_euclid(1_000).into()),
+    );
+    claims.insert(
+        "exp".into(),
+        Value::Number(checked_exp_claim(now_unix_ms, ttl)?.into()),
+    );
+    claims.insert("iss".into(), Value::String("directus".into()));
+    let access_token = sign_access_jwt(&claims, &config.secret);
+    write_login_side_effects(
+        db,
+        &user.id,
+        context,
+        refresh_token.as_str(),
+        refresh_expiration_ms,
+        now_unix_ms,
+    )
+    .await
+    .map_err(db_error_to_service)?;
+    Ok(LoginOutcome {
+        access_token,
+        refresh_token,
+        expires: ttl,
+        id: user.id,
+    })
+}
+
 // ── refresh ──────────────────────────────────────────────────────────────────
 
 /// `AuthenticationService.refresh` for the local driver

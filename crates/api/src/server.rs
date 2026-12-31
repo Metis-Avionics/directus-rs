@@ -260,9 +260,37 @@ pub fn router(state: AppState) -> Router {
         // the M4 auth routes (fork `app.use('/auth', authRouter)` +
         // `router.use('/login', createLocalAuthRouter(...))` — local always
         // registered): POST /auth/login · /auth/refresh · /auth/logout
+        .route("/auth", get(auth::surfaces::providers))
         .route("/auth/login", post(auth::login))
+        .route("/auth/login/{provider}", get(auth::oauth::provider_login))
+        .route(
+            "/auth/login/{provider}/callback",
+            get(auth::oauth::provider_callback),
+        )
+        .route(
+            "/auth/password/request",
+            post(auth::surfaces::password_request),
+        )
+        .route("/auth/password/reset", post(auth::surfaces::password_reset))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
+        .route("/users/invite", post(auth::surfaces::users_invite))
+        .route(
+            "/users/invite/accept",
+            post(auth::surfaces::users_invite_accept),
+        )
+        .route("/users/register", post(auth::surfaces::users_register))
+        .route(
+            "/users/register/verify-email",
+            get(auth::surfaces::register_verify_email),
+        )
+        .route("/users/me/tfa/generate", post(auth::surfaces::tfa_generate))
+        .route("/users/me/tfa/enable", post(auth::surfaces::tfa_enable))
+        .route("/users/me/tfa/disable", post(auth::surfaces::tfa_disable))
+        .route(
+            "/users/{id}/tfa/disable",
+            post(auth::surfaces::admin_tfa_disable),
+        )
         // ── the schema-apply rung (fork `app.use('/collections',
         // collectionsRouter)` etc.): the application path POST /collections,
         // /relations, /permissions (+ /policies) — real DDL + meta writes in
@@ -464,6 +492,8 @@ pub fn router(state: AppState) -> Router {
             "/extensions",
             get(crate::extensions_studio::extensions_many),
         )
+        .route("/admin", get(crate::extensions_studio::admin_shell))
+        .route("/admin/{*path}", get(crate::extensions_studio::admin_shell))
         .route("/studio", get(crate::extensions_studio::studio_shell))
         .route(
             "/studio/modules.json",
@@ -473,12 +503,80 @@ pub fn router(state: AppState) -> Router {
             "/studio/{*path}",
             get(crate::extensions_studio::studio_shell),
         )
-        .route("/translations", get(crate::management::translations_many))
-        .route("/dashboards", get(crate::management::dashboards_many))
-        .route("/notifications", get(crate::management::notifications_many))
-        .route("/shares", get(crate::management::shares_many))
+        // Management writes completion (2026-12-26): translations/
+        // dashboards/panels/notifications/shares CRUD with oracle
+        // privilege posture; activity/revisions scoped reads.
+        .route(
+            "/translations",
+            get(crate::management::translations_many).post(crate::management::translations_create),
+        )
+        .route(
+            "/translations/{id}",
+            get(crate::management::translations_one)
+                .patch(crate::management::translations_update)
+                .delete(crate::management::translations_delete),
+        )
+        .route(
+            "/dashboards",
+            get(crate::management::dashboards_many).post(crate::management::dashboards_create),
+        )
+        .route(
+            "/dashboards/{id}",
+            get(crate::management::dashboards_one)
+                .patch(crate::management::dashboards_update)
+                .delete(crate::management::dashboards_delete),
+        )
+        .route(
+            "/panels",
+            get(crate::management::panels_many).post(crate::management::panels_create),
+        )
+        .route(
+            "/panels/{id}",
+            get(crate::management::panels_one)
+                .patch(crate::management::panels_update)
+                .delete(crate::management::panels_delete),
+        )
+        .route(
+            "/notifications",
+            get(crate::management::notifications_many)
+                .post(crate::management::notifications_create),
+        )
+        .route(
+            "/notifications/{id}",
+            get(crate::management::notifications_one)
+                .patch(crate::management::notifications_update)
+                .delete(crate::management::notifications_delete),
+        )
+        .route(
+            "/shares",
+            get(crate::management::shares_many).post(crate::management::shares_create),
+        )
+        .route("/shares/auth", post(crate::management::shares_auth))
+        .route("/shares/info/{id}", get(crate::management::shares_info))
+        .route(
+            "/shares/{id}",
+            get(crate::management::shares_one)
+                .patch(crate::management::shares_update)
+                .delete(crate::management::shares_delete),
+        )
+        .route(
+            "/versions",
+            get(crate::versions::versions_many).post(crate::versions::versions_create),
+        )
+        .route(
+            "/versions/{id}",
+            get(crate::versions::versions_one)
+                .patch(crate::versions::versions_update)
+                .delete(crate::versions::versions_delete),
+        )
+        .route(
+            "/versions/{id}/promote",
+            post(crate::versions::versions_promote),
+        )
         .route("/activity", get(crate::management::activity_many))
-        .route("/revisions", get(crate::management::revisions_many));
+        .route("/activity/{id}", get(crate::management::activity_one))
+        .route("/revisions", get(crate::management::revisions_many))
+        .route("/revisions/{id}", get(crate::management::revisions_one));
     // WebSocket controllers mount at their configured paths
     // (fork WEBSOCKETS_REST_PATH / WEBSOCKETS_GRAPHQL_PATH). The
     // GraphQL default path already carries the upgrade GET above;
@@ -598,9 +696,23 @@ async fn method_not_allowed(method: axum::http::Method, uri: Uri) -> Response {
     let path = uri.path();
     let allowed: &[&str] = match path {
         "/server/ping" | "/server/info" | "/server/health" => &["GET"],
-        "/auth/login" | "/auth/refresh" | "/auth/logout" => &["POST"],
+        "/auth/login"
+        | "/auth/refresh"
+        | "/auth/logout"
+        | "/auth/password/request"
+        | "/auth/password/reset"
+        | "/users/invite"
+        | "/users/invite/accept"
+        | "/users/register"
+        | "/users/me/tfa/generate"
+        | "/users/me/tfa/enable"
+        | "/users/me/tfa/disable" => &["POST"],
+        "/auth" | "/users/register/verify-email" => &["GET"],
+        _ if path.starts_with("/auth/login/") => &["GET"],
+        _ if path.starts_with("/users/") && path.ends_with("/tfa/disable") => &["POST"],
         "/collections" | "/relations" | "/permissions" | "/policies" | "/users" | "/roles"
-        | "/access" | "/files" | "/flows" | "/operations" | "/presets" | "/folders" => {
+        | "/access" | "/files" | "/flows" | "/operations" | "/presets" | "/folders"
+        | "/translations" | "/dashboards" | "/panels" | "/notifications" | "/shares" => {
             &["GET", "POST"]
         }
         "/users/me" | "/settings" => &["GET", "PATCH"],
@@ -615,8 +727,9 @@ async fn method_not_allowed(method: axum::http::Method, uri: Uri) -> Response {
         "/files/tus" => &["GET", "POST", "OPTIONS"],
         "/graphql" | "/graphql/system" => &["GET", "POST"],
         "/websocket" => &["GET"],
-        "/fields" | "/translations" | "/dashboards" | "/notifications" | "/shares"
-        | "/activity" | "/revisions" => &["GET"],
+        "/fields" | "/activity" | "/revisions" => &["GET"],
+        "/shares/auth" => &["POST"],
+        "/license/status" => &["GET"],
         _ if path.starts_with("/flows/trigger/") => &["GET", "POST"],
         _ if path.starts_with("/studio/") => &["GET"],
         _ if path.starts_with("/items/") => &["GET", "POST", "PATCH", "DELETE"],
@@ -635,7 +748,12 @@ async fn method_not_allowed(method: axum::http::Method, uri: Uri) -> Response {
             || path.starts_with("/flows/")
             || path.starts_with("/operations/")
             || path.starts_with("/presets/")
-            || path.starts_with("/folders/") =>
+            || path.starts_with("/folders/")
+            || path.starts_with("/translations/")
+            || path.starts_with("/dashboards/")
+            || path.starts_with("/panels/")
+            || path.starts_with("/notifications/")
+            || path.starts_with("/shares/") =>
         {
             &["GET", "PATCH", "DELETE"]
         }
@@ -791,6 +909,7 @@ async fn auth_layer(
         identity.admin,
         identity.app,
         identity.session,
+        identity.share,
         ip,
     );
 

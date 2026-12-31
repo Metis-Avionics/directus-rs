@@ -84,6 +84,7 @@ pub async fn accountability_for_token(
         identity.admin,
         identity.app,
         identity.session,
+        identity.share,
         ip,
     ))
 }
@@ -301,6 +302,7 @@ mod tests {
             true,
             true,
             None,
+            None,
             "127.0.0.1",
         );
         assert!(matches!(
@@ -328,6 +330,7 @@ mod tests {
             Vec::new(),
             true,
             true,
+            None,
             None,
             "127.0.0.1",
         );

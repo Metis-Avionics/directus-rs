@@ -1978,3 +1978,105 @@ owed uncontended; Leo merge decision vs `ccebb2f`.
   (typed refusals / ledgered). Delete dispatch carries keys only
   (fork shape); subscribe-time permission probe refuses no-access
   subscribers the fork would register.
+## 2026-12-26 extensions/import-export advance (local branch, not pushed)
+
+**done**
+- Tus metadata RESOLVED: comma-no-space separator + required
+  `filename_download` (comma-space was the whole blocker).
+  Oracle-shaped refusals/Location/conflict/not-found/title in
+  `tus.rs`; id/replace_id never replaces (advisory), storage
+  metadata valves.
+- Storage typed valves (`storage.rs`): non-local default refuses
+  boot, named-location uploads valve, no silent local fallback.
+- Flows cap: opt-in `ENTITLEMENT_FLOWS_LIMIT` labelled seam;
+  unset = 11.17.4 parity, recorded 12.8 Core divergence.
+- Evidence: `directus-parity-automate-2026-12-26/lanes/extensions-import-export/`
+  (tus-probe{,2,3}.log/json). Extensions/Studio slice remains on
+  stale `bff35ce` base — union merge is the integration lane's;
+  exec/request/ext-host execution-risk block unchanged.
+
+**next**
+- Union merge + differential replay (tus correct-shape cells) +
+  full `cargo xtask ci` on merged tip; PG replay of tus lifecycle.
+
+**risks**
+- Storage drivers unimplemented valves; tus expiry/checksum/
+  concatenation absent; Studio shell only, no module UI.
+## 2026-12-26 WS merge onto full-scope + management writes (local, not pushed)
+
+**done**
+- Merged feat/donkey-ws-subs-2026-12-25 (4468d66) onto
+  merge/full-scope-2026-12-25 (45fb550): GET /graphql dispatches
+  upgrade→GraphQL-ws, plain→HTTP GraphQL; publish post-commit on
+  create/update/delete incl. nested root + batch written-keys only;
+  GraphQL mutations publish once via shared item handlers.
+- Management writes: translations/dashboards/panels CRUD
+  (dashboards/panels admin-only reads, oracle), notifications
+  recipient-own + status-only update, presets app own CRUD
+  (for-other FAILED_VALIDATION), shares admin CRUD + info +
+  POST /shares/auth session mint (window/max_uses/password
+  fail-closed, share accountability never admin/app), activity
+  own-scoped, revisions admin-only (oracle has no revert route:
+  404 matched absence). Item mutations capture activity+revision.
+- Differential Node 11.17.4 SQLite: management status 71/71,
+  body 71/71; WS merged-tip 21/22 (sole diff intentional typed
+  FORBIDDEN vs Node silence). PG replay script ready in lane pack,
+  blocked: no Postgres binaries in current environment. Gates
+  scoped: api lib 64/64, WS integration 6/6, clippy/fmt clean,
+  no-default-features.
+
+**next**
+- PG replay evidence; full cargo xtask ci on merged tip; Leo
+  union/merge decision vs defensive/12.8 lines.
+
+**risks**
+- Custom permission rows widening non-admin management writes not
+  honoured (fail-closed); panel query execution, preset
+  application on item writes, folders app writes unbuilt;
+  activity capture post-commit, not in-transaction.
+## 2026-12-26 OAuth/extensions/Studio/storage/versions/panels lane (local, not pushed)
+
+**done**
+- Union-2 merges: 1e28531 (storage valves/tus/flows cap),
+  d609e91 (panels/dashboards/shares writes), 6171f50 (hunt) onto
+  a4db087. All four tips ancestors of lane tip.
+- OAuth2/OIDC driver (auth-code + PKCE S256, hashed single-use
+  state, HS256 + manual RS256/JWKS, exact redirect allowlist,
+  segment-boundary callback base, allow-public-registration gate
+  default-off oracle-captured, no auto-link by email default).
+  Discovery `{data:[{name,driver}],disableDefault}`; disable-
+  default 404s password login (oracle). Auth surfaces aligned to
+  captured bytes: INVALID_TOKEN 403, invite role-required 400
+  before permission, TFA generate/enable/disable + admin
+  TFA-disable, register verify-email lifecycle.
+- Extensions: `GET /extensions` admin-only, data = discovered
+  manifests under EXTENSIONS_PATH (never loaded/executed,
+  sha256 reported), op registry under meta. Studio: `/admin`
+  public original shell (fork shape), `/studio` gated shell,
+  12-module manifest. Ext-host/exec remain not-mounted/refused.
+- Storage: S3 SigV4 driver (put/get/delete, path-style endpoint
+  or AWS virtual-host, credentials redacted, incomplete config
+  valves by field name); tus to non-local valves typed. Other
+  drivers remain typed valves.
+- Versions: CRUD + promote + `?version=` delta read/write seam.
+  Oracle 11.17.4 observed applying `?version=` writes to main
+  (delta stayed null); delta isolation here is a ledgered
+  divergence, promote success shape uncaptured.
+- Panels: CRUD + aggregate data path differential-matched.
+- Evidence (scoped): differential vs Node 11.17.4 SQLite
+  loopback 53/58 status, 53/58 body (5 diffs ledgered
+  divergences); mock-IdP battery 3/3, auth_providers 6/6,
+  extensions_studio 6/6 (integration scope); api lib 96/0,
+  auth lib 49/0 (crate-lib scope); clippy api+auth all-targets
+  clean; S3 mock e2e upload/asset/delete pass.
+
+**next**
+- Full `cargo xtask ci` on merged tip + differential replay
+  before any parity number moves; 12.8 labelled cells; PG
+  replay (pg-gate lane); SAML/LDAP/mail transport; ext-host
+  execution-risk decision (Leo); Studio module UI.
+
+**risks**
+- Callback errors typed JSON vs fork redirect `?reason=`;
+  endpoint origin pinning refuses cross-origin IdP endpoints;
+  versions hash input uncaptured (self-consistent only).

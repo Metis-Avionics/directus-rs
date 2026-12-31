@@ -240,6 +240,9 @@ pub fn sanitize_query(
     }
 
     if let Some(raw_sort) = raw.get("sort").filter(|value| !is_nullish(value)) {
+        if !is_string_or_string_array(raw_sort) {
+            return Err(invalid_query("\"sort\" must be a string or array"));
+        }
         let sort = sanitize_sort(raw_sort);
         check_count(sort.len(), MAX_QUERY_SORT, "sort")?;
         query.sort = Some(sort);
@@ -269,7 +272,10 @@ pub fn sanitize_query(
                 ));
             }
             query.offset = Some(offset as i64);
-        } else if matches!(raw_offset, Value::String(_) | Value::Number(_)) {
+        } else {
+            // Type-confused offset (object/array/bool) refuses
+            // (fail-open hunt 2026-12-26): previously ignored,
+            // silently serving page 0. `page` already refused.
             return Err(invalid_query("\"offset\" must be a number"));
         }
     }
@@ -287,9 +293,20 @@ pub fn sanitize_query(
     }
 
     if let Some(raw_meta) = raw.get("meta").filter(|value| !is_nullish(value)) {
+        if !is_string_or_string_array(raw_meta) {
+            return Err(invalid_query("\"meta\" must be a string or array"));
+        }
         query.meta = Some(sanitize_meta(raw_meta)?);
     }
 
+    if let Some(raw_search_value) = raw.get("search").filter(|v| !is_nullish(v))
+        && !raw_search_value.is_string()
+    {
+        // Type-confused search refuses: ignoring it served the
+        // unfiltered (permission-scoped) set the caller believed
+        // was narrowed.
+        return Err(invalid_query("\"search\" must be a string"));
+    }
     if let Some(raw_search) = raw.get("search").and_then(Value::as_str) {
         check_count(raw_search.chars().count(), MAX_QUERY_SEARCH_CHARS, "search")?;
         let trimmed = raw_search.trim();
@@ -443,6 +460,17 @@ pub fn sanitize_sort(raw: &Value) -> Vec<String> {
     }
 }
 
+/// Whether a sort/meta raw value is a shape the sanitizer accepts
+/// (string or array of strings); anything else is type confusion
+/// the caller refuses instead of silently dropping the parameter.
+fn is_string_or_string_array(raw: &Value) -> bool {
+    match raw {
+        Value::String(_) => true,
+        Value::Array(items) => items.iter().all(Value::is_string),
+        _ => false,
+    }
+}
+
 /// `sanitizeAggregate` port: string → parseJSON (unparseable: fork logs a
 /// warning and moves on — the value then flows into Object.entries as chars;
 /// reproduced here so query shapes never diverge silently), then per-entry
@@ -517,6 +545,12 @@ pub fn sanitize_deep(raw: &Value, _limits: &QueryLimits) -> Result<Value, Direct
         other => other.clone(),
     };
 
+    // Non-object deep refuses (fail-open hunt 2026-12-26): an
+    // array/scalar was silently ignored by apply_deep_selection,
+    // serving the un-narrowed relation shape.
+    if !parsed.is_object() {
+        return Err(invalid_query("Invalid deep query object"));
+    }
     Ok(parsed)
 }
 
@@ -991,5 +1025,47 @@ mod failopen_tests {
             max_limit: Some(1_000_000),
         };
         assert!(apply_limit_validation(Some(10_001.0), &raised).is_err());
+    }
+}
+
+#[cfg(test)]
+mod failopen_hunt_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn raw(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn type_confused_query_params_refuse_not_silently_default() {
+        for bad in [
+            json!({"offset": {"x": 1}}),
+            json!({"offset": true}),
+            json!({"search": {"x": 1}}),
+            json!({"search": ["a"]}),
+            json!({"sort": {"x": 1}}),
+            json!({"meta": {"x": 1}}),
+            json!({"deep": [1, 2]}),
+            json!({"deep": "not-json-object"}),
+        ] {
+            assert!(
+                sanitize_query(&raw(bad.clone()), &QueryLimits::default()).is_err(),
+                "must refuse {bad}"
+            );
+        }
+        // Controls: well-typed forms still pass.
+        for good in [
+            json!({"offset": 5}),
+            json!({"search": "abc"}),
+            json!({"sort": "-id"}),
+            json!({"meta": "total_count"}),
+            json!({"deep": {"author": {"_limit": 5}}}),
+        ] {
+            assert!(
+                sanitize_query(&raw(good.clone()), &QueryLimits::default()).is_ok(),
+                "must accept {good}"
+            );
+        }
     }
 }

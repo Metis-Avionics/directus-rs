@@ -17,6 +17,7 @@
 pub mod hardening;
 pub mod jwt;
 pub mod login;
+pub mod providers;
 pub mod verify;
 
 pub use hardening::{
@@ -29,8 +30,14 @@ pub use login::{
     ARGON2_PERMITS, AuthConfig, DEFAULT_AUTH_PROVIDER, LOGIN_THROTTLE_MAX_PER_IP,
     LOGIN_THROTTLE_MAX_PER_PAIR, LOGIN_THROTTLE_WINDOW, LoginAttemptsLimiter, LoginContext,
     LoginInput, LoginMode, LoginOptions, LoginOutcome, SessionRow, hash_password,
-    hash_password_bounded, login_local, logout_local, nanoid64, refresh_local, verify_password,
-    verify_password_bounded,
+    hash_password_bounded, login_local, logout_local, mint_external_session, nanoid64,
+    refresh_local, verify_password, verify_password_bounded,
+};
+pub use providers::{
+    INVITE_TOKEN_TTL_MS, MailValve, ProviderConfig, ProviderDriver, RESET_TOKEN_TTL_MS,
+    callback_base, consume_one_time_token, ensure_auth_tokens_table, generate_tfa_secret,
+    hash_one_time_token, issue_one_time_token, otpauth_url, parse_allowed_public_urls,
+    parse_providers, parse_strict_bool, redirect_allowed, validate_redirect_target,
 };
 pub use verify::{
     IDENTITY_CACHE_TTL, PolicyGlobals, VerifiedIdentity, fetch_global_access, fetch_policy_globals,

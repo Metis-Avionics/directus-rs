@@ -237,6 +237,7 @@ async fn authenticate(
             identity.admin,
             identity.app,
             identity.session,
+            identity.share,
             ip,
         ),
         refresh_token,

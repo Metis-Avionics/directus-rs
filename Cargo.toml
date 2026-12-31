@@ -243,6 +243,15 @@ rayon = { version = "=1.12.0", default-features = false }
 # crates.io 2026-12-15: 0.10.9 stable, NOT yanked (1.4B downloads; the
 # 0.11.3 line would fork digest to 0.11 and duplicate the tree — rejected).
 sha2 = "=0.10.9"
+sha1 = "=0.10.7"
+# OAuth/OIDC driver + S3 storage driver (2026-12-26 lane): reqwest
+# 0.12.28 and base64 0.22.1 / num-bigint 0.4.8 already ride the lock
+# transitively (dioxus/mcp trees) — direct edges only, no new trees.
+# rustls TLS, no native-tls/openssl. Redirects disabled at call sites
+# (SSRF posture: endpoints are config-pinned, never chased).
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }
+base64 = "=0.22.1"
+num-bigint = { version = "=0.4.8", default-features = false, features = ["std"] }
 
 # ── theDAF-internal thesix member → the pinned theSix source ──────
 # The six-tier cache authority on the theDAF 0.3.4 line is still resolved

@@ -2128,6 +2128,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2336,6 +2337,7 @@ version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "directus-auth",
  "directus-core",
  "directus-db",
@@ -2351,8 +2353,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "num-bigint",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite 0.29.0",
  "toml",

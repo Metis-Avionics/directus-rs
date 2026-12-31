@@ -598,6 +598,7 @@ mod tests {
             true,
             true,
             None,
+            None,
             "127.0.0.1",
         )
     }
@@ -701,6 +702,7 @@ mod tests {
             Vec::new(),
             false,
             true,
+            None,
             None,
             "127.0.0.1",
         );

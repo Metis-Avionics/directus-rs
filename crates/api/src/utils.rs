@@ -594,7 +594,17 @@ async fn deliver_export(
         }
     }
     payload.insert("id".into(), Value::String(id.clone()));
-    payload.insert("storage".into(), Value::String("local".into()));
+    payload.insert(
+        "storage".into(),
+        Value::String(
+            state
+                .config
+                .storage_locations
+                .first()
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "local".into()),
+        ),
+    );
     payload.insert("filename_disk".into(), Value::String(filename_disk));
     payload.insert("filename_download".into(), Value::String(filename.clone()));
     payload
