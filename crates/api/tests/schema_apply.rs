@@ -455,6 +455,89 @@ async fn post_collections_forks_validation_battery() {
     );
 }
 
+/// Reinvestigation regressions (2026-12-25): a 500-char collection name
+/// was accepted (identifier length unvalidated), and an empty-array
+/// batch reached the schema invalidate (full rebuild side effect for
+/// zero work; pre-fix it was reachable unauthenticated). Both refuse
+/// typed, per privilege, with no registry generation bump (no rebuild).
+#[tokio::test]
+async fn post_collections_huge_name_and_empty_array_refuse_without_rebuild() {
+    let fixture = fixture().await;
+    // A non-admin authenticated actor (no admin policy).
+    fixture
+        .db
+        .execute_in_transaction(&[
+            Sql::raw("INSERT INTO directus_users (id, email, status, role, token) VALUES ('user-plain', 'plain@example.com', 'active', 'role-plain', 'static-plain-token')"),
+            Sql::raw("INSERT INTO directus_roles (id, name) VALUES ('role-plain', 'Plain')"),
+        ])
+        .await
+        .expect("seed non-admin");
+
+    let generation_before = fixture.registry.schema().1;
+    let huge = "a".repeat(500);
+    let huge_payload = json!({"collection": huge, "schema": {}, "meta": {}}).to_string();
+
+    // Privilege matrix × huge name: admin 400 typed, others 403.
+    for (token, expected) in [
+        (Some(ADMIN_TOKEN), 400),
+        (Some("static-plain-token"), 403),
+        (None, 403),
+    ] {
+        let (status, body) = post_json(&fixture.app, "/collections", &huge_payload, token).await;
+        assert_eq!(status, expected, "huge name {token:?} → {body}");
+        if expected == 400 {
+            let parsed: Value = serde_json::from_str(&body).expect("envelope");
+            assert_eq!(parsed["errors"][0]["extensions"]["code"], "INVALID_PAYLOAD");
+            assert!(
+                parsed["errors"][0]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("63 bytes"),
+                "{body}"
+            );
+        }
+    }
+
+    // Boundary: exactly 63 bytes is accepted, 64 refused (admin).
+    let at_bound = "b".repeat(63);
+    let (status, body) = post_json(
+        &fixture.app,
+        "/collections",
+        &json!({"collection": at_bound, "schema": {}, "meta": {}}).to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200, "63-byte name → {body}");
+    let generation_after_create = fixture.registry.schema().1;
+    assert!(generation_after_create > generation_before);
+
+    let over_bound = "c".repeat(64);
+    let (status, body) = post_json(
+        &fixture.app,
+        "/collections",
+        &json!({"collection": over_bound, "schema": {}, "meta": {}}).to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 400, "64-byte name → {body}");
+
+    // Privilege matrix × empty array: admin 400 typed, others 403,
+    // and NO schema rebuild (generation unchanged) on any refusal.
+    for (token, expected) in [
+        (Some(ADMIN_TOKEN), 400),
+        (Some("static-plain-token"), 403),
+        (None, 403),
+    ] {
+        let (status, body) = post_json(&fixture.app, "/collections", "[]", token).await;
+        assert_eq!(status, expected, "empty array {token:?} → {body}");
+    }
+    assert_eq!(
+        fixture.registry.schema().1,
+        generation_after_create,
+        "refused huge-name/empty-array creates must not rebuild the schema"
+    );
+}
+
 /// The pk injection: a collection created whose fields carry no pk gets the
 /// `id` integer auto-increment pk (hidden/numeric/readonly meta) alongside a
 /// real column, and the items route serves auto-incremented rows on the new

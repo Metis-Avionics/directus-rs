@@ -177,6 +177,29 @@ async fn create_payload(
     // of `related_collection`).
     let schema = body.get("schema").and_then(Value::as_object);
 
+    // Threat hunt 2026-12-25: on_update rode verbatim into DDL
+    // (admin-only SQL injection via comma-chained ALTER actions).
+    // Validate it with the same vocabulary as on_delete; non-string
+    // shapes refuse too — never splice unvalidated input into DDL.
+    for key in ["on_delete", "on_update"] {
+        if let Some(action) = schema.and_then(|schema| schema.get(key)) {
+            match action {
+                Value::String(action) if FK_ACTIONS.contains(&action.as_str()) => {}
+                Value::String(action) => {
+                    return Err(DirectusError::InvalidPayload {
+                        reason: format!(
+                            "\"schema.{key}\" must be one of [NO ACTION, SET NULL, SET DEFAULT, CASCADE, RESTRICT] (was \"{action}\")"
+                        ),
+                    });
+                }
+                _ => {
+                    return Err(DirectusError::InvalidPayload {
+                        reason: format!("\"schema.{key}\" must be a string"),
+                    });
+                }
+            }
+        }
+    }
     if let Some(action) = schema.and_then(|schema| schema.get("on_delete")) {
         match action {
             Value::String(action) if FK_ACTIONS.contains(&action.as_str()) => {}
@@ -232,6 +255,10 @@ async fn create_payload(
         body,
     )?;
 
+    // Lane C race hunt: schema writes ride the shared writer gate
+    // so they cannot hold every pool connection queueing on the
+    // database writer lock while readers starve.
+    let _writer_permit = crate::items::acquire_item_writer().await?;
     let mut tx = state
         .db
         .begin_transaction()
@@ -381,7 +408,7 @@ fn relations_meta_insert(
 /// INSIDE the transaction scope (knex's statementsProducer shape) and returns
 /// the rebuild statements (create temp / insert select / drop / rename /
 /// re-create indices) the caller executes on the same scope.
-async fn sqlite_rebuild_from_tx(
+pub(crate) async fn sqlite_rebuild_from_tx(
     tx: &mut directus_db::Transaction<'_>,
     plan: &ForeignKeyPlan,
 ) -> Result<Vec<Sql>, DirectusError> {
@@ -449,8 +476,11 @@ pub async fn read_one(
         .await?;
 
         // fetchAllowedFields: the read rows' field projection for the
-        // collection; a missing projection (`fields` unset on every row)
-        // renders `*` (fork: the default read projection is the collection).
+        // collection. Fail closed (round two, 2026-12-19): a null/empty
+        // `fields` cell grants NO fields here too — only an explicit `*`
+        // or the field itself allows. The previous `unprojected` reading
+        // turned a missing projection into a wildcard, contradicting
+        // `validate_path_permissions` and the search allowlist.
         let policies = directus_permissions::policy::fetch_policies(&state.db, accountability)
             .await
             .map_err(translate_db_error)?;
@@ -464,20 +494,7 @@ pub async fn read_one(
         .await
         .map_err(translate_db_error)?;
 
-        let mut allowed = Vec::new();
-        let mut unprojected = false;
-
-        for row in &permissions {
-            match &row.fields {
-                Some(fields) => allowed.extend(fields.iter().cloned()),
-                None => unprojected = true,
-            }
-        }
-
-        if !unprojected
-            && !allowed.contains(&"*".to_owned())
-            && !allowed.iter().any(|allowed| allowed == field)
-        {
+        if !relation_field_allowed(&permissions, field) {
             return Err(DirectusError::Forbidden { reason: None });
         }
     }
@@ -668,5 +685,57 @@ async fn foreign_key_row(
             Ok(rows.into_iter().next())
         }
         _ => Ok(None),
+    }
+}
+
+/// Whether any read row grants `field` (explicitly or via `*`).
+/// `fields: None` grants nothing (fail-closed, round two).
+fn relation_field_allowed(
+    permissions: &[directus_permissions::policy::PermissionRow],
+    field: &str,
+) -> bool {
+    permissions.iter().any(|row| {
+        row.fields.as_ref().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|allowed| allowed == "*" || allowed == field)
+        })
+    })
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+    use directus_permissions::policy::PermissionRow;
+
+    fn row(fields: Option<Vec<String>>) -> PermissionRow {
+        PermissionRow {
+            policy: "p".to_owned(),
+            collection: "directus_relations".to_owned(),
+            action: "read".to_owned(),
+            fields,
+            permissions: None,
+            validation: None,
+            raw: Default::default(),
+        }
+    }
+
+    /// Round two: null-fields rows do not wildcard the relation read.
+    #[test]
+    fn relation_field_null_fields_grant_nothing() {
+        assert!(!relation_field_allowed(&[row(None)], "author"));
+        assert!(!relation_field_allowed(&[], "author"));
+        assert!(relation_field_allowed(
+            &[row(Some(vec!["*".to_owned()]))],
+            "author"
+        ));
+        assert!(relation_field_allowed(
+            &[row(None), row(Some(vec!["author".to_owned()]))],
+            "author"
+        ));
+        assert!(!relation_field_allowed(
+            &[row(Some(vec!["title".to_owned()]))],
+            "author"
+        ));
     }
 }

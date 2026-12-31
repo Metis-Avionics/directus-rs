@@ -12,6 +12,7 @@ directus-db = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 argon2 = { workspace = true }
+tracing = { workspace = true }
 
 [features]
 # Cross-boot selftest support (sign fork-shaped tokens for the fixture DB).
@@ -24,6 +25,11 @@ mssql = ["directus-db/mssql"]
 # auth cross-boot battery can boot an engine pool; the runtime verify.rs arms
 # are dialect-vocabulary (Dialect enum, ungated).
 oracle = ["directus-db/oracle"]
+
+[dev-dependencies]
+# Bounded-fuzz/proptest battery (tests/jwt_fuzz.rs) — the workspace pin,
+# already adopted by query/ext-host/flows/schema/xtest; no new version.
+proptest = { workspace = true }
 
 [lints]
 workspace = true
