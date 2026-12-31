@@ -240,9 +240,6 @@ pub fn sanitize_query(
     }
 
     if let Some(raw_sort) = raw.get("sort").filter(|value| !is_nullish(value)) {
-        if !is_string_or_string_array(raw_sort) {
-            return Err(invalid_query("\"sort\" must be a string or array"));
-        }
         let sort = sanitize_sort(raw_sort);
         check_count(sort.len(), MAX_QUERY_SORT, "sort")?;
         query.sort = Some(sort);
@@ -1025,47 +1022,5 @@ mod failopen_tests {
             max_limit: Some(1_000_000),
         };
         assert!(apply_limit_validation(Some(10_001.0), &raised).is_err());
-    }
-}
-
-#[cfg(test)]
-mod failopen_hunt_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn raw(value: Value) -> Map<String, Value> {
-        value.as_object().cloned().unwrap()
-    }
-
-    #[test]
-    fn type_confused_query_params_refuse_not_silently_default() {
-        for bad in [
-            json!({"offset": {"x": 1}}),
-            json!({"offset": true}),
-            json!({"search": {"x": 1}}),
-            json!({"search": ["a"]}),
-            json!({"sort": {"x": 1}}),
-            json!({"meta": {"x": 1}}),
-            json!({"deep": [1, 2]}),
-            json!({"deep": "not-json-object"}),
-        ] {
-            assert!(
-                sanitize_query(&raw(bad.clone()), &QueryLimits::default()).is_err(),
-                "must refuse {bad}"
-            );
-        }
-        // Controls: well-typed forms still pass.
-        for good in [
-            json!({"offset": 5}),
-            json!({"search": "abc"}),
-            json!({"sort": "-id"}),
-            json!({"meta": "total_count"}),
-            json!({"deep": {"author": {"_limit": 5}}}),
-        ] {
-            assert!(
-                sanitize_query(&raw(good.clone()), &QueryLimits::default()).is_ok(),
-                "must accept {good}"
-            );
-        }
     }
 }

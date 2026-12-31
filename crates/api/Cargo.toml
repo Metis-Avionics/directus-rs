@@ -42,11 +42,6 @@ hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["server-auto", "service"] }
 tower = { workspace = true }
 futures-util = { workspace = true }
-reqwest = { workspace = true }
-base64 = { workspace = true }
-num-bigint = { workspace = true }
-sha2 = { workspace = true }
-sha1 = { workspace = true }
 
 [features]
 # Heavier integration tests (shadow selftest drives the router in-process).

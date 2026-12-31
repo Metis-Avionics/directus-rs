@@ -36,7 +36,6 @@ pub mod storage;
 pub mod translate;
 pub mod tus;
 pub mod utils;
-pub mod versions;
 pub mod websocket;
 
 pub use server::{router, serve};

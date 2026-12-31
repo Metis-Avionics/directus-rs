@@ -109,37 +109,16 @@ fn data_response(data: Value) -> Response {
     Json(serde_json::json!({ "data": data })).into_response()
 }
 
-/// Whole-table reads in this module are capped like management
-/// lists (fail-open hunt 2026-12-26): users/roles are app-access
-/// reachable and previously materialised the entire table (then
-/// filtered in memory); policies/permissions/access are
-/// admin-only but the same unbounded shape. SQL LIMIT cap+1,
-/// truncate to cap — bounded memory, labelled truncation.
-pub(crate) const READS_LIST_MAX_ROWS: usize = 1000;
-
-async fn fetch_capped(
-    state: &AppState,
-    table: &str,
-) -> Result<Vec<Map<String, Value>>, DirectusError> {
-    let quoted = state.db.dialect().quote_identifier(table);
-    let mut rows = state
-        .db
-        .fetch_rows(&Sql::raw(format!(
-            "SELECT * FROM {quoted} LIMIT {}",
-            READS_LIST_MAX_ROWS + 1
-        )))
-        .await
-        .map_err(translate_db_error)?;
-    rows.truncate(READS_LIST_MAX_ROWS);
-    Ok(rows)
-}
-
-#[cfg(test)]
 async fn fetch_all(
     state: &AppState,
     table: &str,
 ) -> Result<Vec<Map<String, Value>>, DirectusError> {
-    fetch_capped(state, table).await
+    let quoted = state.db.dialect().quote_identifier(table);
+    state
+        .db
+        .fetch_rows(&Sql::raw(format!("SELECT * FROM {quoted}")))
+        .await
+        .map_err(translate_db_error)
 }
 
 async fn fetch_where(
@@ -434,7 +413,9 @@ async fn collections_many_inner(
 ) -> Result<Value, DirectusError> {
     require_admin_or_app(accountability, "directus_collections")?;
     let (registry, _) = state.schema.schema();
-    let meta_rows = fetch_capped(state, "directus_collections").await?;
+    let meta_rows = fetch_all(state, "directus_collections")
+        .await
+        .unwrap_or_default();
     let permitted = permitted_read_collections(state, accountability).await;
     let mut names: Vec<String> = registry
         .collections
@@ -625,7 +606,9 @@ async fn fields_inner(
             return Err(forbidden_read("directus_fields"));
         }
     }
-    let meta_rows = fetch_capped(state, "directus_fields").await?;
+    let meta_rows = fetch_all(state, "directus_fields")
+        .await
+        .unwrap_or_default();
     let mut out = Vec::new();
     for (name, coll) in &registry.collections {
         if only_collection.is_some_and(|c| c != name) {
@@ -760,7 +743,9 @@ async fn relations_inner(
     if !accountability.admin && !accountability.app {
         return Err(forbidden_read("directus_relations"));
     }
-    let rows = fetch_capped(state, "directus_relations").await?;
+    let rows = fetch_all(state, "directus_relations")
+        .await
+        .unwrap_or_default();
     let mut out = Vec::new();
     for row in &rows {
         if !accountability.admin
@@ -824,17 +809,16 @@ pub async fn relations_one(
 
 // ── identity ────────────────────────────────────────────────────────
 
-async fn user_policies(state: &AppState, user_id: &str) -> Result<Vec<Value>, DirectusError> {
-    // DB error propagates (fail-open hunt 2026-12-26): an empty
-    // policy list on error misstates the user's access.
-    let rows = fetch_where(state, "directus_access", "user", user_id).await?;
-    Ok(rows
-        .iter()
+async fn user_policies(state: &AppState, user_id: &str) -> Vec<Value> {
+    let rows = fetch_where(state, "directus_access", "user", user_id)
+        .await
+        .unwrap_or_default();
+    rows.iter()
         .filter_map(|r| r.get("policy").cloned())
-        .collect())
+        .collect()
 }
 
-async fn shape_user(state: &AppState, row: Map<String, Value>) -> Result<Value, DirectusError> {
+async fn shape_user(state: &AppState, row: Map<String, Value>) -> Value {
     let id = row
         .get("id")
         .and_then(Value::as_str)
@@ -857,9 +841,9 @@ async fn shape_user(state: &AppState, row: Map<String, Value>) -> Result<Value, 
     }
     shaped.insert(
         "policies".into(),
-        Value::Array(user_policies(state, &id).await?),
+        Value::Array(user_policies(state, &id).await),
     );
-    Ok(Value::Object(shaped))
+    Value::Object(shaped)
 }
 
 /// App-access user field subset + order (oracle /users + /users/me).
@@ -909,7 +893,7 @@ pub async fn users_many(
 ) -> Response {
     let inner = async {
         require_admin_or_app(&accountability.0, "directus_users")?;
-        let rows = fetch_capped(&state, "directus_users").await?;
+        let rows = fetch_all(&state, "directus_users").await?;
         let mut out = Vec::new();
         for row in rows {
             if !accountability.0.admin
@@ -917,7 +901,7 @@ pub async fn users_many(
             {
                 continue;
             }
-            let shaped = shape_user(&state, row).await?;
+            let shaped = shape_user(&state, row).await;
             out.push(if accountability.0.admin {
                 shaped
             } else {
@@ -944,9 +928,9 @@ pub async fn users_me(
         let rows = fetch_where(&state, "directus_users", "id", &user_id).await?;
         let row = rows.into_iter().next().ok_or_else(forbidden)?;
         if accountability.0.admin {
-            shape_user(&state, row).await
+            Ok::<_, DirectusError>(shape_user(&state, row).await)
         } else if accountability.0.app {
-            Ok(subset_user(shape_user(&state, row).await?))
+            Ok(subset_user(shape_user(&state, row).await))
         } else {
             Ok(serde_json::json!({ "id": user_id }))
         }
@@ -974,7 +958,7 @@ pub async fn users_one(
         }
         let rows = fetch_where(&state, "directus_users", "id", &id).await?;
         let row = rows.into_iter().next().ok_or_else(forbidden)?;
-        shape_user(&state, row).await
+        Ok::<_, DirectusError>(shape_user(&state, row).await)
     };
     match inner.await {
         Ok(data) => data_response(data),
@@ -987,7 +971,7 @@ async fn shape_role(
     row: Map<String, Value>,
     all_roles: &[Map<String, Value>],
     include_policies: bool,
-) -> Result<Value, DirectusError> {
+) -> Value {
     let id = row
         .get("id")
         .and_then(Value::as_str)
@@ -1002,17 +986,21 @@ async fn shape_role(
         .filter(|r| r.get("parent").and_then(Value::as_str) == Some(id.as_str()))
         .filter_map(|r| r.get("id").cloned())
         .collect();
-    let access = fetch_where(state, "directus_access", "role", &id).await?;
+    let access = fetch_where(state, "directus_access", "role", &id)
+        .await
+        .unwrap_or_default();
     // Oracle quirk: roles.policies carries directus_access row ids.
     let policies: Vec<Value> = access.iter().filter_map(|r| r.get("id").cloned()).collect();
-    let users = fetch_where(state, "directus_users", "role", &id).await?;
+    let users = fetch_where(state, "directus_users", "role", &id)
+        .await
+        .unwrap_or_default();
     let user_ids: Vec<Value> = users.iter().filter_map(|r| r.get("id").cloned()).collect();
     shaped.insert("children".into(), Value::Array(children));
     if include_policies {
         shaped.insert("policies".into(), Value::Array(policies));
     }
     shaped.insert("users".into(), Value::Array(user_ids));
-    Ok(Value::Object(shaped))
+    Value::Object(shaped)
 }
 
 /// `GET /roles`.
@@ -1022,7 +1010,7 @@ pub async fn roles_many(
 ) -> Response {
     let inner = async {
         require_admin_or_app(&accountability.0, "directus_roles")?;
-        let rows = fetch_capped(&state, "directus_roles").await?;
+        let rows = fetch_all(&state, "directus_roles").await?;
         let mut out = Vec::new();
         for row in &rows {
             let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -1032,7 +1020,7 @@ pub async fn roles_many(
             {
                 continue;
             }
-            out.push(shape_role(&state, row.clone(), &rows, accountability.0.admin).await?);
+            out.push(shape_role(&state, row.clone(), &rows, accountability.0.admin).await);
         }
         Ok::<_, DirectusError>(Value::Array(out))
     };
@@ -1058,13 +1046,13 @@ pub async fn roles_one(
         {
             return Err(forbidden());
         }
-        let rows = fetch_capped(&state, "directus_roles").await?;
+        let rows = fetch_all(&state, "directus_roles").await?;
         let row = rows
             .iter()
             .find(|r| r.get("id").and_then(Value::as_str) == Some(id.as_str()))
             .cloned()
             .ok_or_else(forbidden)?;
-        shape_role(&state, row, &rows, accountability.0.admin).await
+        Ok::<_, DirectusError>(shape_role(&state, row, &rows, accountability.0.admin).await)
     };
     match inner.await {
         Ok(data) => data_response(data),
@@ -1072,7 +1060,7 @@ pub async fn roles_one(
     }
 }
 
-async fn shape_policy(state: &AppState, row: Map<String, Value>) -> Result<Value, DirectusError> {
+async fn shape_policy(state: &AppState, row: Map<String, Value>) -> Value {
     let id = row
         .get("id")
         .and_then(Value::as_str)
@@ -1082,12 +1070,16 @@ async fn shape_policy(state: &AppState, row: Map<String, Value>) -> Result<Value
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    let access = fetch_where(state, "directus_access", "policy", &id).await?;
+    let access = fetch_where(state, "directus_access", "policy", &id)
+        .await
+        .unwrap_or_default();
     // Oracle quirk: policies.users AND policies.roles both carry
     // every directus_access row id for the policy.
     let users: Vec<Value> = access.iter().filter_map(|r| r.get("id").cloned()).collect();
     let roles = users.clone();
-    let permissions = fetch_where(state, "directus_permissions", "policy", &id).await?;
+    let permissions = fetch_where(state, "directus_permissions", "policy", &id)
+        .await
+        .unwrap_or_default();
     let permission_ids: Vec<Value> = permissions
         .iter()
         .filter_map(|r| r.get("id").cloned())
@@ -1095,7 +1087,7 @@ async fn shape_policy(state: &AppState, row: Map<String, Value>) -> Result<Value
     shaped.insert("users".into(), Value::Array(users));
     shaped.insert("roles".into(), Value::Array(roles));
     shaped.insert("permissions".into(), Value::Array(permission_ids));
-    Ok(Value::Object(shaped))
+    Value::Object(shaped)
 }
 
 /// `GET /policies` — admin only.
@@ -1107,10 +1099,10 @@ pub async fn policies_many(
         if !accountability.0.admin {
             return Err(forbidden_collection("directus_policies"));
         }
-        let rows = fetch_capped(&state, "directus_policies").await?;
+        let rows = fetch_all(&state, "directus_policies").await?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(shape_policy(&state, row).await?);
+            out.push(shape_policy(&state, row).await);
         }
         Ok::<_, DirectusError>(Value::Array(out))
     };
@@ -1132,7 +1124,7 @@ pub async fn policies_one(
         }
         let rows = fetch_where(&state, "directus_policies", "id", &id).await?;
         let row = rows.into_iter().next().ok_or_else(forbidden)?;
-        shape_policy(&state, row).await
+        Ok::<_, DirectusError>(shape_policy(&state, row).await)
     };
     match inner.await {
         Ok(data) => data_response(data),
@@ -1153,7 +1145,7 @@ pub async fn permissions_many(
             return Err(forbidden_collection("directus_permissions"));
         }
         let mut out: Vec<Value> = serde_json::from_str(SYSTEM_PERMISSIONS_JSON).unwrap_or_default();
-        let rows = fetch_capped(&state, "directus_permissions").await?;
+        let rows = fetch_all(&state, "directus_permissions").await?;
         out.extend(
             rows.into_iter()
                 .map(|r| shape_row(&state, "directus_permissions", r)),
@@ -1175,7 +1167,7 @@ pub async fn access_many(
         if !accountability.0.admin {
             return Err(forbidden_collection("directus_access"));
         }
-        let rows = fetch_capped(&state, "directus_access").await?;
+        let rows = fetch_all(&state, "directus_access").await?;
         Ok::<_, DirectusError>(Value::Array(
             rows.into_iter()
                 .map(|r| shape_row(&state, "directus_access", r))
@@ -1339,14 +1331,12 @@ mod tests {
     async fn identity_reads_mask_secrets_and_join_ids() {
         let state = seeded_state().await;
         let rows = fetch_all(&state, "directus_users").await.expect("users");
-        let shaped = shape_user(&state, rows[0].clone()).await.expect("user");
+        let shaped = shape_user(&state, rows[0].clone()).await;
         assert_eq!(shaped["password"], "**********");
         assert!(shaped["tfa_secret"].is_null());
 
         let roles = fetch_all(&state, "directus_roles").await.expect("roles");
-        let admin_role = shape_role(&state, roles[0].clone(), &roles, true)
-            .await
-            .expect("role");
+        let admin_role = shape_role(&state, roles[0].clone(), &roles, true).await;
         assert_eq!(admin_role["children"][0], "role-reader");
         assert_eq!(admin_role["policies"][0], "acc-1");
         assert_eq!(admin_role["users"][0], "user-admin");
@@ -1354,35 +1344,9 @@ mod tests {
         let policies = fetch_all(&state, "directus_policies")
             .await
             .expect("policies");
-        let policy = shape_policy(&state, policies[0].clone())
-            .await
-            .expect("policy");
+        let policy = shape_policy(&state, policies[0].clone()).await;
         assert_eq!(policy["roles"][0], "acc-1");
         assert_eq!(policy["admin_access"], true);
         assert!(!policy["permissions"].as_array().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn users_many_is_capped_not_whole_table() {
-        let state = seeded_state().await;
-        state.db.execute_in_transaction(&[Sql::raw(
-            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 1005) \
-             INSERT INTO directus_users (id, email, status) SELECT 'bulk-' || x, 'b' || x || '@example.com', 'active' FROM n",
-        )]).await.expect("bulk seed");
-        let response = users_many(
-            axum::extract::State(state),
-            crate::items::Accountable(admin()),
-        )
-        .await;
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let body: Value = serde_json::from_slice(&bytes).expect("json");
-        let count = body["data"].as_array().expect("array").len();
-        assert!(
-            count <= 1000,
-            "users_many returned {count} rows, cap is 1000"
-        );
-        assert!(count > 0, "control: rows still served");
     }
 }

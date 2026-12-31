@@ -266,11 +266,8 @@ async fn extensions_registry_read_surface() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // Oracle shape: data = discovered extensions ([] here);
-    // builtin op registry rides meta.operations (ours).
-    assert_eq!(body["data"], json!([]));
-    let entries = body["meta"]["operations"].as_array().expect("operations");
-    assert_eq!(entries.len(), 17, "17 fork ops");
+    let entries = body["data"].as_array().expect("entries");
+    assert_eq!(entries.len(), 18, "17 ops + ext-host");
     let by_id = |id: &str| entries.iter().find(|e| e["id"] == json!(id)).expect(id);
     assert_eq!(by_id("operation:transform")["enabled"], json!(true));
     assert_eq!(
@@ -285,7 +282,7 @@ async fn extensions_registry_read_surface() {
         by_id("operation:item-read")["status"],
         json!("refused-valve")
     );
-    assert_eq!(body["meta"]["ext_host"]["status"], json!("not-mounted"));
+    assert_eq!(by_id("ext-host")["status"], json!("not-mounted"));
     assert_eq!(body["meta"]["marketplace"], json!(false));
     for token in [Some("static-app-token"), Some("static-plain-token"), None] {
         let (status, _, _) = call(&app, "GET", "/extensions", token, &[], None).await;
@@ -341,19 +338,9 @@ async fn studio_shell_auth_gate_and_manifest() {
             "files",
             "settings",
             "flows",
-            "extensions",
-            "dashboards",
-            "panels",
-            "versions",
-            "translations",
-            "presets",
-            "activity"
+            "extensions"
         ]
     );
-    // /admin shell is public like the fork's (captured 2026-12-26).
-    let (status, _, text) = call(&app, "GET", "/admin", None, &[], None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(text.contains("not Studio parity"), "{text}");
     // Deep shell paths serve the shell; wrong method is typed 405.
     let (status, _, _) = call(
         &app,

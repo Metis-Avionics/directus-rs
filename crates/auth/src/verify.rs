@@ -993,7 +993,7 @@ pub async fn fetch_policy_globals(
         app = app || admin || row_app;
         // No early break on admin: a later row may carry
         // enforce_tfa, and skipping it would silently drop the gate.
-        enforce_tfa = enforce_tfa || to_boolean(row.get("enforce_tfa"))?;
+        enforce_tfa = enforce_tfa || to_boolean(row.get("enforce_tfa"));
     }
 
     Ok(PolicyGlobals {

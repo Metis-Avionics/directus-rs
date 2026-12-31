@@ -9,23 +9,12 @@
 //! → 403 create-field refusal on `directus_files`, `GET /files/tus`
 //! → plain `FORBIDDEN`.
 //!
-//! Metadata shape RESOLVED 2026-12-26 (fresh-fixture black-box
-//! capture, lane `tus-probe*.log`): pairs are joined by `,` with
-//! NO following space (comma-tab also accepted); `, ` is refused
-//! 400 with the JSON `INVALID_METADATA` envelope. That separator
-//! quirk — not the key set — caused every earlier probe failure
-//! (all used `, `). `filename_download` is required: missing it
-//! (incl. `filename`-only) is 400 plain-text `INVALID_METADATA`.
-//! Canonical client metadata is `{filename_download, type}` raw
-//! string values, base64 per pair. Location is
-//! `//files/tus/<32-hex>`; wrong offset is 409
-//! `Upload-Offset conflict`; unknown PATCH/DELETE id is 404
-//! `The file for this url was not found`; HEAD after completion
-//! 404. Intentional divergences, ledgered: `id`/`replace_id`
-//! metadata never replaces an existing row (fresh row always —
-//! the 11.17.4 replace path carries a known cross-user overwrite
-//! advisory), and a non-local/unconfigured `storage` metadata
-//! value valves typed where the oracle accepts creation.
+//! Unresolved oracle cell: every probed admin create metadata shape
+//! (standard tus `filename`/`type`, file-field keys, JSON values,
+//! id-bearing variants — lane probe logs) returned 400
+//! `INVALID_METADATA` on 11.17.4. This implementation follows the
+//! tus 1.0.0 protocol instead of replicating that refusal; the
+//! differential ledgers the cell, no parity claimed there.
 //!
 //! Fail-closed: admin-only legs (files-create posture; app-access
 //! without a files grant refuses with the oracle field shape),
@@ -113,40 +102,25 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-/// Why metadata parsing refused, in oracle shape: comma-space
-/// separator → JSON envelope; everything else → plain text.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum MetadataRefusal {
-    /// `, ` separator (oracle pre-validation, JSON envelope).
-    CommaSpace,
-    /// Any other invalid shape (plain-text tus refusal).
-    Plain,
-}
-
-pub(crate) fn parse_metadata(raw: &str) -> Result<Map<String, Value>, MetadataRefusal> {
+pub(crate) fn parse_metadata(raw: &str) -> Result<Map<String, Value>, ()> {
     let mut out = Map::new();
-    for (index, pair) in raw.split(',').enumerate() {
-        // Oracle quirk (captured): a space after the comma refuses
-        // the whole header; a tab is accepted.
-        if index > 0 && pair.starts_with(' ') {
-            return Err(MetadataRefusal::CommaSpace);
-        }
+    for pair in raw.split(',') {
         let pair = pair.trim();
         if pair.is_empty() {
-            return Err(MetadataRefusal::Plain);
+            return Err(());
         }
         let (key, value) = match pair.split_once(' ') {
             Some((k, v)) => (k.trim(), v.trim()),
             None => (pair, ""),
         };
         if key.is_empty() || key.contains([' ', ',']) || out.contains_key(key) {
-            return Err(MetadataRefusal::Plain);
+            return Err(());
         }
         let decoded = if value.is_empty() {
             String::new()
         } else {
-            let bytes = base64_decode(value).map_err(|_| MetadataRefusal::Plain)?;
-            String::from_utf8(bytes).map_err(|_| MetadataRefusal::Plain)?
+            let bytes = base64_decode(value)?;
+            String::from_utf8(bytes).map_err(|_| ())?
         };
         // Directus metadata values may be JSON-encoded scalars.
         let parsed = serde_json::from_str::<Value>(&decoded)
@@ -156,7 +130,7 @@ pub(crate) fn parse_metadata(raw: &str) -> Result<Map<String, Value>, MetadataRe
         out.insert(key.to_owned(), parsed);
     }
     if out.is_empty() {
-        return Err(MetadataRefusal::Plain);
+        return Err(());
     }
     Ok(out)
 }
@@ -167,7 +141,6 @@ fn tus_dir(state: &AppState) -> PathBuf {
 
 fn valid_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok()
-        || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -201,8 +174,7 @@ fn require_admin(
         return Ok(());
     }
     let cols = columns(state, "directus_files");
-    let mut fields: Vec<String> = meta.keys().filter(|k| cols.contains(k)).cloned().collect();
-    fields.sort();
+    let fields: Vec<String> = meta.keys().filter(|k| cols.contains(k)).cloned().collect();
     let fields = if fields.is_empty() {
         "type".to_owned()
     } else {
@@ -276,46 +248,14 @@ pub async fn tus_create(
         .unwrap_or("");
     let metadata = match parse_metadata(metadata_raw) {
         Ok(m) => m,
-        Err(MetadataRefusal::CommaSpace) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({"errors": [{
-                    "message": METADATA_INVALID,
-                    "extensions": {"code": "INVALID_METADATA"}
-                }]})),
-            )
-                .into_response();
-        }
-        Err(MetadataRefusal::Plain) => {
-            return tus_text(StatusCode::BAD_REQUEST, METADATA_INVALID);
-        }
+        Err(()) => return tus_text(StatusCode::BAD_REQUEST, METADATA_INVALID),
     };
-    // filename_download is required (captured): filename-only,
-    // type-only, id-only all refuse plain-text INVALID_METADATA.
-    if !metadata
-        .get("filename_download")
-        .is_some_and(|v| v.as_str().is_some_and(|n| !n.is_empty()))
-    {
-        return tus_text(StatusCode::BAD_REQUEST, METADATA_INVALID);
-    }
     if let Err(r) = require_admin(&state, &acc.0, &metadata) {
         return r;
     }
-    // Storage-driver valve: metadata naming a non-local or
-    // unconfigured location refuses typed at creation, never
-    // silently lands on local disk (see crate::storage). Advisory
-    // note: id/replace_id metadata keys are NOT honoured as a
-    // replace target here — completion always creates a fresh row
-    // (the 11.17.4 replace path carries a known cross-user
-    // overwrite advisory; byte-parity must not inherit it).
-    if let Err(valve) = crate::storage::check_tus_location(
-        &state.config.storage_locations,
-        metadata.get("storage").and_then(Value::as_str),
-    ) {
-        return error_response(&DirectusError::InvalidPayload { reason: valve });
-    }
     let filename = metadata
-        .get("filename_download")
+        .get("filename")
+        .or_else(|| metadata.get("filename_download"))
         .and_then(Value::as_str)
         .and_then(|n| sanitise_download_name(n).ok())
         .unwrap_or_else(|| "file".to_owned());
@@ -330,8 +270,7 @@ pub async fn tus_create(
             "Upload-Offset exceeds Upload-Length\n",
         );
     }
-    // Oracle upload id shape: 32 lowercase hex, no dashes.
-    let id = uuid::Uuid::new_v4().simple().to_string();
+    let id = uuid::Uuid::new_v4().to_string();
     let dir = tus_dir(&state);
     if std::fs::create_dir_all(&dir).is_err() {
         return error_response(&DirectusError::NotImplemented);
@@ -348,18 +287,12 @@ pub async fn tus_create(
     {
         return error_response(&DirectusError::NotImplemented);
     }
-    let mut response = (
-        StatusCode::CREATED,
-        [(header::CONTENT_TYPE, "text/plain;charset=UTF-8")],
-        "",
-    )
-        .into_response();
+    let mut response = StatusCode::CREATED.into_response();
     let headers_out = response.headers_mut();
     headers_out.insert(
         header::LOCATION,
-        // Oracle Location carries a double slash (captured).
-        header::HeaderValue::from_str(&format!("//files/tus/{id}"))
-            .unwrap_or_else(|_| header::HeaderValue::from_static("//files/tus")),
+        header::HeaderValue::from_str(&format!("/files/tus/{id}"))
+            .unwrap_or_else(|_| header::HeaderValue::from_static("/files/tus")),
     );
     headers_out.insert(
         header::HeaderName::from_static("tus-resumable"),
@@ -413,32 +346,23 @@ async fn finalize(
     let mime = sniff_type(&bytes)
         .map(str::to_owned)
         .unwrap_or_else(|| meta.mime.clone());
-    // Oracle title derivation (captured): capitalise the first
-    // character of filename_download whole ("tus.text" ->
-    // "Tus.text"), extension included.
-    let mut chars = meta.filename.chars();
+    let stem = meta
+        .filename
+        .rsplit_once('.')
+        .map(|(s, _)| s.to_owned())
+        .unwrap_or_else(|| meta.filename.clone());
+    let mut chars = stem.chars();
     let title = match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => meta.filename.clone(),
+        None => stem,
     };
     let mut payload = Map::new();
     for (k, v) in &meta.metadata {
         payload.insert(k.clone(), v.clone());
     }
     payload.remove("filename");
-    payload.remove("id");
-    payload.remove("replace_id");
     payload.insert("id".into(), Value::String(file_id.clone()));
-    payload.insert(
-        "storage".into(),
-        Value::String(
-            crate::storage::check_upload_location(
-                &state.config.storage_locations,
-                meta.metadata.get("storage").and_then(Value::as_str),
-            )
-            .unwrap_or_else(|_| "local".into()),
-        ),
-    );
+    payload.insert("storage".into(), Value::String("local".into()));
     payload.insert("filename_disk".into(), Value::String(filename_disk.clone()));
     payload.insert(
         "filename_download".into(),
@@ -533,10 +457,7 @@ pub async fn tus_patch(
         return tus_text(StatusCode::UNSUPPORTED_MEDIA_TYPE, "");
     }
     let Some((meta, offset)) = load_meta(&state, &id) else {
-        return tus_text(
-            StatusCode::NOT_FOUND,
-            "The file for this url was not found\n",
-        );
+        return tus_text(StatusCode::NOT_FOUND, "");
     };
     if let Err(r) = require_admin(&state, &acc.0, &meta.metadata) {
         return r;
@@ -546,7 +467,7 @@ pub async fn tus_patch(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     if claimed != Some(offset) {
-        return tus_text(StatusCode::CONFLICT, "Upload-Offset conflict\n");
+        return tus_text(StatusCode::CONFLICT, "");
     }
     let new_offset = offset + raw.len() as u64;
     if new_offset > state.config.files_max_upload_bytes
@@ -612,10 +533,7 @@ pub async fn tus_delete(
         return r;
     }
     let Some((meta, _)) = load_meta(&state, &id) else {
-        return tus_text(
-            StatusCode::NOT_FOUND,
-            "The file for this url was not found\n",
-        );
+        return tus_text(StatusCode::NOT_FOUND, "");
     };
     if let Err(r) = require_admin(&state, &acc.0, &meta.metadata) {
         return r;
@@ -644,34 +562,16 @@ mod tests {
             "1" => "MQ==".to_owned(),
             _ => "Mg==".to_owned(),
         };
-        // Canonical oracle shape: comma, NO space.
         let meta = parse_metadata(&format!(
-            "filename_download {},type {}",
+            "filename {}, type {}",
             enc("tus.txt"),
             enc("text/plain")
         ))
         .expect("metadata");
-        assert_eq!(meta["filename_download"], Value::String("tus.txt".into()));
+        assert_eq!(meta["filename"], Value::String("tus.txt".into()));
         assert_eq!(meta["type"], Value::String("text/plain".into()));
-        // Comma-tab accepted; comma-space is the JSON-envelope refusal.
-        assert!(
-            parse_metadata(&format!(
-                "filename_download {},\ttype {}",
-                enc("tus.txt"),
-                enc("text/plain")
-            ))
-            .is_ok()
-        );
-        assert_eq!(
-            parse_metadata(&format!(
-                "filename_download {}, type {}",
-                enc("tus.txt"),
-                enc("text/plain")
-            )),
-            Err(MetadataRefusal::CommaSpace)
-        );
         assert!(parse_metadata("").is_err());
-        assert!(parse_metadata("filename_download !!!not-base64!!!").is_err());
-        assert!(parse_metadata(&format!("a {},a {}", enc("1"), enc("2"))).is_err());
+        assert!(parse_metadata("filename !!!not-base64!!!").is_err());
+        assert!(parse_metadata(&format!("a {}, a {}", enc("1"), enc("2"))).is_err());
     }
 }

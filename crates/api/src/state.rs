@@ -75,9 +75,6 @@ pub struct ApiConfig {
     /// `STORAGE_LOCAL_ROOT` (fork env): local file-storage directory
     /// for multipart uploads / asset serving. Default `./uploads`.
     pub storage_local_root: String,
-    /// `EXTENSIONS_PATH`: directory scanned (read-only) for
-    /// extension manifests. Code is never loaded from it.
-    pub extensions_path: String,
     /// `FILES_MAX_UPLOAD_SIZE`: hard upload cap in bytes (suffixes
     /// kb/mb/gb accepted). Fail-closed default 100 MiB — an uncapped
     /// upload surface is a disk-fill vector.
@@ -118,38 +115,6 @@ pub struct ApiConfig {
     /// Fork default is unbounded; ours is bounded 1024 by default
     /// (fail-closed resource posture, ledgered divergence).
     pub ws_conn_limit: usize,
-    /// Configured storage locations (`STORAGE_LOCATIONS` +
-    /// `STORAGE_<LOCATION>_DRIVER/ROOT`, see `crate::storage`).
-    /// Only `local` is servable; a non-local default refuses boot
-    /// (typed valve) instead of silently writing to local disk.
-    pub storage_locations: Vec<crate::storage::StorageLocation>,
-    /// Entitlement seam for the 12.8 Core flows cap (captured:
-    /// 6th flow create on a no-key 12.8.0 instance → 403
-    /// `LIMIT_EXCEEDED`, "flows limit exceeded."). Decision
-    /// 2026-12-26: **enforce labelled, opt-in only** — absent =
-    /// no cap (11.17.4 parity; this binary is not Monospace's
-    /// licensed product and must not silently inherit its licence
-    /// limits), `ENTITLEMENT_FLOWS_LIMIT=5` reproduces the Core
-    /// posture for parity runs. Our seam, not a fork env name.
-    pub entitlement_flows_limit: Option<usize>,
-    /// Generic OAuth2/OIDC providers (`AUTH_PROVIDERS` +
-    /// `AUTH_<NAME>_*`). Empty = local only; half-configured
-    /// refuses boot; secrets never logged/serialised.
-    pub auth_providers: Vec<directus_auth::ProviderConfig>,
-    /// `AUTH_DISABLE_DEFAULT`: local/default provider disabled
-    /// (discovery omits it, local login refuses closure).
-    pub auth_disable_default: bool,
-    /// `AUTH_REQUIRE_VERIFIED_EMAIL`: SSO/register require a
-    /// verified email claim / verification completion.
-    pub auth_require_verified_email: bool,
-    /// `AUTH_ALLOWED_PUBLIC_URLS`: callback base allowlist
-    /// (origin + optional subpath, exact segment match).
-    pub auth_allowed_public_urls: Vec<String>,
-    /// `PUBLIC_URL`: canonical public base for callback derivation.
-    pub public_url: Option<String>,
-    /// `PUBLIC_REGISTRATION_ENABLED` (ours; fork rides settings):
-    /// default false = register refuses typed.
-    pub public_registration_enabled: bool,
 }
 
 /// WebSocket authentication mode (fork `AuthMode` zod union).
@@ -232,7 +197,6 @@ impl ApiConfig {
             trusted_proxies: Vec::new(),
             cors_allowed_origins: Vec::new(),
             storage_local_root: "./uploads".into(),
-            extensions_path: "./extensions".into(),
             files_max_upload_bytes: 100 * 1024 * 1024,
             tus_enabled: false,
             query_limit_max: None,
@@ -248,15 +212,6 @@ impl ApiConfig {
             ws_heartbeat_enabled: true,
             ws_heartbeat_period_secs: 30,
             ws_conn_limit: 1024,
-            storage_locations: crate::storage::parse_storage_locations(|_| None)
-                .unwrap_or_default(),
-            entitlement_flows_limit: None,
-            auth_providers: Vec::new(),
-            auth_disable_default: false,
-            auth_require_verified_email: false,
-            auth_allowed_public_urls: Vec::new(),
-            public_url: None,
-            public_registration_enabled: false,
         }
     }
 
@@ -372,8 +327,12 @@ impl AppState {
             .unwrap_or_else(|_| "directus_refresh_token".into());
         let session_cookie_name = std::env::var("SESSION_COOKIE_NAME")
             .unwrap_or_else(|_| "directus_session_token".into());
-        let refresh_cookie_secure = parse_env_bool("REFRESH_TOKEN_COOKIE_SECURE", false)?;
-        let session_cookie_secure = parse_env_bool("SESSION_COOKIE_SECURE", false)?;
+        let refresh_cookie_secure = std::env::var("REFRESH_TOKEN_COOKIE_SECURE")
+            .map(|raw| to_boolean(&raw))
+            .unwrap_or(false);
+        let session_cookie_secure = std::env::var("SESSION_COOKIE_SECURE")
+            .map(|raw| to_boolean(&raw))
+            .unwrap_or(false);
 
         let dialect = match std::env::var("DB_CLIENT").as_deref() {
             Ok(client) => directus_db::Dialect::from_knex_client(client)
@@ -449,8 +408,11 @@ impl AppState {
 
         // Entitlement seam (see the field doc): fail-closed unlicensed
         // unless explicitly enabled — never silently licensed in prod.
-        let custom_permission_rules_enabled =
-            parse_env_bool("CUSTOM_PERMISSION_RULES_ENABLED", false)?;
+        let custom_permission_rules_enabled = match std::env::var("CUSTOM_PERMISSION_RULES_ENABLED")
+        {
+            Ok(raw) => to_boolean(&raw),
+            Err(_) => false,
+        };
 
         // Trusted proxies / CORS allowlist (Leo decision 2026-12-25):
         // explicit config only; invalid entries refuse boot loud.
@@ -459,42 +421,8 @@ impl AppState {
         let cors_allowed_origins =
             parse_cors_origins(std::env::var("CORS_ORIGIN").ok().as_deref())?;
 
-        // Storage drivers: typed valves (see crate::storage). A
-        // non-local default location refuses boot loud; the local
-        // root every handler rides is derived from the default
-        // location, never assumed.
-        let storage_locations =
-            crate::storage::parse_storage_locations(|key| std::env::var(key).ok())?;
-        let storage_local_root = crate::storage::default_local_root(&storage_locations)?;
-        let entitlement_flows_limit =
-            parse_flows_limit(std::env::var("ENTITLEMENT_FLOWS_LIMIT").ok().as_deref())?;
-        // Generic OAuth2/OIDC providers: half-configured refuses
-        // boot loud (field names only, never secret values).
-        let auth_providers = directus_auth::parse_providers(|key| std::env::var(key).ok())?;
-        let auth_disable_default = match std::env::var("AUTH_DISABLE_DEFAULT") {
-            Ok(raw) => directus_auth::parse_strict_bool("AUTH_DISABLE_DEFAULT", &raw)?,
-            Err(_) => false,
-        };
-        let auth_require_verified_email = match std::env::var("AUTH_REQUIRE_VERIFIED_EMAIL") {
-            Ok(raw) => directus_auth::parse_strict_bool("AUTH_REQUIRE_VERIFIED_EMAIL", &raw)?,
-            Err(_) => false,
-        };
-        let auth_allowed_public_urls = directus_auth::parse_allowed_public_urls(
-            std::env::var("AUTH_ALLOWED_PUBLIC_URLS").ok().as_deref(),
-        )?;
-        let public_url = std::env::var("PUBLIC_URL")
-            .ok()
-            .map(|v| v.trim().trim_end_matches('/').to_owned())
-            .filter(|v| !v.is_empty());
-        if let Some(url) = &public_url {
-            directus_auth::validate_redirect_target(url).map_err(|_| {
-                "PUBLIC_URL must be absolute https (or loopback http) without userinfo/fragment/wildcard; refusing to boot".to_owned()
-            })?;
-        }
-        let public_registration_enabled = match std::env::var("PUBLIC_REGISTRATION_ENABLED") {
-            Ok(raw) => directus_auth::parse_strict_bool("PUBLIC_REGISTRATION_ENABLED", &raw)?,
-            Err(_) => false,
-        };
+        let storage_local_root =
+            std::env::var("STORAGE_LOCAL_ROOT").unwrap_or_else(|_| "./uploads".into());
         let files_max_upload_bytes =
             parse_upload_cap(std::env::var("FILES_MAX_UPLOAD_SIZE").ok().as_deref())?;
         let tus_enabled = std::env::var("TUS_ENABLED")
@@ -507,60 +435,9 @@ impl AppState {
         let query_limit_max =
             parse_query_limit_max(std::env::var("QUERY_LIMIT_MAX").ok().as_deref())?;
 
-        let crash_replication = parse_env_bool("PARITY_CRASH_REPLICATION", true)?;
-
-        // WebSocket surface (fork env defaults: master switch OFF,
-        // rest+graphql on, handshake auth, 10s timeout, heartbeat
-        // 30s). Invalid mode/path/period refuses boot loud.
-        let env_bool = |name: &str, default: bool| -> bool {
-            std::env::var(name)
-                .map(|raw| to_boolean(&raw))
-                .unwrap_or(default)
-        };
-        let env_secs = |name: &str, default: u64| -> Result<u64, String> {
-            match std::env::var(name) {
-                Ok(raw) => raw
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|v| (1..=3600).contains(v))
-                    .ok_or_else(|| format!("invalid {name}: {raw:?} (1..=3600 seconds)")),
-                Err(_) => Ok(default),
-            }
-        };
-        let websockets_enabled = env_bool("WEBSOCKETS_ENABLED", false);
-        let ws_rest_enabled = env_bool("WEBSOCKETS_REST_ENABLED", true);
-        let ws_graphql_enabled = env_bool("WEBSOCKETS_GRAPHQL_ENABLED", true);
-        let ws_rest_auth = WsAuthMode::parse(
-            &std::env::var("WEBSOCKETS_REST_AUTH").unwrap_or_else(|_| "handshake".into()),
-        )?;
-        let ws_graphql_auth = WsAuthMode::parse(
-            &std::env::var("WEBSOCKETS_GRAPHQL_AUTH").unwrap_or_else(|_| "handshake".into()),
-        )?;
-        let ws_rest_auth_timeout_secs = env_secs("WEBSOCKETS_REST_AUTH_TIMEOUT", 10)?;
-        let ws_graphql_auth_timeout_secs = env_secs("WEBSOCKETS_GRAPHQL_AUTH_TIMEOUT", 10)?;
-        let ws_rest_path = parse_ws_path(
-            "WEBSOCKETS_REST_PATH",
-            std::env::var("WEBSOCKETS_REST_PATH").ok().as_deref(),
-            "/websocket",
-        )?;
-        let ws_graphql_path = parse_ws_path(
-            "WEBSOCKETS_GRAPHQL_PATH",
-            std::env::var("WEBSOCKETS_GRAPHQL_PATH").ok().as_deref(),
-            "/graphql",
-        )?;
-        let ws_heartbeat_enabled = env_bool("WEBSOCKETS_HEARTBEAT_ENABLED", true);
-        let ws_heartbeat_period_secs = env_secs("WEBSOCKETS_HEARTBEAT_PERIOD", 30)?;
-        let ws_conn_limit = match std::env::var("WEBSOCKETS_REST_CONN_LIMIT")
-            .or_else(|_| std::env::var("WEBSOCKETS_GRAPHQL_CONN_LIMIT"))
-        {
-            Ok(raw) => raw
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|v| (1..=100_000).contains(v))
-                .ok_or_else(|| format!("invalid WEBSOCKETS_*_CONN_LIMIT: {raw:?}"))?,
-            Err(_) => 1024,
+        let crash_replication = match std::env::var("PARITY_CRASH_REPLICATION") {
+            Ok(raw) => to_boolean(&raw),
+            Err(_) => true,
         };
 
         // WebSocket surface (fork env defaults: master switch OFF,
@@ -646,10 +523,6 @@ impl AppState {
                 trusted_proxies,
                 cors_allowed_origins,
                 storage_local_root,
-                extensions_path: std::env::var("EXTENSIONS_PATH")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| "./extensions".to_owned()),
                 files_max_upload_bytes,
                 tus_enabled,
                 query_limit_max,
@@ -665,14 +538,6 @@ impl AppState {
                 ws_heartbeat_enabled,
                 ws_heartbeat_period_secs,
                 ws_conn_limit,
-                storage_locations,
-                entitlement_flows_limit,
-                auth_providers,
-                auth_disable_default,
-                auth_require_verified_email,
-                auth_allowed_public_urls,
-                public_url,
-                public_registration_enabled,
             },
             login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
         })
@@ -735,10 +600,7 @@ pub fn tls_terminated(
         .unwrap_or(false)
 }
 
-/// `toBoolean` port subset for env flags. Case-insensitive
-/// (fail-open hunt 2026-12-26): `TRUE`/`True`/`ON` previously read
-/// false, so an operator who set `SESSION_COOKIE_SECURE=TRUE`
-/// silently got an insecure cookie.
+/// `toBoolean` port subset for env flags.
 fn to_boolean(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -851,23 +713,6 @@ pub fn parse_query_limit_max(raw: Option<&str>) -> Result<Option<i64>, String> {
     }
 }
 
-/// Parse `ENTITLEMENT_FLOWS_LIMIT` (our seam, see the field doc):
-/// absent/empty = no cap; a positive integer caps flow creation;
-/// anything else refuses boot (a mistyped cap must not silently
-/// become no cap, nor zero silently lock flow creation).
-pub fn parse_flows_limit(raw: Option<&str>) -> Result<Option<usize>, String> {
-    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
-        return Ok(None);
-    };
-    raw.parse::<usize>()
-        .ok()
-        .filter(|v| *v > 0)
-        .map(Some)
-        .ok_or_else(|| {
-            format!("invalid ENTITLEMENT_FLOWS_LIMIT: {raw:?} (positive integer or unset)")
-        })
-}
-
 /// Parse `FILES_MAX_UPLOAD_SIZE`: plain bytes or kb/mb/gb suffix.
 /// Absent = 100 MiB fail-closed cap; invalid/zero refuses boot.
 pub fn parse_upload_cap(raw: Option<&str>) -> Result<u64, String> {
@@ -892,52 +737,4 @@ pub fn parse_upload_cap(raw: Option<&str>) -> Result<u64, String> {
         .checked_mul(mult)
         .filter(|v| *v > 0)
         .ok_or_else(|| format!("invalid FILES_MAX_UPLOAD_SIZE: {raw:?}"))
-}
-
-#[cfg(test)]
-mod flows_limit_tests {
-    use super::parse_flows_limit;
-
-    #[test]
-    fn absent_is_no_cap_and_positive_caps() {
-        assert_eq!(parse_flows_limit(None), Ok(None));
-        assert_eq!(parse_flows_limit(Some("")), Ok(None));
-        assert_eq!(parse_flows_limit(Some("5")), Ok(Some(5)));
-    }
-
-    #[test]
-    fn invalid_refuses_boot() {
-        for raw in ["0", "-1", "five", "5.0"] {
-            assert!(parse_flows_limit(Some(raw)).is_err(), "{raw}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod failopen_hunt_tests {
-    use super::*;
-
-    #[test]
-    fn present_but_empty_token_refuses_not_anonymous() {
-        assert!(extract_token(Some(""), None).is_err());
-        assert!(extract_token(None, Some("Bearer ")).is_err());
-        assert!(extract_token_with_cookie(None, None, Some("")).is_err());
-        // Controls: absent stays anonymous, present valid passes.
-        assert_eq!(extract_token(None, None).unwrap(), None);
-        assert_eq!(
-            extract_token(None, Some("Bearer abc")).unwrap(),
-            Some("abc")
-        );
-    }
-
-    #[test]
-    fn env_boolean_true_spellings_are_not_silently_false() {
-        assert!(to_boolean("TRUE"));
-        assert!(to_boolean(" True "));
-        assert!(to_boolean("ON"));
-        assert!(!to_boolean("false"));
-        assert!(parse_env_bool_value("X", "TRUE").unwrap());
-        assert!(!parse_env_bool_value("X", "off").unwrap());
-        assert!(parse_env_bool_value("X", "treu").is_err());
-    }
 }

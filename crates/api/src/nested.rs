@@ -1029,7 +1029,6 @@ async fn row_exists_simple(
             app: false,
             ip: String::new(),
             session: None,
-            share: None,
         },
         rows: std::sync::atomic::AtomicUsize::new(0),
     };

@@ -158,7 +158,7 @@ fn required_string(body: &Map<String, Value>, key: &str) -> Result<String, Direc
     }
 }
 
-/// `POST /utils/hash/generate` — oracle-open in 11.17.4.
+/// Unrouted since advisory hunt 2026-12-26 (GHSA-xw72). Do not mount.
 pub async fn hash_generate(raw: Bytes) -> Response {
     let run = || -> Result<Response, DirectusError> {
         let body = body_object(&raw)?;
@@ -173,7 +173,7 @@ pub async fn hash_generate(raw: Bytes) -> Response {
     run().unwrap_or_else(|e| error_response(&e))
 }
 
-/// `POST /utils/hash/verify` — oracle-open in 11.17.4.
+/// Unrouted since advisory hunt 2026-12-26 (GHSA-xw72). Do not mount.
 pub async fn hash_verify(raw: Bytes) -> Response {
     let run = || -> Result<Response, DirectusError> {
         let body = body_object(&raw)?;
@@ -594,17 +594,7 @@ async fn deliver_export(
         }
     }
     payload.insert("id".into(), Value::String(id.clone()));
-    payload.insert(
-        "storage".into(),
-        Value::String(
-            state
-                .config
-                .storage_locations
-                .first()
-                .map(|l| l.name.clone())
-                .unwrap_or_else(|| "local".into()),
-        ),
-    );
+    payload.insert("storage".into(), Value::String("local".into()));
     payload.insert("filename_disk".into(), Value::String(filename_disk));
     payload.insert("filename_download".into(), Value::String(filename.clone()));
     payload

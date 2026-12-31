@@ -489,25 +489,6 @@ pub(crate) async fn handle_create_one(
             accountability,
         )
         .await?;
-        // Publish root create post-commit (nested tree committed in
-        // nested.rs); child-collection events are a ledgered gap.
-        let primary = registry_schema
-            .collection(collection)
-            .map(|meta| meta.primary.clone())
-            .unwrap_or_else(|| "id".to_owned());
-        if let Some(key) = node.get(&primary).and_then(key_to_string) {
-            crate::websocket::publish_item_event(collection, "create", vec![key.clone()]);
-            crate::management::record_activity_revision(
-                state,
-                accountability,
-                "create",
-                collection,
-                &key,
-                Some(node.clone()),
-                Some(node.clone()),
-            )
-            .await;
-        }
         let mut payload_map = Map::new();
         payload_map.insert("data".to_owned(), node);
         return Ok((StatusCode::OK, Json(payload_map)).into_response());
@@ -550,29 +531,9 @@ pub(crate) async fn handle_create_one(
 
     let node = engine.create_one(collection, body).await?;
 
-    // WebSocket subscription event (fork bus `websocket.event`):
-    // published after the write commits, key = created primary key
-    // (read from the unmasked node; masking below is read-back only).
-    let primary = registry_schema
-        .collection(collection)
-        .map(|meta| meta.primary.clone())
-        .unwrap_or_else(|| "id".to_owned());
-    if let Some(key) = node.get(&primary).and_then(key_to_string) {
-        crate::websocket::publish_item_event(collection, "create", vec![key.clone()]);
-        crate::management::record_activity_revision(
-            state,
-            accountability,
-            "create",
-            collection,
-            &key,
-            Some(node.clone()),
-            Some(node.clone()),
-        )
-        .await;
-    }
-
-    // Create read-back masks to read-granted fields; no read grant
-    // = key-only (stricter union posture, ledgered divergence).
+    // Lane C race hunt: the create read-back is masked to
+    // read-granted fields like update's; a create-only principal
+    // receives only the new key, never ungranted column values.
     let node = match read_back_fields(state, &registry_schema, collection, accountability).await {
         Some(mask) => mask_read_back(node, &mask),
         None => {
@@ -587,6 +548,15 @@ pub(crate) async fn handle_create_one(
             Value::Object(only_key)
         }
     };
+    // WebSocket subscription event: published after commit,
+    // key = created primary key (masked node still carries it).
+    let primary = registry_schema
+        .collection(collection)
+        .map(|meta| meta.primary.clone())
+        .unwrap_or_else(|| "id".to_owned());
+    if let Some(key) = node.get(&primary).and_then(key_to_string) {
+        crate::websocket::publish_item_event(collection, "create", vec![key]);
+    }
 
     let mut payload_map = Map::new();
     payload_map.insert("data".to_owned(), node);
@@ -753,7 +723,13 @@ async fn resolve_query_keys(
         filter: query.filter.clone(),
         ..Default::default()
     };
-    let gate_outcome = run_gate(
+    // GHSA-2xcm-7h22-3m66 + fail-open hunt: gate errors must refuse,
+    // never default to empty rows (empty gate_rows = unrestricted
+    // merged permission filter in the engine). Filter evaluation
+    // also rides the READ gate: update/delete-by-query must not
+    // oracle hidden fields the caller cannot read. Concatenating
+    // write+read rows intersects their permission filters (_and).
+    let mut gate_rows = run_gate(
         state,
         registry_schema,
         collection,
@@ -761,12 +737,28 @@ async fn resolve_query_keys(
         action,
         &gate_query,
     )
-    .await
-    .unwrap_or_default();
+    .await?
+    .rows;
+    if !accountability.admin {
+        let read_rows = run_gate(
+            state,
+            registry_schema,
+            collection,
+            accountability,
+            READ_ACTION,
+            &gate_query,
+        )
+        .await?
+        .rows;
+        if read_rows.is_empty() {
+            return Err(DirectusError::Forbidden { reason: None });
+        }
+        gate_rows.extend(read_rows);
+    }
     let engine = directus_query::engine::Engine {
         db: &state.db,
         schema: registry_schema,
-        gate_rows: gate_outcome.rows,
+        gate_rows,
     };
     let rows = engine.read_by_query(collection, &query).await?;
     Ok(rows
@@ -927,29 +919,11 @@ async fn prepare_delete(
 /// `PATCH /items/:collection/:id` — updateOne → read-back envelope.
 pub async fn update_one(
     Path(path): Path<(String, String)>,
-    RawQuery(raw_query): RawQuery,
     State(state): State<AppState>,
     accountability: Accountable,
     Json(body): Json<Value>,
 ) -> Response {
     let (collection, key) = path;
-    if let Some(version_key) = version_param(raw_query.as_deref().unwrap_or("")) {
-        return handle_update_one_versioned(
-            &state,
-            &collection,
-            &key,
-            &version_key,
-            &body,
-            &accountability.0,
-        )
-        .await
-        .unwrap_or_else(|error| {
-            error_response(&resolve_valve(
-                &format!("PATCH /items/{collection}/:id"),
-                error,
-            ))
-        });
-    }
     handle_update_one(&state, &collection, &key, &body, &accountability.0)
         .await
         .unwrap_or_else(|error| {
@@ -958,70 +932,6 @@ pub async fn update_one(
                 error,
             ))
         })
-}
-
-/// Versioned write: record the patch into the version delta;
-/// main is untouched. Admin/app only (captured posture);
-/// unknown version refuses generic FORBIDDEN. Read-back is the
-/// merged main+delta node under the caller's read mask.
-pub(crate) async fn handle_update_one_versioned(
-    state: &AppState,
-    collection: &str,
-    key: &str,
-    version_key: &str,
-    body: &Value,
-    accountability: &Accountability,
-) -> Result<Response, DirectusError> {
-    if !accountability.admin && !accountability.app {
-        return Err(DirectusError::Forbidden { reason: None });
-    }
-    let (registry_schema, _) = state.schema.schema();
-    collection_exists(collection, &registry_schema)?;
-    assert_collection_active(collection, &registry_schema)?;
-    assert_not_system(collection)?;
-    let Value::Object(payload) = body else {
-        return Err(DirectusError::InvalidPayload {
-            reason: "No data was provided".into(),
-        });
-    };
-    let version = crate::versions::fetch_version_by_key(state, collection, key, version_key)
-        .await?
-        .ok_or(DirectusError::Forbidden { reason: None })?;
-    let version_id = version
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let primary = registry_schema
-        .collection(collection)
-        .map(|meta| meta.primary.clone())
-        .unwrap_or_else(|| "id".to_owned());
-    let patch: Map<String, Value> = payload
-        .iter()
-        .filter(|(field, _)| *field != &primary)
-        .map(|(field, value)| (field.clone(), value.clone()))
-        .collect();
-    let delta = crate::versions::record_delta(state, &version_id, &version, &patch).await?;
-    let Some(mask) = read_back_fields(state, &registry_schema, collection, accountability).await
-    else {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    };
-    let engine = directus_query::engine::Engine {
-        db: &state.db,
-        schema: &registry_schema,
-        gate_rows: Vec::new(),
-    };
-    let mut node = engine.read_back_by_key(collection, key).await?;
-    if let Value::Object(map) = &mut node {
-        for (field, value) in delta {
-            if map.contains_key(&field) {
-                map.insert(field, value);
-            }
-        }
-    }
-    let mut payload_map = Map::new();
-    payload_map.insert("data".to_owned(), mask_read_back(node, &mask));
-    Ok((StatusCode::OK, Json(payload_map)).into_response())
 }
 
 pub(crate) async fn handle_update_one(
@@ -1052,17 +962,6 @@ pub(crate) async fn handle_update_one(
             accountability,
         )
         .await?;
-        crate::websocket::publish_item_event(collection, "update", vec![key.to_owned()]);
-        crate::management::record_activity_revision(
-            state,
-            accountability,
-            "update",
-            collection,
-            key,
-            None,
-            Some(Value::Object(payload.clone())),
-        )
-        .await;
     } else if let Some(statement) = prepare_update(
         state,
         &registry_schema,
@@ -1083,23 +982,6 @@ pub(crate) async fn handle_update_one(
         )
         .await?;
         crate::websocket::publish_item_event(collection, "update", vec![key.to_owned()]);
-        // Revision data = full row after write (oracle shape).
-        let engine = directus_query::engine::Engine {
-            db: &state.db,
-            schema: &registry_schema,
-            gate_rows: Vec::new(),
-        };
-        let data = engine.read_back_by_key(collection, key).await.ok();
-        crate::management::record_activity_revision(
-            state,
-            accountability,
-            "update",
-            collection,
-            key,
-            data,
-            Some(Value::Object(payload.clone())),
-        )
-        .await;
     }
 
     // Oracle: missing-row admin PATCH and write-only PATCH are 204.
@@ -1218,9 +1100,6 @@ pub(crate) async fn handle_update_many(
 
     let mut statements = Vec::new();
     let mut applied_keys = Vec::new();
-    // Keys actually written (nested tree or batch statement) — the
-    // WS publish set; applied_keys also carries read-back-only rows.
-    let mut written_keys = Vec::new();
     for (key, payload) in &updates {
         if crate::nested::has_nested(&registry_schema, collection, payload) {
             // Nested rows execute as their own transaction tree each;
@@ -1236,7 +1115,6 @@ pub(crate) async fn handle_update_many(
             .await?;
             if applied {
                 applied_keys.push(key.clone());
-                written_keys.push(key.clone());
             }
         } else if let Some(statement) = prepare_update(
             state,
@@ -1250,7 +1128,6 @@ pub(crate) async fn handle_update_many(
         {
             statements.push(statement);
             applied_keys.push(key.clone());
-            written_keys.push(key.clone());
         } else if accountability.admin {
             // Missing admin row skipped silently (oracle); empty-payload
             // existing rows still read back below via applied check.
@@ -1277,25 +1154,8 @@ pub(crate) async fn handle_update_many(
         collection,
     )
     .await?;
-    let _ = wrote;
-    if !written_keys.is_empty() {
-        crate::websocket::publish_item_event(collection, "update", written_keys.clone());
-        for key in &written_keys {
-            let delta = updates
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, p)| Value::Object(p.clone()));
-            crate::management::record_activity_revision(
-                state,
-                accountability,
-                "update",
-                collection,
-                key,
-                None,
-                delta,
-            )
-            .await;
-        }
+    if wrote {
+        crate::websocket::publish_item_event(collection, "update", applied_keys.clone());
     }
 
     let engine = directus_query::engine::Engine {
@@ -1447,19 +1307,7 @@ pub(crate) async fn handle_delete(
     )
     .await?;
     if !applied_keys.is_empty() {
-        crate::websocket::publish_item_event(collection, "delete", applied_keys.clone());
-        for key in &applied_keys {
-            crate::management::record_activity_revision(
-                state,
-                accountability,
-                "delete",
-                collection,
-                key,
-                None,
-                None,
-            )
-            .await;
-        }
+        crate::websocket::publish_item_event(collection, "delete", applied_keys);
     }
 
     Ok(StatusCode::NO_CONTENT.into_response())

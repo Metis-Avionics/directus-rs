@@ -270,68 +270,6 @@ fn confined_path(state: &AppState, filename_disk: &str) -> Result<PathBuf, Direc
     Ok(path)
 }
 
-/// Resolve a storage location by row/config name.
-fn location_named<'a>(
-    state: &'a AppState,
-    name: Option<&str>,
-) -> Option<&'a crate::storage::StorageLocation> {
-    match name {
-        Some(name) => state
-            .config
-            .storage_locations
-            .iter()
-            .find(|l| l.name == name),
-        None => state.config.storage_locations.first(),
-    }
-}
-
-/// One SigV4 S3 operation. Errors are typed and carry no
-/// credential or signed-URL material.
-async fn s3_operation(
-    config: &crate::storage::S3Config,
-    method: &str,
-    filename_disk: &str,
-    payload: &[u8],
-) -> Result<Vec<u8>, DirectusError> {
-    let object_key = config
-        .object_key(filename_disk)
-        .ok_or_else(|| forbidden_collection(TABLE))?;
-    let unix_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_default();
-    let signed = crate::storage::sign_s3_request(config, method, &object_key, payload, unix_secs);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| DirectusError::NotImplemented)?;
-    let mut request = match method {
-        "PUT" => client.put(&signed.url).body(payload.to_vec()),
-        "GET" => client.get(&signed.url),
-        "DELETE" => client.delete(&signed.url),
-        _ => return Err(DirectusError::NotImplemented),
-    };
-    for (name, value) in &signed.headers {
-        request = request.header(name, value);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|_| DirectusError::NotImplemented)?;
-    if !response.status().is_success() {
-        return Err(DirectusError::NotImplemented);
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| DirectusError::NotImplemented)?;
-    if bytes.len() > 256 * 1024 * 1024 {
-        return Err(DirectusError::NotImplemented);
-    }
-    Ok(bytes.to_vec())
-}
-
 struct Upload {
     meta: Map<String, Value>,
     filename: String,
@@ -420,19 +358,6 @@ async fn store_upload(
     existing_id: Option<&str>,
 ) -> Result<Response, DirectusError> {
     let _guard = file_write_lock().lock().await;
-    // Storage-driver valve: an upload naming a non-local or
-    // unconfigured location refuses typed; it must never silently
-    // land on local disk under a "local" row (see crate::storage).
-    let requested_storage = upload
-        .meta
-        .get("storage")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let storage_name = crate::storage::check_upload_location(
-        &state.config.storage_locations,
-        requested_storage.as_deref(),
-    )
-    .map_err(invalid)?;
     let ext = extension_of(&upload.filename);
     let id = existing_id
         .map(str::to_owned)
@@ -442,9 +367,8 @@ async fn store_upload(
     } else {
         format!("{id}.{ext}")
     };
-    let location = location_named(state, Some(&storage_name)).cloned();
-    let s3_config = location.as_ref().and_then(|l| l.s3.clone());
     let root = storage_root(state);
+    std::fs::create_dir_all(&root).map_err(|_| DirectusError::NotImplemented)?;
     let path = confined_path(state, &filename_disk)?;
     // DOS-B-01 (threat hunt 2026-12-25): a replacement must not orphan
     // the previous blob. The disk name embeds the attacker-chosen
@@ -454,50 +378,37 @@ async fn store_upload(
     // BEFORE writing; delete it after the DB update lands, and keep
     // a backup of a same-name blob so a DB failure restores the
     // original bytes instead of deleting the only copy.
-    let previous_row = match existing_id {
-        Some(existing) => fetch_one(state, TABLE, existing).await?,
+    let previous_disk = match existing_id {
+        Some(existing) => fetch_one(state, TABLE, existing).await?.and_then(|r| {
+            r.get("filename_disk")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        }),
         None => None,
     };
-    let previous_disk = previous_row.as_ref().and_then(|r| {
-        r.get("filename_disk")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-    });
-    let previous_storage = previous_row
-        .as_ref()
-        .and_then(|r| r.get("storage").and_then(|v| v.as_str()).map(str::to_owned));
     // Write-then-rename so a crash never leaves a partial asset. The
     // tmp name is unique per upload (deterministic per-id names let
     // concurrent replacements of one file clobber each other).
-    if let Some(config) = &s3_config {
-        s3_operation(config, "PUT", &filename_disk, &upload.bytes).await?;
-    }
-    let backup = if s3_config.is_some() {
-        None
-    } else {
-        std::fs::create_dir_all(&root).map_err(|_| DirectusError::NotImplemented)?;
-        let tmp = root.join(format!(".upload-{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, &upload.bytes).map_err(|_| DirectusError::NotImplemented)?;
-        let backup = if path.exists() {
-            let backup = root.join(format!(".upload-{}.bak", uuid::Uuid::new_v4()));
-            if std::fs::rename(&path, &backup).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(DirectusError::NotImplemented);
-            }
-            Some(backup)
-        } else {
-            None
-        };
-        if let Err(e) = std::fs::rename(&tmp, &path) {
+    let tmp = root.join(format!(".upload-{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, &upload.bytes).map_err(|_| DirectusError::NotImplemented)?;
+    let backup = if path.exists() {
+        let backup = root.join(format!(".upload-{}.bak", uuid::Uuid::new_v4()));
+        if std::fs::rename(&path, &backup).is_err() {
             let _ = std::fs::remove_file(&tmp);
-            if let Some(backup) = &backup {
-                let _ = std::fs::rename(backup, &path);
-            }
-            let _ = e;
             return Err(DirectusError::NotImplemented);
         }
-        backup
+        Some(backup)
+    } else {
+        None
     };
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(backup) = &backup {
+            let _ = std::fs::rename(backup, &path);
+        }
+        let _ = e;
+        return Err(DirectusError::NotImplemented);
+    }
     let mime = sniff_type(&upload.bytes)
         .map(str::to_owned)
         .or(upload.declared_type.clone())
@@ -529,7 +440,7 @@ async fn store_upload(
             }
         });
     payload.insert("id".into(), Value::String(id.clone()));
-    payload.insert("storage".into(), Value::String(storage_name));
+    payload.insert("storage".into(), Value::String("local".into()));
     payload.insert("filename_disk".into(), Value::String(filename_disk.clone()));
     payload.insert(
         "filename_download".into(),
@@ -582,11 +493,7 @@ async fn store_upload(
         // Roll the blob back: remove the new bytes, restore the
         // same-name backup when there was one. The previous row
         // (and its blob) stay authoritative.
-        if let Some(config) = &s3_config {
-            let _ = s3_operation(config, "DELETE", &filename_disk, &[]).await;
-        } else {
-            let _ = std::fs::remove_file(&path);
-        }
+        let _ = std::fs::remove_file(&path);
         if let Some(backup) = &backup {
             let _ = std::fs::rename(backup, &path);
         }
@@ -599,13 +506,9 @@ async fn store_upload(
     }
     if let Some(previous) = &previous_disk
         && *previous != filename_disk
+        && let Ok(previous_path) = confined_path(state, previous)
     {
-        let prev_s3 = location_named(state, previous_storage.as_deref()).and_then(|l| l.s3.clone());
-        if let Some(config) = prev_s3 {
-            let _ = s3_operation(&config, "DELETE", previous, &[]).await;
-        } else if let Ok(previous_path) = confined_path(state, previous) {
-            let _ = std::fs::remove_file(previous_path);
-        }
+        let _ = std::fs::remove_file(previous_path);
     }
     let row = fetch_one(state, TABLE, &id)
         .await?
@@ -678,18 +581,11 @@ pub async fn files_delete(
             .get("filename_disk")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        let storage = row
-            .get("storage")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
         crate::management::delete_row_pub(&state, TABLE, &id).await?;
-        if let Some(disk) = disk {
-            let s3 = location_named(&state, storage.as_deref()).and_then(|l| l.s3.clone());
-            if let Some(config) = s3 {
-                let _ = s3_operation(&config, "DELETE", &disk, &[]).await;
-            } else if let Ok(path) = confined_path(&state, &disk) {
-                let _ = std::fs::remove_file(path);
-            }
+        if let Some(disk) = disk
+            && let Ok(path) = confined_path(&state, &disk)
+        {
+            let _ = std::fs::remove_file(path);
         }
         Ok::<_, DirectusError>(StatusCode::NO_CONTENT.into_response())
     };
@@ -906,16 +802,8 @@ pub async fn assets_one(
             .get("filename_disk")
             .and_then(|v| v.as_str())
             .ok_or_else(asset_forbidden)?;
-        let storage = row.get("storage").and_then(|v| v.as_str());
-        let s3 = location_named(&state, storage).and_then(|l| l.s3.clone());
-        let bytes = if let Some(config) = s3 {
-            s3_operation(&config, "GET", disk, &[])
-                .await
-                .map_err(|_| asset_forbidden())?
-        } else {
-            let path = confined_path(&state, disk).map_err(|_| asset_forbidden())?;
-            std::fs::read(&path).map_err(|_| asset_forbidden())?
-        };
+        let path = confined_path(&state, disk).map_err(|_| asset_forbidden())?;
+        let bytes = std::fs::read(&path).map_err(|_| asset_forbidden())?;
         let stored_type = row
             .get("type")
             .and_then(|v| v.as_str())

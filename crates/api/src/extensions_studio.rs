@@ -401,90 +401,15 @@ async fn trigger_inner(
     }
 }
 
-/// Discover extension manifests under `EXTENSIONS_PATH`
-/// (read-only): each immediate subdirectory carrying a
-/// `package.json` is reported with its declared name/type and
-/// the manifest SHA-256. Extension CODE IS NEVER LOADED OR
-/// EXECUTED — entries are `discovered-not-loaded`, invalid
-/// manifests are `invalid-manifest` (fail-closed reporting, no
-/// silent skip of a present-but-broken extension). Symlinked
-/// directories are not followed.
-fn discover_extensions(root: &str) -> Vec<Value> {
-    use sha2::{Digest, Sha256};
-    let mut entries = Vec::new();
-    let Ok(read_dir) = std::fs::read_dir(root) else {
-        return entries;
-    };
-    let mut dirs: Vec<_> = read_dir.filter_map(Result::ok).collect();
-    dirs.sort_by_key(|entry| entry.file_name());
-    for entry in dirs {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let dir_name = entry.file_name().to_string_lossy().into_owned();
-        if dir_name.starts_with('.') {
-            continue;
-        }
-        let manifest_path = entry.path().join("package.json");
-        let Ok(bytes) = std::fs::read(&manifest_path) else {
-            continue;
-        };
-        if bytes.len() > 256 * 1024 {
-            entries.push(serde_json::json!({
-                "id": dir_name, "name": dir_name, "type": Value::Null,
-                "enabled": false, "status": "invalid-manifest",
-            }));
-            continue;
-        }
-        let digest = Sha256::digest(&bytes);
-        let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
-        let name = parsed
-            .as_ref()
-            .and_then(|v| v.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let ext_type = parsed
-            .as_ref()
-            .and_then(|v| v.get("directus:extension"))
-            .and_then(|v| v.get("type"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match (name, ext_type) {
-            (Some(name), Some(ext_type)) => entries.push(serde_json::json!({
-                "id": dir_name,
-                "name": name,
-                "type": ext_type,
-                "enabled": false,
-                "status": "discovered-not-loaded",
-                "manifest_sha256": sha256,
-            })),
-            _ => entries.push(serde_json::json!({
-                "id": dir_name, "name": dir_name, "type": Value::Null,
-                "enabled": false, "status": "invalid-manifest",
-                "manifest_sha256": sha256,
-            })),
-        }
-    }
-    entries
-}
-
-/// `GET /extensions` — admin only (oracle refuses app/plain/anon
-/// with the collection FORBIDDEN body, captured 2026-12-26).
-/// `data` lists discovered extensions (`[]` when none — oracle
-/// shape); builtin operation enablement rides `meta.operations`
-/// (ours, labelled), ext-host state `meta.ext_host`.
-pub async fn extensions_many(
-    State(state): State<AppState>,
-    Accountable(acc): Accountable,
-) -> Response {
+/// `GET /extensions` — read-only registry surface (admin only;
+/// oracle refuses app/plain/anon with the collection FORBIDDEN body).
+/// DIVERGENCE: the oracle lists installed extensions (`[]` when none);
+/// this registry lists builtin operation enablement instead.
+pub async fn extensions_many(Accountable(acc): Accountable) -> Response {
     if !acc.admin {
         return error_response(&forbidden_collection("directus_extensions"));
     }
-    let operations: Vec<Value> = FORK_OPERATION_TYPES
+    let mut entries: Vec<Value> = FORK_OPERATION_TYPES
         .iter()
         .map(|op_type| {
             serde_json::json!({
@@ -496,35 +421,28 @@ pub async fn extensions_many(
             })
         })
         .collect();
+    entries.push(serde_json::json!({
+        "id": "ext-host",
+        "type": "host",
+        "name": "extension-host",
+        "enabled": false,
+        "status": "not-mounted",
+        "note": "capability loader library present; no extension code loads or runs in this binary",
+    }));
     Json(serde_json::json!({
-        "data": discover_extensions(&state.config.extensions_path),
-        "meta": {
-            "registry": "builtin",
-            "marketplace": false,
-            "operations": operations,
-            "ext_host": {
-                "enabled": false,
-                "status": "not-mounted",
-                "note": "capability loader library present; no extension code loads or runs in this binary",
-            },
-        },
+        "data": entries,
+        "meta": { "registry": "builtin", "marketplace": false },
     }))
     .into_response()
 }
 
-const STUDIO_MODULES: [(&str, &str, &str); 12] = [
+const STUDIO_MODULES: [(&str, &str, &str); 6] = [
     ("collections", "Collections", "/collections"),
     ("users", "Users", "/users"),
     ("files", "Files", "/files"),
     ("settings", "Settings", "/settings"),
     ("flows", "Flows", "/flows"),
     ("extensions", "Extensions", "/extensions"),
-    ("dashboards", "Dashboards", "/dashboards"),
-    ("panels", "Panels", "/panels"),
-    ("versions", "Versions", "/versions"),
-    ("translations", "Translations", "/translations"),
-    ("presets", "Presets", "/presets"),
-    ("activity", "Activity", "/activity"),
 ];
 
 fn studio_gate(acc: &directus_permissions::Accountability) -> Result<(), DirectusError> {
@@ -557,23 +475,11 @@ pub async fn studio_manifest(Accountable(acc): Accountable) -> Response {
     .into_response()
 }
 
-/// `GET /admin` + `/admin/{*path}` — original static shell,
-/// served unauthenticated like the fork's Studio shell (captured
-/// 2026-12-26: anon 200 HTML; the app itself auth-gates in-app).
-/// No Node Studio code/assets; shell-not-parity labelled.
-pub async fn admin_shell() -> Response {
-    shell_html()
-}
-
 /// `GET /studio` + `/studio/{*path}` — original static shell, auth-gated.
 pub async fn studio_shell(Accountable(acc): Accountable) -> Response {
     if let Err(error) = studio_gate(&acc) {
         return error_response(&error);
     }
-    shell_html()
-}
-
-fn shell_html() -> Response {
     let mut items = String::new();
     for (id, label, api) in STUDIO_MODULES {
         items.push_str(&format!(

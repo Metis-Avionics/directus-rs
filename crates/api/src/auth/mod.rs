@@ -91,9 +91,6 @@
 //! mid-stage), publishes the refresh token for between-stage rotation, and
 //! logs out at teardown. The known-fixture-token path it replaced is retired;
 //! record: docs/SECURITY_SCANNING.md §3 + `.zap/README.md`.
-pub mod oauth;
-pub mod surfaces;
-
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

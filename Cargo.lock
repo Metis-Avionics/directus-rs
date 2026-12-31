@@ -2353,8 +2353,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
- "num-bigint",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha1 0.10.7",
