@@ -293,7 +293,9 @@ pub fn builtin_operations(surface: &OpsSurface) -> Vec<Arc<dyn FlowOperation>> {
     for op_type in VALVED_OPERATION_TYPES {
         ops.push(Arc::new(ValveOperation::new(op_type)));
     }
-    debug_assert_eq!(
+    // Hard assert, not debug-only (2026-12-19 sweep): registry drift
+    // must fail loud in release too, never serve a partial op set.
+    assert_eq!(
         ops.len(),
         FORK_OPERATION_TYPES.len(),
         "the registry IS the fork op set"

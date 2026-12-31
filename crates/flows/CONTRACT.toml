@@ -136,7 +136,7 @@ checked_by = "tests/flow_chain.rs outcome-classification battery"
 
 # ── loom posture ─────────────────────────────────────────────────────────────
 [loom]
-gate = "cargo check -p directus-flows --features loom-tests --all-targets (crate-local compile gate; the xtask loom-compile step is xtest-scoped by design, the ext-host pattern)"
+gate = "cargo test -p directus-flows --features loom-tests --lib loom_model (executed by xtask ci slot 6 loom since 2026-12-19; before: crate-local compile-only, unexecuted in the gate)"
 hot_path = "NONE in v1: every exec call owns a fresh Runtime/Context (no shared JS state), the chain walk is per-invocation state (KeyedData/steps), the registry is read-only after construction — src/loom_model.rs pins that posture with Send/Sync assertions (the executor surface must be safely movable to the blocking pool) instead of a scheduling model; the model grows only if a shared hot path (e.g. an engine-shared runtime pool) ever lands"
 
 # ── version planning (unpublished crate) ─────────────────────────────────────

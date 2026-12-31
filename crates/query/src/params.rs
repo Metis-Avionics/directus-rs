@@ -96,7 +96,12 @@ impl ItemsQuery {
         }
 
         match (self.page, self.limit) {
-            (Some(page), Some(limit)) if page > 0 && limit > 0 => (page - 1) * limit,
+            (Some(page), Some(limit)) if page > 0 && limit > 0 => {
+                // Saturating: huge page/limit query values must not
+                // overflow-panic (debug) or wrap to a small offset
+                // (release) — 2026-12-19 sweep.
+                (page - 1).saturating_mul(limit)
+            }
             _ => 0,
         }
     }
@@ -112,11 +117,78 @@ impl ItemsQuery {
     }
 }
 
+/// Hard row cap for one read (threat hunt lane A, 2026-12-25): the
+/// fork leaves `QUERY_LIMIT_MAX` unset (unbounded, `limit=-1` dumps a
+/// whole permission-filtered table into one materialised response).
+/// Bounded-gate posture, explicitly NOT fork parity (same class as
+/// the item-writer gate): explicit limits above the cap and `limit=-1`
+/// refuse typed instead of materialising unbounded rows.
+pub const QUERY_LIMIT_HARD_MAX: i64 = 10_000;
+
+/// Query-complexity caps (lane A): breadth/depth bounds the fork does
+/// not impose. Generous vs legitimate shapes (a handful of fields,
+/// filter branches in the tens); they exist so one request cannot
+/// mint an unbounded SQL fragment/bind list or recursion walk.
+pub const MAX_QUERY_FIELDS: usize = 256;
+/// Sort terms per query.
+pub const MAX_QUERY_SORT: usize = 64;
+/// Group-by fields per query.
+pub const MAX_QUERY_GROUP: usize = 64;
+/// Aggregate operations + fields per query.
+pub const MAX_QUERY_AGGREGATE: usize = 128;
+/// Alias entries per query.
+pub const MAX_QUERY_ALIAS: usize = 128;
+/// Search term length (chars).
+pub const MAX_QUERY_SEARCH_CHARS: usize = 1024;
+/// Filter/deep tree node budget (objects + arrays + scalars).
+pub const MAX_QUERY_TREE_NODES: usize = 2048;
+/// Filter/deep tree depth budget.
+pub const MAX_QUERY_TREE_DEPTH: usize = 32;
+
 /// The env-derived limits the sanitizer validates against (`query-limits.ts`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct QueryLimits {
-    /// `QUERY_LIMIT_MAX` — `None` disables the cap (fork default).
+    /// `QUERY_LIMIT_MAX` — `None` disables the cap. The default is the
+    /// hard cap above, not the fork's unset/unbounded.
     pub max_limit: Option<i64>,
+}
+
+impl Default for QueryLimits {
+    fn default() -> Self {
+        Self {
+            max_limit: Some(QUERY_LIMIT_HARD_MAX),
+        }
+    }
+}
+
+/// Iterative node/depth budget over a JSON tree (no recursion: the
+/// tree being measured is attacker-shaped).
+fn check_tree_budget(value: &Value, what: &str) -> Result<(), DirectusError> {
+    let mut nodes = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 1)];
+    while let Some((node, depth)) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_QUERY_TREE_NODES || depth > MAX_QUERY_TREE_DEPTH {
+            return Err(invalid_query(&format!(
+                "\"{what}\" is too complex (max {MAX_QUERY_TREE_NODES} nodes, depth {MAX_QUERY_TREE_DEPTH})"
+            )));
+        }
+        match node {
+            Value::Object(map) => stack.extend(map.values().map(|v| (v, depth + 1))),
+            Value::Array(items) => stack.extend(items.iter().map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_count(count: usize, max: usize, what: &str) -> Result<(), DirectusError> {
+    if count > max {
+        return Err(invalid_query(&format!(
+            "\"{what}\" is too complex (max {max} entries)"
+        )));
+    }
+    Ok(())
 }
 
 /// Sort item (`-field` → desc), fork `sanitizeSort` accepts any strings.
@@ -143,19 +215,37 @@ pub fn sanitize_query(
     }
 
     if let Some(raw_fields) = raw.get("fields").filter(|value| !is_nullish(value)) {
-        query.fields = Some(sanitize_fields(quote_param(raw_fields)?)?);
+        let fields = sanitize_fields(quote_param(raw_fields)?)?;
+        check_count(fields.len(), MAX_QUERY_FIELDS, "fields")?;
+        query.fields = Some(fields);
     }
 
     if let Some(raw_group) = raw.get("groupBy").filter(|value| !is_nullish(value)) {
-        query.group = Some(sanitize_fields(quote_param(raw_group)?)?);
+        let group = sanitize_fields(quote_param(raw_group)?)?;
+        check_count(group.len(), MAX_QUERY_GROUP, "groupBy")?;
+        query.group = Some(group);
     }
 
     if let Some(raw_aggregate) = raw.get("aggregate").filter(|value| !is_nullish(value)) {
-        query.aggregate = Some(sanitize_aggregate(raw_aggregate));
+        let aggregate = sanitize_aggregate(raw_aggregate);
+        let total: usize = aggregate
+            .iter()
+            .map(|(_, value)| match value {
+                AggregateValue::Fields(fields) => 1 + fields.len(),
+                AggregateValue::InvalidObject(_) => 1,
+            })
+            .sum();
+        check_count(total, MAX_QUERY_AGGREGATE, "aggregate")?;
+        query.aggregate = Some(aggregate);
     }
 
     if let Some(raw_sort) = raw.get("sort").filter(|value| !is_nullish(value)) {
-        query.sort = Some(sanitize_sort(raw_sort));
+        if !is_string_or_string_array(raw_sort) {
+            return Err(invalid_query("\"sort\" must be a string or array"));
+        }
+        let sort = sanitize_sort(raw_sort);
+        check_count(sort.len(), MAX_QUERY_SORT, "sort")?;
+        query.sort = Some(sort);
     }
 
     if let Some(raw_filter) = raw.get("filter").filter(|value| !is_nullish(value)) {
@@ -165,6 +255,7 @@ pub fn sanitize_query(
             other => other.clone(),
         };
 
+        check_tree_budget(&filters, "filter")?;
         // fork: parseFilter (deepMap coercion + parseFilterEntry list
         // normalization) runs before validation
         let coerced = parse_filter_port(filters);
@@ -181,7 +272,10 @@ pub fn sanitize_query(
                 ));
             }
             query.offset = Some(offset as i64);
-        } else if matches!(raw_offset, Value::String(_) | Value::Number(_)) {
+        } else {
+            // Type-confused offset (object/array/bool) refuses
+            // (fail-open hunt 2026-12-26): previously ignored,
+            // silently serving page 0. `page` already refused.
             return Err(invalid_query("\"offset\" must be a number"));
         }
     }
@@ -199,10 +293,22 @@ pub fn sanitize_query(
     }
 
     if let Some(raw_meta) = raw.get("meta").filter(|value| !is_nullish(value)) {
+        if !is_string_or_string_array(raw_meta) {
+            return Err(invalid_query("\"meta\" must be a string or array"));
+        }
         query.meta = Some(sanitize_meta(raw_meta)?);
     }
 
+    if let Some(raw_search_value) = raw.get("search").filter(|v| !is_nullish(v))
+        && !raw_search_value.is_string()
+    {
+        // Type-confused search refuses: ignoring it served the
+        // unfiltered (permission-scoped) set the caller believed
+        // was narrowed.
+        return Err(invalid_query("\"search\" must be a string"));
+    }
     if let Some(raw_search) = raw.get("search").and_then(Value::as_str) {
+        check_count(raw_search.chars().count(), MAX_QUERY_SEARCH_CHARS, "search")?;
         let trimmed = raw_search.trim();
 
         if trimmed.is_empty() {
@@ -213,11 +319,15 @@ pub fn sanitize_query(
     }
 
     if let Some(raw_deep) = raw.get("deep").filter(|value| !is_nullish(value)) {
-        query.deep = Some(sanitize_deep(raw_deep, limits)?);
+        let deep = sanitize_deep(raw_deep, limits)?;
+        check_tree_budget(&deep, "deep")?;
+        query.deep = Some(deep);
     }
 
     if let Some(raw_alias) = raw.get("alias").filter(|value| !is_nullish(value)) {
-        query.alias = Some(sanitize_alias(raw_alias)?);
+        let alias = sanitize_alias(raw_alias)?;
+        check_count(alias.len(), MAX_QUERY_ALIAS, "alias")?;
+        query.alias = Some(alias);
     }
 
     Ok(query)
@@ -280,9 +390,15 @@ fn apply_limit_validation(
         ));
     }
 
-    if let Some(max) = _limits.max_limit
-        && value > max as f64
-    {
+    // Reconciled A+B (2026-12-25): lane A's hard cap is the ceiling
+    // an operator QUERY_LIMIT_MAX (DOS-B-10) may only lower, never
+    // raise or remove — absent/-1 config still refuses limit=-1
+    // and over-hard-max values (fail-closed, not fork parity).
+    let max = _limits
+        .max_limit
+        .unwrap_or(QUERY_LIMIT_HARD_MAX)
+        .min(QUERY_LIMIT_HARD_MAX);
+    if value > max as f64 || value == -1.0 {
         return Err(invalid_query(&format!(
             "\"limit\" must be less than or equal to {max}"
         )));
@@ -341,6 +457,17 @@ pub fn sanitize_sort(raw: &Value) -> Vec<String> {
             .map(|part| part.trim().to_owned())
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Whether a sort/meta raw value is a shape the sanitizer accepts
+/// (string or array of strings); anything else is type confusion
+/// the caller refuses instead of silently dropping the parameter.
+fn is_string_or_string_array(raw: &Value) -> bool {
+    match raw {
+        Value::String(_) => true,
+        Value::Array(items) => items.iter().all(Value::is_string),
+        _ => false,
     }
 }
 
@@ -418,6 +545,12 @@ pub fn sanitize_deep(raw: &Value, _limits: &QueryLimits) -> Result<Value, Direct
         other => other.clone(),
     };
 
+    // Non-object deep refuses (fail-open hunt 2026-12-26): an
+    // array/scalar was silently ignored by apply_deep_selection,
+    // serving the un-narrowed relation shape.
+    if !parsed.is_object() {
+        return Err(invalid_query("Invalid deep query object"));
+    }
     Ok(parsed)
 }
 
@@ -799,4 +932,140 @@ pub fn flatten_filter(filter: &Value) -> Vec<Vec<String>> {
     }
 
     paths
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    fn raw(pairs: &[(&str, Value)]) -> Map<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    }
+
+    /// Lane A: limit=-1 and over-cap limits refuse under the default
+    /// hard cap; ordinary limits pass.
+    #[test]
+    fn limit_hard_cap_refuses_unbounded() {
+        for bad in ["-1", "10001", "1000000"] {
+            let q = raw(&[("limit", Value::String(bad.into()))]);
+            assert!(
+                sanitize_query(&q, &QueryLimits::default()).is_err(),
+                "limit={bad} must refuse"
+            );
+        }
+        let q = raw(&[("limit", Value::String("10000".into()))]);
+        assert!(sanitize_query(&q, &QueryLimits::default()).is_ok());
+    }
+
+    /// Lane A: filter breadth, sort/fields breadth, search length caps.
+    #[test]
+    fn query_complexity_caps_refuse_breadth() {
+        let branches: Vec<Value> = (0..1000)
+            .map(|i| serde_json::json!({"views": {"_eq": i}}))
+            .collect();
+        let q = raw(&[(
+            "filter",
+            Value::String(serde_json::json!({"_or": branches}).to_string()),
+        )]);
+        assert!(sanitize_query(&q, &QueryLimits::default()).is_err());
+
+        let q = raw(&[(
+            "sort",
+            Value::String(vec!["views"; MAX_QUERY_SORT + 1].join(",")),
+        )]);
+        assert!(sanitize_query(&q, &QueryLimits::default()).is_err());
+
+        let q = raw(&[(
+            "fields",
+            Value::String(vec!["id"; MAX_QUERY_FIELDS + 1].join(",")),
+        )]);
+        assert!(sanitize_query(&q, &QueryLimits::default()).is_err());
+
+        let q = raw(&[("search", Value::String("%_".repeat(MAX_QUERY_SEARCH_CHARS)))]);
+        assert!(sanitize_query(&q, &QueryLimits::default()).is_err());
+
+        // Legitimate shapes still pass.
+        let q = raw(&[
+            ("fields", Value::String("id,title".into())),
+            ("sort", Value::String("-views".into())),
+            ("limit", Value::String("25".into())),
+        ]);
+        assert!(sanitize_query(&q, &QueryLimits::default()).is_ok());
+    }
+
+    /// Fail-open sweep 2026-12-19: page/limit overflow saturates.
+    #[test]
+    fn effective_offset_saturates_on_huge_page() {
+        let query = ItemsQuery {
+            page: Some(i64::MAX),
+            limit: Some(i64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(query.effective_offset(), i64::MAX);
+    }
+
+    /// DOS-B-10 reconciled with lane A: a configured max refuses
+    /// limit=-1 and over-max values, and the default (absent
+    /// operator config) refuses -1 at the hard cap too.
+    #[test]
+    fn configured_max_refuses_unlimited_limit() {
+        let capped = QueryLimits {
+            max_limit: Some(100),
+        };
+        assert!(apply_limit_validation(Some(-1.0), &capped).is_err());
+        assert!(apply_limit_validation(Some(101.0), &capped).is_err());
+        assert_eq!(apply_limit_validation(Some(100.0), &capped), Ok(Some(100)));
+        assert!(apply_limit_validation(Some(-1.0), &QueryLimits::default()).is_err());
+        assert!(apply_limit_validation(Some(10_001.0), &QueryLimits::default()).is_err());
+        // An operator ceiling above the hard cap cannot raise it.
+        let raised = QueryLimits {
+            max_limit: Some(1_000_000),
+        };
+        assert!(apply_limit_validation(Some(10_001.0), &raised).is_err());
+    }
+}
+
+#[cfg(test)]
+mod failopen_hunt_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn raw(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn type_confused_query_params_refuse_not_silently_default() {
+        for bad in [
+            json!({"offset": {"x": 1}}),
+            json!({"offset": true}),
+            json!({"search": {"x": 1}}),
+            json!({"search": ["a"]}),
+            json!({"sort": {"x": 1}}),
+            json!({"meta": {"x": 1}}),
+            json!({"deep": [1, 2]}),
+            json!({"deep": "not-json-object"}),
+        ] {
+            assert!(
+                sanitize_query(&raw(bad.clone()), &QueryLimits::default()).is_err(),
+                "must refuse {bad}"
+            );
+        }
+        // Controls: well-typed forms still pass.
+        for good in [
+            json!({"offset": 5}),
+            json!({"search": "abc"}),
+            json!({"sort": "-id"}),
+            json!({"meta": "total_count"}),
+            json!({"deep": {"author": {"_limit": 5}}}),
+        ] {
+            assert!(
+                sanitize_query(&raw(good.clone()), &QueryLimits::default()).is_ok(),
+                "must accept {good}"
+            );
+        }
+    }
 }

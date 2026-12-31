@@ -81,8 +81,19 @@ pub struct McpRateLimiter {
     config: McpRateLimiterConfig,
     /// The shared monotone timeline every bucket anchors and reads on.
     clock: Arc<MonotonicClock>,
-    buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
+    /// Per-ip buckets with insertion sequence (for bounded eviction).
+    buckets: Arc<Mutex<HashMap<String, (u64, TokenBucket)>>>,
+    /// Hard cap on tracked ips (2026-12-19 sweep): the map previously
+    /// grew without bound per distinct source ip — a memory-exhaustion
+    /// surface under address rotation. At the cap the OLDEST bucket is
+    /// evicted (its window resets; bounded memory wins, and eviction
+    /// only happens under the flood that filled the map).
+    max_buckets: usize,
+    next_seq: Arc<Mutex<u64>>,
 }
+
+/// Default tracked-ip cap for [`McpRateLimiter`].
+const MAX_TRACKED_IPS: usize = 65_536;
 
 impl McpRateLimiter {
     /// Build the limiter. The bucket constructor is fail-closed on zero
@@ -101,6 +112,8 @@ impl McpRateLimiter {
             config,
             clock: Arc::new(MonotonicClock::default()),
             buckets: Arc::new(Mutex::new(HashMap::new())),
+            max_buckets: MAX_TRACKED_IPS,
+            next_seq: Arc::new(Mutex::new(0)),
         })
     }
 
@@ -111,14 +124,39 @@ impl McpRateLimiter {
     /// panicked bucket op; failing closed is the loud posture.
     pub fn consume(&self, ip: &str, weight: u32) -> AcquireOutcome {
         let mut buckets = self.buckets.lock().expect("limiter mutex healthy");
-        let bucket = buckets.entry(ip.to_owned()).or_insert_with(|| {
-            TokenBucket::new(
-                self.config.points,
-                self.config.duration_secs,
-                self.clock.clone(),
-            )
-            .expect("policy validated at construction")
-        });
+        if !buckets.contains_key(ip) {
+            // Batch eviction (round-two interaction fix): round one's
+            // per-insert oldest-scan was O(cap) for EVERY new ip once
+            // the map filled — a CPU amplifier under address rotation.
+            // Evict the oldest eighth in one retain pass instead.
+            let cap = self.max_buckets.max(1);
+            if buckets.len() >= cap {
+                let evict = (cap / 8).max(1);
+                let mut seqs: Vec<u64> = buckets.values().map(|(seq, _)| *seq).collect();
+                seqs.sort_unstable();
+                let cutoff = seqs.get(evict - 1).copied().unwrap_or(u64::MAX);
+                buckets.retain(|_, (seq, _)| *seq > cutoff);
+            }
+            let seq = {
+                let mut next = self.next_seq.lock().expect("limiter seq mutex healthy");
+                let seq = *next;
+                *next += 1;
+                seq
+            };
+            buckets.insert(
+                ip.to_owned(),
+                (
+                    seq,
+                    TokenBucket::new(
+                        self.config.points,
+                        self.config.duration_secs,
+                        self.clock.clone(),
+                    )
+                    .expect("policy validated at construction"),
+                ),
+            );
+        }
+        let bucket = &mut buckets.get_mut(ip).expect("bucket just ensured").1;
         try_acquire_outcome(bucket, weight)
     }
 
@@ -164,7 +202,7 @@ fn unix_millis_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
+        .unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -226,6 +264,35 @@ mod tests {
         panic!(
             "a 2-point window must exhaust three 1-point consumes — five anchored attempts all re-anchored mid-test; the box's stalls exceed a window"
         );
+    }
+
+    /// Fail-open sweep 2026-12-19: tracked-ip map is hard-capped.
+    #[test]
+    fn tracked_ip_map_is_bounded() {
+        let mut limiter = limiter(50, 60);
+        limiter.max_buckets = 4;
+        for index in 0..100 {
+            limiter.consume(&format!("10.0.0.{index}"), 1);
+        }
+        assert_eq!(limiter.buckets.lock().expect("lock").len(), 4);
+    }
+
+    /// Round two: batch eviction drops the oldest eighth in one pass —
+    /// the map stays bounded and the newest bucket survives.
+    #[test]
+    fn batch_eviction_drops_oldest_eighth() {
+        let mut limiter = limiter(50, 60);
+        limiter.max_buckets = 16;
+        for index in 0..16 {
+            limiter.consume(&format!("10.0.1.{index}"), 1);
+        }
+        limiter.consume("10.0.2.1", 1);
+        let buckets = limiter.buckets.lock().expect("lock");
+        assert_eq!(buckets.len(), 15); // 16 - 2 evicted + 1 inserted
+        assert!(!buckets.contains_key("10.0.1.0"));
+        assert!(!buckets.contains_key("10.0.1.1"));
+        assert!(buckets.contains_key("10.0.1.15"));
+        assert!(buckets.contains_key("10.0.2.1"));
     }
 
     /// Zero policy is the loud construction failure (fail closed), and the
