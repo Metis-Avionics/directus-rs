@@ -25,5 +25,10 @@ mssql = ["directus-db/mssql"]
 # are dialect-vocabulary (Dialect enum, ungated).
 oracle = ["directus-db/oracle"]
 
+[dev-dependencies]
+# Bounded-fuzz/proptest battery (tests/jwt_fuzz.rs) — the workspace pin,
+# already adopted by query/ext-host/flows/schema/xtest; no new version.
+proptest = { workspace = true }
+
 [lints]
 workspace = true

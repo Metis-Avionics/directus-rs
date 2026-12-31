@@ -56,7 +56,7 @@ directus-xtest = { path = "crates/xtest", version = "0.1.1" }
 directus-mcp = { path = "crates/mcp", version = "0.1.1" }
 
 # ── external, exact pins (convention: see AGENTS.md) ─────────────
-tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 axum = { version = "=0.8.9", features = ["macros"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 # preserve_order keeps JSON object insertion order, which the wire parity work
@@ -97,6 +97,9 @@ sqlx = { version = "=0.9.1", default-features = false, features = [
 # record ids the flows notification rows and sealed-lane job ids need.
 # Version already resolved in the lock via rig-core.
 uuid = { version = "=1.29.3", features = ["v4"] }
+# Assets transform rung: raster resize/format conversion behind the
+# fork transform query surface. Exact pin per AGENTS.md.
+image = { version = "=0.25.6", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # ── mssql rung (CONTRACT.toml [rung.mssql]) ─────────────────────────────────
 # The fork's `DB_CLIENT=mssql` boots knex's mssql client over tedious — full
 # pass on mssql/server:2025 (runbook §11). sqlx 0.9.1 ships NO mssql database
@@ -227,6 +230,14 @@ hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio
 # rayon must never touch an async fn body EXCEPT textually inside a
 # `spawn_blocking` closure (crates/xtest/src/loadgen.rs is the proven pattern).
 rayon = { version = "=1.12.0", default-features = false }
+# ── M4 extension host: the module-loader manifest (W3) ────────────
+# SHA-256 for the hash-pinned module allow-list (ext-host.loader.v1). Pinned
+# on the 0.10 line so rides the digest 0.10 tree ALREADY in the lock
+# (argon2 0.5.3's transitive digest =0.10.7) — sha2 0.10.9 depends on exactly
+# digest 0.10.7: zero new dependency trees, one unified RustCrypto digest.
+# crates.io 2026-12-15: 0.10.9 stable, NOT yanked (1.4B downloads; the
+# 0.11.3 line would fork digest to 0.11 and duplicate the tree — rejected).
+sha2 = "=0.10.9"
 
 # ── theDAF-internal thesix member → the pinned theSix source ──────
 # The six-tier cache authority on the theDAF 0.3.4 line is still resolved

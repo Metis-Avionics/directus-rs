@@ -30,6 +30,18 @@ serde_json = { workspace = true }
 daf-crypto = { workspace = true }
 # Object-safe async worker impls (the daf-messaging Worker contract).
 async-trait = { workspace = true }
+# The policy-file parser rides the workspace toml pin (the house format —
+# CONTRACT.toml / living.toml are TOML); the deterministic fail-closed walk
+# lives in src/policy_file.rs.
+toml = { workspace = true }
+# The module-loader manifest's content pins (ext-host.loader.v1 `sha256`
+# rows): SHA-256 over exactly the bytes served to the sandbox. The 0.10 pin
+# shares the lock's digest 0.10.7 tree (see the workspace row comment).
+sha2 = { workspace = true }
+# The ops:bridge allow-list is the flows engine's own registry table
+# (ONE authority — the bridge mirrors nothing); the flows crate compiles
+# without the `host` feature (rquickjs is not a V8 build).
+directus-flows = { workspace = true }
 # The embedded V8 engine — DEFAULT OFF (feature `host`). The V8 static build is
 # machine-heavy on the shared provisioning machine (bounded-jobs posture); the
 # sandbox class ships only when the feature is requested. Decision + probe
@@ -59,4 +71,15 @@ loom-tests = ["dep:loom"]
 
 [dev-dependencies]
 proptest = { workspace = true }
-toml = { workspace = true }
+criterion = { workspace = true }
+# The W4 battery's runtime (the adapter + the engine event loop are async):
+# tokio is ALREADY in the graph unconditionally (directus-flows, `time`) —
+# this row only adds the executor feature for test binaries.
+tokio = { workspace = true, features = ["rt"] }
+
+# The bridge-hop bench (criterion, harness-free — see benches/bridge_hop.rs;
+# measures the pure approve hop: grant check + 17-op allow-list + typed
+# payload validation, the deterministic W2 seam cost).
+[[bench]]
+name = "bridge_hop"
+harness = false

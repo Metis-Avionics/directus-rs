@@ -106,65 +106,54 @@ impl UrlScope {
 }
 
 /// `glob-to-regexp` (default flags) full-match semantics: `*`/`**` → any run
-/// (greedy, `/` included), `?` → one char, all else literal. Bounded char-walk;
-/// no regex engine dependency — the pattern language is exactly this small.
-fn glob_match(pattern: &str, url: &str) -> bool {
-    match_segment(pattern.chars(), url.chars())
-}
+/// (greedy, `/` included), `?` → one char, all else literal. No regex
+/// engine dependency — the pattern language is exactly this small.
+/// `pub(crate)`: the W2 capability scopes reuse the same pattern language
+/// (one grammar across url-scoped and fs-scoped rows — never two dialects).
+///
+/// Iterative greedy-star matcher with single-star backtracking (dogfood
+/// 2026-12-18): the previous recursive split-trying matcher was
+/// exponential on patterns like `*a*a*a*…b` against a long non-matching
+/// candidate — an algorithmic-DoS surface wherever an extension controls
+/// either side. This walk is O(pattern × candidate) worst case.
+pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let url: Vec<char> = url.chars().collect();
+    let (mut p, mut u) = (0usize, 0usize);
+    // Last star seen: (pattern index after the star run, url index the
+    // star has consumed up to). On mismatch, the star eats one more char.
+    let mut star: Option<(usize, usize)> = None;
 
-/// Recursive two-runner matcher: `p` the pattern cursor, `u` the url cursor.
-fn match_segment(mut p: std::str::Chars<'_>, mut u: std::str::Chars<'_>) -> bool {
-    loop {
-        match (p.next(), u.clone().next()) {
-            (Some('*'), _) => {
-                // `*` and `**` are equivalent under the fork's default flags:
-                // any run of characters (including `/`), possibly empty.
-                let collapsed = collapse_stars(p);
-                if star_matches(collapsed, u) {
-                    return true;
+    while u < url.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                while pattern.get(p) == Some(&'*') {
+                    p += 1;
                 }
-                return false;
+                star = Some((p, u));
             }
-            (Some('?'), Some(_)) => {
-                u.next();
+            Some('?') => {
+                p += 1;
+                u += 1;
             }
-            (Some(pc), Some(uc)) if pc == uc => {
-                u.next();
+            Some(&pc) if pc == url[u] => {
+                p += 1;
+                u += 1;
             }
-            (Some(_), Some(_)) | (None, Some(_)) => return false,
-            (None, None) => return true,
-            (Some(_), None) => return false,
+            _ => match star {
+                Some((star_p, star_u)) if star_u < url.len() => {
+                    p = star_p;
+                    star = Some((star_p, star_u + 1));
+                    u = star_u + 1;
+                }
+                _ => return false,
+            },
         }
     }
-}
-
-/// Consume consecutive stars (the pattern cursor); they compile to one `.*`.
-fn collapse_stars(p: std::str::Chars<'_>) -> std::str::Chars<'_> {
-    let mut p = p;
-    while matches!(p.clone().next(), Some('*')) {
-        p.next();
+    while pattern.get(p) == Some(&'*') {
+        p += 1;
     }
-    p
-}
-
-/// The `.*` arm: try every split point of `u` until the remaining pattern
-/// segment matches the remaining url.
-fn star_matches(rest_pattern: std::str::Chars<'_>, u: std::str::Chars<'_>) -> bool {
-    if rest_pattern.as_str().is_empty() {
-        return true;
-    }
-    let rest_pattern_str = rest_pattern.as_str();
-    let url_after = u.as_str();
-    for split in 0..=url_after.len() {
-        // Split only on char boundaries — urls are UTF-8 here.
-        if !url_after.is_char_boundary(split) {
-            continue;
-        }
-        if match_segment(rest_pattern_str.chars(), url_after[split..].chars()) {
-            return true;
-        }
-    }
-    false
+    p == pattern.len()
 }
 
 /// The `request` scope: URLs + methods (the fork's zod object). Absent
@@ -265,6 +254,19 @@ mod tests {
         assert!(!UrlScope::new(scopes[0]).matches("https://blocked.example/path"));
         // The fork's "checked against no scopes" case denies everything.
         assert!(!UrlScope::new("https://allowed.example/**").matches(""));
+    }
+
+    /// Dogfood 2026-12-18: the pathological star pattern that made the
+    /// old recursive matcher exponential now completes in the walk.
+    #[test]
+    fn glob_matcher_is_not_exponential() {
+        let pattern = "*a".repeat(40) + "b";
+        let candidate = "a".repeat(200);
+        assert!(!glob_match(&pattern, &candidate));
+        assert!(glob_match(&pattern, &format!("{candidate}b")));
+        assert!(glob_match("https://x.example/**", "https://x.example/a/b"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "ac"));
     }
 
     #[test]

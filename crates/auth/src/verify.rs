@@ -1,5 +1,6 @@
 //! Token verification — the fork's `authenticate.ts` + `get-accountability-for-token.ts`
-//! read path (no login/refresh routes yet; password verification arrives with M4).
+//! read path. The mint side (login/refresh/logout, password hash/verify) is
+//! [`crate::login`]; this module resolves tokens already riding a request.
 //!
 //! Token → identity resolution, in the fork's exact order and error shapes:
 //!
@@ -70,7 +71,68 @@ impl VerifiedIdentity {
     }
 }
 
-/// `getAccountabilityForToken` port.
+/// Identity-recheck cache TTL (Leo decision 2026-12-25). The JWT
+/// user-status/role/admin recheck (3+ queries) may be cached for
+/// READ requests for at most this long. Revocation window, stated
+/// plainly: suspension/deletion/demotion is effective immediately
+/// for mutations and admin paths (they bypass the cache and refresh
+/// it), and within ≤5 s for reads. 5 s balances the recheck cost
+/// (per-request on every read) against a revocation delay shorter
+/// than any human incident-response loop. Session-row verification
+/// is never cached. `invalidate_identity_cache` clears immediately
+/// where a mutation path knows the affected user.
+pub const IDENTITY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+struct CachedIdentity {
+    role: Option<String>,
+    roles: Vec<String>,
+    admin: bool,
+    app: bool,
+    expires: std::time::Instant,
+}
+
+/// Hard bound on cached identity rechecks (lane C 2026-12-25): many
+/// distinct (user, ip) pairs must not grow the map for process
+/// lifetime. When full of live entries, inserts are skipped —
+/// no-cache means a fresh recheck, the fail-safe direction.
+pub const IDENTITY_CACHE_MAX_ENTRIES: usize = 4096;
+
+fn identity_cache_insert(
+    cache: &mut std::collections::HashMap<(String, String), CachedIdentity>,
+    key: (String, String),
+    entry: CachedIdentity,
+) {
+    let now = std::time::Instant::now();
+    cache.retain(|_, cached| cached.expires > now);
+    if cache.len() >= IDENTITY_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        return;
+    }
+    cache.insert(key, entry);
+}
+
+fn identity_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<(String, String), CachedIdentity>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), CachedIdentity>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Drop cached identity rechecks: one user, or all when `None`.
+/// Mutation paths that change status/role/policy call this so the
+/// next read rechecks immediately instead of waiting out the TTL.
+pub fn invalidate_identity_cache(user: Option<&str>) {
+    if let Ok(mut cache) = identity_cache().lock() {
+        match user {
+            Some(user) => cache.retain(|(cached_user, _), _| cached_user != user),
+            None => cache.clear(),
+        }
+    }
+}
+
+/// `getAccountabilityForToken` port — always-fresh recheck
+/// (mutations/admin paths; also refreshes the read cache).
 ///
 /// `now_unix_ms` is injected: expiry checks stay pure (fork compares against
 /// `new Date()` at query time).
@@ -80,6 +142,29 @@ pub async fn verify_token(
     secret: &str,
     now_unix_ms: i64,
     ip: &str,
+) -> Result<VerifiedIdentity, DirectusError> {
+    verify_token_mode(db, token, secret, now_unix_ms, ip, false).await
+}
+
+/// Read-path variant: JWT identity recheck may ride the ≤5 s cache
+/// (see [`IDENTITY_CACHE_TTL`] for the revocation window).
+pub async fn verify_token_cached_read(
+    db: &Db,
+    token: Option<&str>,
+    secret: &str,
+    now_unix_ms: i64,
+    ip: &str,
+) -> Result<VerifiedIdentity, DirectusError> {
+    verify_token_mode(db, token, secret, now_unix_ms, ip, true).await
+}
+
+async fn verify_token_mode(
+    db: &Db,
+    token: Option<&str>,
+    secret: &str,
+    now_unix_ms: i64,
+    ip: &str,
+    use_cache: bool,
 ) -> Result<VerifiedIdentity, DirectusError> {
     let empty_secret = secret.is_empty();
 
@@ -122,16 +207,80 @@ pub async fn verify_token(
             .await?;
         }
 
-        let roles = fetch_roles_tree(db, claims.role.as_deref())
-            .await
-            .map_err(db_error_to_service)?;
-        let (admin, app) = fetch_global_access(db, claims.id.as_deref(), &roles, ip)
-            .await
-            .map_err(db_error_to_service)?;
+        // Harden6b S7 (stateless-JWT recheck posture): a user-claim JWT
+        // rechecks the user row per request — existence, `active`
+        // status, and the CURRENT role. Previously the claims were
+        // trusted until `exp`: a suspended/deleted user, or a demoted
+        // role, kept verifying (admin/app were already recomputed from
+        // the DB, but from the STALE claimed role tree). Share JWTs
+        // (no user claim) skip this — their session row above is the
+        // authority. What remains trusted from claims: id, share,
+        // session, exp/iss (signature-verified); admin/app claims are
+        // ignored, recomputed below.
+        // Read-path cache (≤5 s, see IDENTITY_CACHE_TTL): keyed by
+        // (user, ip) because admin/app are ip_access-scoped. Fresh
+        // mode (mutations) always rechecks and refreshes the entry,
+        // so a demotion/suspension seen by any mutation is visible
+        // to subsequent reads immediately.
+        let cache_key = claims
+            .id
+            .as_ref()
+            .map(|user_id| (user_id.clone(), ip.to_owned()));
+        let cached = if use_cache {
+            cache_key.as_ref().and_then(|key| {
+                identity_cache().lock().ok().and_then(|cache| {
+                    cache
+                        .get(key)
+                        .filter(|entry| entry.expires > std::time::Instant::now())
+                        .cloned()
+                })
+            })
+        } else {
+            None
+        };
+
+        let (role, roles, admin, app) = if let Some(cached) = cached {
+            (cached.role, cached.roles, cached.admin, cached.app)
+        } else {
+            let role = match claims.id.as_deref() {
+                Some(user_id) => match recheck_jwt_user(db, user_id).await {
+                    Ok(role) => role,
+                    Err(error) => {
+                        // A fresh refusal evicts any stale read-cache
+                        // entry at once (suspended/deleted).
+                        invalidate_identity_cache(Some(user_id));
+                        return Err(error);
+                    }
+                },
+                None => claims.role.clone(),
+            };
+            let roles = fetch_roles_tree(db, role.as_deref())
+                .await
+                .map_err(db_error_to_service)?;
+            let (admin, app) = fetch_global_access(db, claims.id.as_deref(), &roles, ip)
+                .await
+                .map_err(db_error_to_service)?;
+            if let Some(key) = cache_key
+                && let Ok(mut cache) = identity_cache().lock()
+            {
+                identity_cache_insert(
+                    &mut cache,
+                    key,
+                    CachedIdentity {
+                        role: role.clone(),
+                        roles: roles.clone(),
+                        admin,
+                        app,
+                        expires: std::time::Instant::now() + IDENTITY_CACHE_TTL,
+                    },
+                );
+            }
+            (role, roles, admin, app)
+        };
 
         return Ok(VerifiedIdentity {
             user: claims.id,
-            role: claims.role,
+            role,
             roles,
             admin,
             app,
@@ -189,6 +338,37 @@ pub async fn verify_token(
     })
 }
 
+/// Harden6b S7: per-request user recheck for user-claim JWTs. The user
+/// must exist and be `active` (the same gate the static-token branch
+/// applies); returns the user's CURRENT role (revocation/demotion is
+/// effective on the next request, not at token expiry).
+async fn recheck_jwt_user(db: &Db, user_id: &str) -> Result<Option<String>, DirectusError> {
+    let mut query = directus_db::Sql::raw(format!(
+        "SELECT {}.{} AS {}, {}.{} AS {} FROM {} WHERE {}.{} = ",
+        qid(db, "directus_users"),
+        qid(db, "status"),
+        qid(db, "status"),
+        qid(db, "directus_users"),
+        qid(db, "role"),
+        qid(db, "role"),
+        qid(db, "directus_users"),
+        qid(db, "directus_users"),
+        qid(db, "id"),
+    ));
+    query.push_bind(Value::String(user_id.to_owned()));
+    query
+        .text
+        .push_str(&directus_db::cast_suffix(db.dialect(), "uuid"));
+    let rows = db.fetch_rows(&query).await.map_err(db_error_to_service)?;
+    let Some(user) = rows.first() else {
+        return Err(DirectusError::InvalidCredentials);
+    };
+    if user.get("status").and_then(Value::as_str) != Some("active") {
+        return Err(DirectusError::InvalidCredentials);
+    }
+    Ok(user.get("role").and_then(Value::as_str).map(str::to_owned))
+}
+
 /// `verifySessionJWT` port: the session row must exist for the token id, match
 /// the user/share claims, and not be expired. Expiry semantics: the fork
 /// stores unix milliseconds and compares `expires >= new Date()`.
@@ -206,10 +386,21 @@ async fn verify_session_jwt(
     // text binds compare bare. Identifiers quote per dialect (mysql would
     // parse `"token"` as a string literal).
     let casts = directus_db::cast_suffix(db.dialect(), "uuid");
+    // G1 (2026-12-25): upstream directus_sessions has no oauth_client
+    // column; select the token under the same alias there. The value is
+    // not inspected — row existence is the verdict — so semantics hold
+    // on both schemas.
+    let has_oauth = crate::login::sessions_has_oauth_client(db)
+        .await
+        .map_err(|error| DirectusError::ServiceUnavailable {
+            service: "database".into(),
+            reason: error.to_string(),
+        })?;
+    let selected = if has_oauth { "oauth_client" } else { "token" };
     let mut query = directus_db::Sql::raw(format!(
         "SELECT {}.{} AS {} FROM {} WHERE {} = ",
         qid(db, "directus_sessions"),
-        qid(db, "oauth_client"),
+        qid(db, selected),
         qid(db, "oauth_client"),
         qid(db, "directus_sessions"),
         qid(db, "token")
@@ -448,18 +639,11 @@ pub async fn fetch_global_access(
     }
 
     for row in rows {
-        let ip_access = row
-            .get("ip_access")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty());
-
-        if !ip.is_empty()
-            && let Some(ip_access) = ip_access
-        {
-            let networks: Vec<&str> = ip_access.split(',').map(str::trim).collect();
-            if !ip_in_networks(ip, &networks) {
-                continue;
-            }
+        // Fail closed: an unknown peer (empty ip) never satisfies a
+        // restricted policy (dogfood 2026-12-18), and a present
+        // non-string ip_access cell admits nobody (2026-12-19 sweep).
+        if !directus_core::ip::ip_access_allows(row.get("ip_access"), ip) {
+            continue;
         }
 
         let row_admin = to_boolean(row.get("admin_access"));
@@ -485,16 +669,49 @@ fn to_boolean(value: Option<&Value>) -> bool {
     }
 }
 
-/// `ipInNetworks` port subset: exact address match, since the fixture and
-/// capture matrix use literal IPs. CIDR ranges arrive with their first
-/// consuming feature (documented deviation, see SESSION_NOTES).
-fn ip_in_networks(ip: &str, networks: &[&str]) -> bool {
-    networks.contains(&ip)
-}
-
 fn db_error_to_service(error: DbError) -> DirectusError {
     DirectusError::ServiceUnavailable {
         service: "database".into(),
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod identity_cache_bound_tests {
+    use super::*;
+
+    fn entry(expires: std::time::Instant) -> CachedIdentity {
+        CachedIdentity {
+            role: None,
+            roles: Vec::new(),
+            admin: false,
+            app: false,
+            expires,
+        }
+    }
+
+    #[test]
+    fn identity_cache_insert_is_bounded_and_skips_when_full() {
+        let mut cache = std::collections::HashMap::new();
+        let live = std::time::Instant::now() + IDENTITY_CACHE_TTL;
+        for i in 0..IDENTITY_CACHE_MAX_ENTRIES {
+            identity_cache_insert(
+                &mut cache,
+                (format!("u{i}"), "127.0.0.1".into()),
+                entry(live),
+            );
+        }
+        assert_eq!(cache.len(), IDENTITY_CACHE_MAX_ENTRIES);
+        // Full of live entries: a new key is skipped, never evicting live.
+        identity_cache_insert(&mut cache, ("new".into(), "127.0.0.1".into()), entry(live));
+        assert_eq!(cache.len(), IDENTITY_CACHE_MAX_ENTRIES);
+        assert!(!cache.contains_key(&("new".to_owned(), "127.0.0.1".to_owned())));
+        // Expired entries are swept, freeing room.
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        cache.remove(&("u0".to_owned(), "127.0.0.1".to_owned()));
+        cache.insert(("stale".into(), "127.0.0.1".into()), entry(past));
+        identity_cache_insert(&mut cache, ("new".into(), "127.0.0.1".into()), entry(live));
+        assert!(cache.contains_key(&("new".to_owned(), "127.0.0.1".to_owned())));
+        assert!(!cache.contains_key(&("stale".to_owned(), "127.0.0.1".to_owned())));
     }
 }

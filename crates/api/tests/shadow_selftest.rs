@@ -18,7 +18,9 @@
 //! `RS_WRITE_GOLDENS=1 cargo test -p directus-api --test shadow_selftest`
 //! re-records the goldens byte file; the default run is a strict diff.
 
-#![cfg(feature = "loom-tests")]
+// Executed by the workspace test slot (2026-12-19 fail-open sweep: this
+// hermetic battery was cfg-gated behind `loom-tests`, which no gate slot
+// enabled for it — coverage that never ran).
 
 use axum::body::Body;
 use axum::http::Request;
@@ -26,7 +28,6 @@ use directus_api::ladder::aggregate_crash_bytes;
 use directus_api::state::{ApiConfig, AppState};
 use directus_auth::jwt::sign_access_jwt;
 use directus_db::{Db, Sql};
-use directus_permissions::Accountability;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -85,7 +86,7 @@ async fn fixture_app() -> (axum::Router, AppFixtures) {
     let session_token = "selftest-session-1";
     let expires = 4102444800000i64; // far future unix ms
 
-    db.execute_in_transaction(&[Sql::raw(&format!(
+    db.execute_in_transaction(&[Sql::raw(format!(
         "INSERT INTO directus_sessions (token, user, expires) VALUES ('{session_token}', 'user-admin', {expires})"
     ))])
     .await

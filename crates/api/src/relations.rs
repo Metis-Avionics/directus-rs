@@ -449,8 +449,11 @@ pub async fn read_one(
         .await?;
 
         // fetchAllowedFields: the read rows' field projection for the
-        // collection; a missing projection (`fields` unset on every row)
-        // renders `*` (fork: the default read projection is the collection).
+        // collection. Fail closed (round two, 2026-12-19): a null/empty
+        // `fields` cell grants NO fields here too — only an explicit `*`
+        // or the field itself allows. The previous `unprojected` reading
+        // turned a missing projection into a wildcard, contradicting
+        // `validate_path_permissions` and the search allowlist.
         let policies = directus_permissions::policy::fetch_policies(&state.db, accountability)
             .await
             .map_err(translate_db_error)?;
@@ -464,20 +467,7 @@ pub async fn read_one(
         .await
         .map_err(translate_db_error)?;
 
-        let mut allowed = Vec::new();
-        let mut unprojected = false;
-
-        for row in &permissions {
-            match &row.fields {
-                Some(fields) => allowed.extend(fields.iter().cloned()),
-                None => unprojected = true,
-            }
-        }
-
-        if !unprojected
-            && !allowed.contains(&"*".to_owned())
-            && !allowed.iter().any(|allowed| allowed == field)
-        {
+        if !relation_field_allowed(&permissions, field) {
             return Err(DirectusError::Forbidden { reason: None });
         }
     }
@@ -668,5 +658,57 @@ async fn foreign_key_row(
             Ok(rows.into_iter().next())
         }
         _ => Ok(None),
+    }
+}
+
+/// Whether any read row grants `field` (explicitly or via `*`).
+/// `fields: None` grants nothing (fail-closed, round two).
+fn relation_field_allowed(
+    permissions: &[directus_permissions::policy::PermissionRow],
+    field: &str,
+) -> bool {
+    permissions.iter().any(|row| {
+        row.fields.as_ref().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|allowed| allowed == "*" || allowed == field)
+        })
+    })
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+    use directus_permissions::policy::PermissionRow;
+
+    fn row(fields: Option<Vec<String>>) -> PermissionRow {
+        PermissionRow {
+            policy: "p".to_owned(),
+            collection: "directus_relations".to_owned(),
+            action: "read".to_owned(),
+            fields,
+            permissions: None,
+            validation: None,
+            raw: Default::default(),
+        }
+    }
+
+    /// Round two: null-fields rows do not wildcard the relation read.
+    #[test]
+    fn relation_field_null_fields_grant_nothing() {
+        assert!(!relation_field_allowed(&[row(None)], "author"));
+        assert!(!relation_field_allowed(&[], "author"));
+        assert!(relation_field_allowed(
+            &[row(Some(vec!["*".to_owned()]))],
+            "author"
+        ));
+        assert!(relation_field_allowed(
+            &[row(None), row(Some(vec!["author".to_owned()]))],
+            "author"
+        ));
+        assert!(!relation_field_allowed(
+            &[row(Some(vec!["title".to_owned()]))],
+            "author"
+        ));
     }
 }

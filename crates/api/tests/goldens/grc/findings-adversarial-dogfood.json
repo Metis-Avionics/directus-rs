@@ -1,0 +1,224 @@
+{
+ "schema": "mitred.findings/v1",
+ "generated_at": "2026-12-18T07:24:00Z",
+ "tool": "adversarial-dogfood-worker-b",
+ "scan_kind": "active",
+ "target_ref": "local clone finish/tempo-2026-12-18 @ 1ba2c33 (hermetic fixtures only)",
+ "scan_meta": {
+  "provenance": "Adversarial dogfood 2026-12-18 worker B. Verified = regression test failed pre-fix, passes post-fix. GRC apply-path register unchanged (10/7/3); privilege candidate refuted on current code, historical claim Inconclusive (MissingCapture{Port}). No live oracle contacted (fork checkout absent).",
+  "register": "docs/ADVERSARIAL-DOGFOOD-2026-12-18.md",
+  "battery": "cargo test -p directus_api --test adversarial_dogfood (4 tests)"
+ },
+ "observations": [
+  {
+   "id": "dogfood-ip-access-hardcoded-loopback",
+   "title": "ip_access enforced against hardcoded loopback / spoofable XFF / empty-ip bypass",
+   "tool_id": "adversarial-dogfood",
+   "severity": "high",
+   "confidence": "high",
+   "cwe_id": "CWE-291",
+   "capec_id": "CAPEC-151",
+   "attack_ids": [
+    "T1078"
+   ],
+   "request_excerpt": "POST /collections as loopback-restricted admin from remote peer + x-forwarded-for: 127.0.0.1 -> 200 pre-fix (adversarial_dogfood ip_access_enforced_against_real_peer_not_headers)",
+   "remediation_ref": "FIXED: ConnectInfo peer ip, unknown peer fails closed, XFF never trusted, shared literal+CIDR matcher (crates/core/src/ip.rs); MCP same peer rule."
+  },
+  {
+   "id": "dogfood-search-field-oracle",
+   "title": "search substring-oracles ungranted fields",
+   "tool_id": "adversarial-dogfood",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-862",
+   "capec_id": "CAPEC-1",
+   "attack_ids": [
+    "T1068"
+   ],
+   "request_excerpt": "GET /items/posts?fields=id,title&search=<secret needle> as reader without secret grant -> row returned pre-fix",
+   "remediation_ref": "FIXED: non-admin search intersects permission-row field union (crates/query engine/lower). Fork parity unverified (no oracle)."
+  },
+  {
+   "id": "dogfood-deep-filter-sort-oracle",
+   "title": "deep _filter/_sort oracle ungranted child fields",
+   "tool_id": "adversarial-dogfood",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-862",
+   "capec_id": "CAPEC-1",
+   "attack_ids": [
+    "T1068"
+   ],
+   "request_excerpt": "GET /items/posts?fields=id,author.name&deep[author][_filter][secret][_eq]=<secret> -> 200 author present pre-fix",
+   "remediation_ref": "FIXED: deep _filter/_sort/_fields ride gate_field_map_query (crates/api/src/items.rs)."
+  },
+  {
+   "id": "dogfood-mcp-registry-execute-gate-bypass",
+   "title": "MCP registry execute skips gate stack, fabricated public identity",
+   "tool_id": "adversarial-dogfood",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-862",
+   "capec_id": "CAPEC-1",
+   "attack_ids": [
+    "T1068"
+   ],
+   "request_excerpt": "registry execute -> DataAccess as public 127.0.0.1, no admin/delete gates (contained: schema read-only, DataAccess valves)",
+   "remediation_ref": "FIXED: caller accountability threaded, inner dispatch rides dispatch_tool gates (crates/mcp/src/handler.rs)."
+  },
+  {
+   "id": "dogfood-mcp-token-extraction",
+   "title": "MCP token extraction: raw Bearer header, undecoded query token, no multi-method refusal",
+   "tool_id": "adversarial-dogfood",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-287",
+   "capec_id": "CAPEC-151",
+   "attack_ids": [
+    "T1078"
+   ],
+   "request_excerpt": "Authorization: Bearer <token> rode into verification verbatim",
+   "remediation_ref": "FIXED: api-layer semantics (strip Bearer, percent-decode, RFC6750 refusal) in crates/mcp/src/router.rs."
+  },
+  {
+   "id": "dogfood-ext-host-fs-candidate-traversal",
+   "title": "fs:scoped candidate path traversal matched scoped patterns",
+   "tool_id": "adversarial-dogfood",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-22",
+   "capec_id": "CAPEC-126",
+   "attack_ids": [
+    "T1083"
+   ],
+   "request_excerpt": "check_fs_read('acme/../../etc/passwd') under pattern acme/** matched pre-fix (no production consumer yet)",
+   "remediation_ref": "FIXED: namespace-relative candidate grammar before glob (crates/ext-host/src/capability.rs)."
+  },
+  {
+   "id": "dogfood-ext-host-glob-exponential",
+   "title": "glob matcher exponential backtracking",
+   "tool_id": "adversarial-dogfood",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-1333",
+   "capec_id": "CAPEC-130",
+   "attack_ids": [
+    "T1499"
+   ],
+   "request_excerpt": "pattern *a repeated + b vs long non-matching candidate",
+   "remediation_ref": "FIXED: iterative greedy-star matcher O(p*c) (crates/ext-host/src/scope.rs)."
+  },
+  {
+   "id": "dogfood-bridge-env-seed-bypass",
+   "title": "ops:bridge $env seed bypasses env:read",
+   "tool_id": "adversarial-dogfood",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-862",
+   "capec_id": "CAPEC-1",
+   "attack_ids": [
+    "T1552"
+   ],
+   "request_excerpt": "transform grant + {{ $env.KEY }} templating read injected env without env:read",
+   "remediation_ref": "FIXED: $env filtered through env:read grant+key rows before seeding (bound_executor.rs)."
+  },
+  {
+   "id": "dogfood-bridge-request-egress-composition",
+   "title": "ops:bridge request egress without network:fetch scope",
+   "tool_id": "adversarial-dogfood",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-918",
+   "capec_id": "CAPEC-664",
+   "attack_ids": [
+    "T1071"
+   ],
+   "request_excerpt": "request op row alone granted arbitrary url/method egress",
+   "remediation_ref": "FIXED: request rides check_network_fetch on templated options (bound_executor.rs); recommendation D (Leo 2026-12-18) deny-by-default sub-scopes per effect class — bare network:fetch grants no destination, mail/trigger/notification rows, valved rows refused (tests/bridge_subscopes.rs)."
+  },
+  {
+   "id": "dogfood-qs-bracket-depth",
+   "title": "query-string bracket nesting unbounded recursion",
+   "tool_id": "adversarial-dogfood",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-674",
+   "capec_id": "CAPEC-130",
+   "attack_ids": [
+    "T1499"
+   ],
+   "request_excerpt": "filter[a][a][a]... deep nesting",
+   "remediation_ref": "FIXED: 32-segment cap, over-deep keys literal (crates/query/src/qs.rs)."
+  },
+  {
+   "id": "dogfood-jwt-padding-malleability",
+   "title": "JWT base64url padding malleability",
+   "tool_id": "adversarial-dogfood",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-347",
+   "capec_id": "CAPEC-151",
+   "attack_ids": [
+    "T1078"
+   ],
+   "request_excerpt": "<token>=garbage verified pre-fix",
+   "remediation_ref": "FIXED: canonical unpadded base64url only (crates/auth/src/jwt.rs)."
+  },
+  {
+   "id": "dogfood-ext-host-resource-caps-residual",
+   "title": "ext-host ResourceCaps stored, not enforced on V8",
+   "tool_id": "adversarial-dogfood",
+   "severity": "medium",
+   "confidence": "high",
+   "cwe_id": "CWE-770",
+   "capec_id": "CAPEC-130",
+   "attack_ids": [
+    "T1499"
+   ],
+   "request_excerpt": "caps config present; no heap limit / watchdog termination wiring; host feature default-off, not api-mounted",
+   "remediation_ref": "RESIDUAL closure: do not mount for untrusted extensions until caps enforced+proven."
+  },
+  {
+   "id": "dogfood-permissions-batch-atomicity-residual",
+   "title": "permissions/policies batch partial persistence",
+   "tool_id": "adversarial-dogfood",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-662",
+   "capec_id": "CAPEC-1",
+   "attack_ids": [
+    "T1068"
+   ],
+   "request_excerpt": "sequential inserts; later-row failure leaves earlier rows",
+   "remediation_ref": "RESIDUAL: pre-gate + single-transaction refactor named."
+  },
+  {
+   "id": "dogfood-refresh-rotation-race-residual",
+   "title": "stateless refresh rotation race",
+   "tool_id": "adversarial-dogfood",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-362",
+   "capec_id": "CAPEC-151",
+   "attack_ids": [
+    "T1078"
+   ],
+   "request_excerpt": "concurrent refresh same token both mint; one successor persists",
+   "remediation_ref": "RESIDUAL: token possession required first; fork parity unverified."
+  },
+  {
+   "id": "dogfood-lru-rustsec-2026-0253-closure",
+   "title": "lru 0.16.4 RUSTSEC-2026-0253 via dioxus-server: linked default-on, pop() unreachable (ISRG disabled, String keys)",
+   "tool_id": "adversarial-dogfood",
+   "severity": "low",
+   "confidence": "high",
+   "cwe_id": "CWE-416",
+   "capec_id": "CAPEC-130",
+   "attack_ids": [
+    "T1499"
+   ],
+   "request_excerpt": "cargo audit: lru 0.16.4 unsound + chrono 0.4.46/paste 1.0.15 unmaintained; sole LruCache is dioxus-server ISRG InMemoryCache<String,_>, never constructed under ServeConfig::new() (incremental: None); String Drop cannot panic, no catch_unwind in repo/dioxus-server",
+   "remediation_ref": "CLOSURE (worker E): no compatible fix (dioxus-server lru=0.16.0 req excludes fixed >=0.18.2; dioxus 0.7.11 CLI-only, 0.8 alpha/deferred; crates-io patch rejected by cargo). deny.toml advisory ignores with removal conditions + guardrail test incremental_renderer_stays_disabled_rustsec_2026_0253 (crates/web/src/router.rs). API-only --no-default-features excludes chain. See docs/ADVERSARIAL-DOGFOOD-2026-12-18.md worker-E section."
+  }
+ ]
+}

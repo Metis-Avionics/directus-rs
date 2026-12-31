@@ -376,6 +376,16 @@ impl EmailRateLimiter {
     /// # Errors
     /// [`RateConsumption`] when the bucket is exhausted.
     pub fn consume(&self, key: &str) -> Result<(), RateConsumption> {
+        // Fail-closed zero policy (2026-12-19 sweep): duration=0 made the
+        // refill division infinite, instantly refilling every bucket —
+        // a limiter bypass. Zero points/duration reject everything.
+        if self.points == 0 || self.duration == 0 {
+            return Err(RateConsumption {
+                points: self.points(),
+                duration: self.duration(),
+                message: self.message.clone(),
+            });
+        }
         let rejection = RateConsumption {
             points: self.points(),
             duration: self.duration(),
@@ -411,4 +421,18 @@ fn unix_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|unix| unix.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod failopen_tests {
+    use super::*;
+
+    /// Fail-open sweep 2026-12-19: zero duration/points reject, never
+    /// infinite-refill.
+    #[test]
+    fn zero_policy_mail_limiter_rejects_everything() {
+        assert!(EmailRateLimiter::new(5, 0, None).consume("f").is_err());
+        assert!(EmailRateLimiter::new(0, 60, None).consume("f").is_err());
+        assert!(EmailRateLimiter::new(5, 60, None).consume("f").is_ok());
+    }
 }

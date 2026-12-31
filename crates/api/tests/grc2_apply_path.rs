@@ -97,6 +97,12 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_entitled(true).await
+}
+
+/// Fixture with an explicit entitlement posture (licensed staging default;
+/// `false` = the fork's unlicensed restricted-resource posture).
+async fn fixture_entitled(custom_permission_rules_enabled: bool) -> Fixture {
     let db = Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
         .await
         .expect("sqlite pool");
@@ -113,7 +119,10 @@ async fn fixture() -> Fixture {
     let app = directus_api::router(AppState {
         db: db.clone(),
         schema: registry,
-        config: ApiConfig::fork_login_defaults(SECRET),
+        config: ApiConfig {
+            custom_permission_rules_enabled,
+            ..ApiConfig::fork_login_defaults(SECRET)
+        },
         login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
     });
 
@@ -879,6 +888,26 @@ async fn co_h_body_literal_families() {
     // the array body rides the createMany lane
     let (status, _body) = post_bearer(&fix.app, "/collections", "[]", Some(ADMIN_TOKEN)).await;
     assert_eq!(status, 200);
+
+    // the two recorded positioned families render V8's text byte-exact
+    // (replay row 9; the `[1,2` capture) — the 2026-12-18 narrowing of the
+    // body-positioned-text residual; unrecorded families keep serde text.
+    for (raw, message) in [
+        (
+            "{\"a\" 1",
+            "Invalid payload. Expected ':' after property name in JSON at position 5 (line 1 column 6).",
+        ),
+        (
+            "[1,2",
+            "Invalid payload. Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5).",
+        ),
+    ] {
+        let (status, body) = post_bearer(&fix.app, "/collections", raw, Some(ADMIN_TOKEN)).await;
+        assert_eq!(status, 400, "positioned family {raw}: {body}");
+        let (rendered, extensions) = first_error(&body);
+        assert_eq!(rendered, message, "V8 bytes for {raw}");
+        assert_eq!(ext(&extensions, "code"), json!("INVALID_PAYLOAD"));
+    }
 }
 
 /// CO-I — the required-field presence gate on `/policies`: the fork's
@@ -940,7 +969,205 @@ async fn co_i_policies_required_field_presence() {
     // (fork live bytes: {"message":"custom_permission_rules_enabled is a
     // restricted resource.","extensions":{"category":"custom_permission_rules_enabled","code":"RESOURCE_RESTRICTED"}})
     // — the rung's taxonomy carries the class (ResourceRestrictedError) for
-    // the rungs that render it; the licence surface is a documented residual.
+    // the rungs that render it; the licence surface is a documented
+    // residual, reproduced hermetically in
+    // `residual_entitlement_gate_divergence_pinned` below.
+}
+
+/// RESIDUAL (narrowed 2026-12-18) — licensed-posture pin for
+/// `grc2-restricted-resource-entitlement-gate-residual`: the entitlement
+/// seam has landed (`custom_permission_rules_enabled`); this battery's
+/// default fixture rides the LICENSED posture so CO-F/CO-J narrowed-fields
+/// staging keeps working, and these cases pin that posture. The
+/// unlicensed posture rendering the fork bytes is pinned by
+/// `entitlement_unlicensed_renders_fork_restricted_bytes` below. What
+/// stays residual: real licence-verification substrate (posture is
+/// explicit config, not a verified licence) and the unrecorded
+/// `validation`/`presets` trigger bytes.
+#[tokio::test]
+async fn residual_entitlement_gate_divergence_pinned() {
+    let fix = fixture().await;
+
+    // admin + non-null permissions rule → fork replay row 48: 403
+    // RESOURCE_RESTRICTED; current port: 200, row stored.
+    let probe = json!({"policy": SERVICE_POLICY, "collection": "directus_permissions", "action": "create", "fields": "*", "permissions": {"name": {"_eq": "x"}}, "validation": Value::Null});
+    let (status, body) = post_bearer(
+        &fix.app,
+        "/permissions",
+        &probe.to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200, "RESIDUAL: entitlement gate absent: {body}");
+
+    // admin + narrowed fields → fork captures row 39: 403
+    // RESOURCE_RESTRICTED; current port: 200.
+    let probe = json!({"policy": SERVICE_POLICY, "collection": "grc2_authors", "action": "create", "fields": "name", "permissions": Value::Null, "validation": Value::Null});
+    let (status, body) = post_bearer(
+        &fix.app,
+        "/permissions",
+        &probe.to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200, "RESIDUAL: narrowed fields ungated: {body}");
+
+    // admin + empty body → fork replay row 12: 403 RESOURCE_RESTRICTED
+    // (entitlement fires before processPayload); current port: the
+    // required-presence slice answers 400 FAILED_VALIDATION instead.
+    let (status, body) = post_bearer(&fix.app, "/permissions", "", Some(ADMIN_TOKEN)).await;
+    assert_eq!(status, 400, "RESIDUAL: presence slice preempts: {body}");
+    let (message, extensions) = first_error(&body);
+    assert_eq!(
+        message,
+        "Validation failed for field \"policy\". Value is required."
+    );
+    assert_eq!(ext(&extensions, "code"), json!("FAILED_VALIDATION"));
+
+    // plain + custom rule → fork captures row 87: 403 RESOURCE_RESTRICTED
+    // (entitlement precedes the create gate); current port: 403
+    // collection-forbidden FORBIDDEN — same status, different class.
+    let probe = json!({"policy": PLAIN_POLICY, "collection": "grc2_authors", "action": "read", "fields": "*", "permissions": {"status": {"_eq": "published"}}, "validation": Value::Null});
+    let (status, body) = post_bearer(
+        &fix.app,
+        "/permissions",
+        &probe.to_string(),
+        Some(PLAIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (_message, extensions) = first_error(&body);
+    assert_eq!(
+        ext(&extensions, "code"),
+        json!("FORBIDDEN"),
+        "RESIDUAL: fork renders RESOURCE_RESTRICTED here: {body}"
+    );
+}
+
+/// CLOSED 2026-12-19 (fail-open sweep): `processPayload`'s validation
+/// FILTER rules are now enforced on items create (presets application
+/// remains unported). No fork bytes for the filter family are recorded
+/// in the goldens, so the refusal shape is the taxonomy's
+/// FailedValidation family, not oracle-settled bytes.
+/// The permission row is seeded by direct SQL because the apply path's
+/// entitlement residual (above) is a separate divergence. Presets are
+/// absent one level deeper: `PermissionRow` (crates/permissions/src/
+/// policy.rs) carries no `presets` field and this fixture's
+/// `directus_permissions` DDL has no `presets` column.
+#[tokio::test]
+async fn validation_filter_is_enforced_on_create() {
+    let fix = fixture().await;
+
+    let (status, body) = post_bearer(
+        &fix.app,
+        "/collections",
+        &json!({"collection": "grc2_authors", "schema": {}, "fields": [
+            {"field": "id", "type": "integer", "schema": {"is_primary_key": true, "has_auto_increment": true}},
+            {"field": "name", "type": "string"}]}).to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // plain may create authors, but only rows satisfying name = 'ada'
+    // under the fork's validation filter.
+    fix.db
+        .execute_in_transaction(&[Sql::raw(
+            "INSERT INTO directus_permissions (policy, collection, action, fields, permissions, validation) \
+             VALUES ('grc2-policy-plain', 'grc2_authors', 'create', '*', NULL, '{\"name\":{\"_eq\":\"ada\"}}')",
+        )])
+        .await
+        .expect("seed validation row");
+
+    // The filter IS evaluated — 'eve' refuses with FailedValidation and
+    // nothing is stored; the conforming 'ada' create passes.
+    let (status, body) = post_bearer(
+        &fix.app,
+        "/items/grc2_authors",
+        &json!({"name": "eve"}).to_string(),
+        Some(PLAIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 400, "validation filter enforced: {body}");
+    let stored = scalar(
+        &fix.db,
+        "SELECT count(*) FROM grc2_authors WHERE name = 'eve'",
+    )
+    .await;
+    assert_eq!(stored, json!(0), "the unvalidated row must not land");
+    let (status, body) = post_bearer(
+        &fix.app,
+        "/items/grc2_authors",
+        &json!({"name": "ada"}).to_string(),
+        Some(PLAIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200, "conforming create passes: {body}");
+}
+
+/// Paired capture for the privilege candidate
+/// `grc2-create-gate-read-action-403-parity`, current-port side: the read
+/// persona (read row on `grc2_authors`, no create row on
+/// `directus_permissions` — seeding pinned in the fixture) probes
+/// `POST /permissions` exactly as captures row 60 recorded against the
+/// fork. The hermetic dispatch must reproduce the fixture's port capture
+/// byte-for-byte, and the port body must equal the recorded oracle body
+/// (stack-stripped normalization) — current-port parity for THIS cell.
+/// The historical pre-fix port capture remains absent (named in the
+/// fixture); per mitred's verification layer the historical claim stays
+/// Inconclusive, and this test mints no Verified verdict.
+#[tokio::test]
+async fn privilege_candidate_paired_capture_current_port() {
+    let fix = fixture().await;
+
+    // seeding: the read persona's read row, granted through the rung.
+    grant_permission(&fix, READ_POLICY, "grc2_authors", "read", "*").await;
+
+    let probe = json!({"policy": READ_POLICY, "collection": "grc2_authors", "action": "create", "fields": "*", "permissions": Value::Null, "validation": Value::Null});
+    let (status, body) = post_bearer(
+        &fix.app,
+        "/permissions",
+        &probe.to_string(),
+        Some(READ_TOKEN),
+    )
+    .await;
+
+    let fixture_raw = include_str!("goldens/grc/privilege-candidate-paired-capture.json");
+    let paired: Value = serde_json::from_str(fixture_raw).expect("paired fixture parses");
+    assert_eq!(paired["schema"], "mitred.findings/v1");
+    // mitred.findings/v1 has no capture-pair structure (additionalProperties
+    // = false; validator-verified), so the pair rides scan_meta as a JSON
+    // string — the encoding is named in the fixture itself.
+    let capture: Value = serde_json::from_str(
+        paired["scan_meta"]["paired_capture_json"]
+            .as_str()
+            .expect("paired_capture_json string"),
+    )
+    .expect("paired capture parses");
+    let capture = &capture;
+    assert_eq!(
+        capture["candidate_id"],
+        "grc2-create-gate-read-action-403-parity"
+    );
+
+    // the port side is a real capture of this dispatch, not prose.
+    assert_eq!(capture["port_capture"]["status"], json!(status));
+    assert_eq!(capture["port_capture"]["body"], json!(body));
+
+    // current-port parity for this cell: status and normalized body equal
+    // the recorded oracle capture (captures row 60).
+    assert_eq!(capture["oracle_capture"]["status"], json!(status));
+    assert_eq!(capture["oracle_capture"]["body_normalized"], json!(body));
+
+    // the absences stay named — never silently dropped.
+    let absent = capture["absent"].as_array().expect("absent list");
+    assert!(
+        absent.iter().any(|row| row
+            .as_str()
+            .unwrap_or_default()
+            .contains("pre-fix port capture")),
+        "the historical absence must stay named: {absent:?}"
+    );
 }
 
 /// CO-J — the `directus_permissions.fields` cast-csv system field: CSV text
@@ -1119,4 +1346,76 @@ fn contract_apply_path_controls() {
                 .is_empty()
         );
     }
+}
+
+/// Entitlement seam, unlicensed posture (2026-12-18): the recorded fork
+/// triggers render the fork's RESOURCE_RESTRICTED bytes BEFORE
+/// processPayload (admin and plain alike), nothing is stored, and the
+/// unrestricted shape still creates. Oracle: apply-path-fork-replay rows
+/// 12/48/49 + captures rows 39/87 (message/category/code pinned in CO-I).
+#[tokio::test]
+async fn entitlement_unlicensed_renders_fork_restricted_bytes() {
+    let fix = fixture_entitled(false).await;
+    let cases: Vec<(String, &str)> = vec![
+        // admin + non-null permissions (replay row 48)
+        (
+            json!({"policy": SERVICE_POLICY, "collection": "directus_permissions", "action": "create", "fields": "*", "permissions": {"name": {"_eq": "x"}}, "validation": Value::Null}).to_string(),
+            ADMIN_TOKEN,
+        ),
+        // admin + narrowed fields (captures row 39)
+        (
+            json!({"policy": SERVICE_POLICY, "collection": "grc2_authors", "action": "create", "fields": "name", "permissions": Value::Null, "validation": Value::Null}).to_string(),
+            ADMIN_TOKEN,
+        ),
+        // admin + empty body (replay row 12 — entitlement before presence)
+        (String::new(), ADMIN_TOKEN),
+        // plain + custom rule (captures row 87 — entitlement before create gate)
+        (
+            json!({"policy": PLAIN_POLICY, "collection": "grc2_authors", "action": "read", "fields": "*", "permissions": {"status": {"_eq": "published"}}, "validation": Value::Null}).to_string(),
+            PLAIN_TOKEN,
+        ),
+    ];
+    for (body, token) in &cases {
+        let (status, response) = post_bearer(&fix.app, "/permissions", body, Some(token)).await;
+        assert_eq!(status, 403, "{response}");
+        let (message, extensions) = first_error(&response);
+        assert_eq!(
+            message,
+            "custom_permission_rules_enabled is a restricted resource."
+        );
+        assert_eq!(
+            ext(&extensions, "category"),
+            json!("custom_permission_rules_enabled")
+        );
+        assert_eq!(ext(&extensions, "code"), json!("RESOURCE_RESTRICTED"));
+    }
+    let stored = scalar(&fix.db, "SELECT count(*) FROM directus_permissions").await;
+    assert_eq!(stored, json!(0), "no restricted row was stored");
+
+    // Batch atomicity: a restricted member blocks the whole batch.
+    let batch = json!([
+        {"policy": SERVICE_POLICY, "collection": "grc2_authors", "action": "read", "fields": "*", "permissions": Value::Null, "validation": Value::Null},
+        {"policy": SERVICE_POLICY, "collection": "grc2_authors", "action": "read", "fields": "name", "permissions": Value::Null, "validation": Value::Null}
+    ]);
+    let (status, response) = post_bearer(
+        &fix.app,
+        "/permissions",
+        &batch.to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 403, "{response}");
+    let stored = scalar(&fix.db, "SELECT count(*) FROM directus_permissions").await;
+    assert_eq!(stored, json!(0), "batch pre-check stored nothing");
+
+    // The unrestricted shape still creates under the unlicensed posture.
+    let probe = json!({"policy": SERVICE_POLICY, "collection": "grc2_authors", "action": "read", "fields": "*", "permissions": Value::Null, "validation": Value::Null});
+    let (status, response) = post_bearer(
+        &fix.app,
+        "/permissions",
+        &probe.to_string(),
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
 }

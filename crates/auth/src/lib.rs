@@ -21,10 +21,13 @@ pub mod verify;
 pub use jwt::{TokenClaims, decode_claims, is_directus_jwt, sign_access_jwt, verify_access_jwt};
 pub use login::{
     AuthConfig, DEFAULT_AUTH_PROVIDER, Exhausted, LoginAttemptsLimiter, LoginContext, LoginInput,
-    LoginMode, LoginOptions, LoginOutcome, SessionRow, login_local, logout_local, nanoid64,
-    refresh_local, verify_password,
+    LoginMode, LoginOptions, LoginOutcome, SessionRow, hash_password, login_local, logout_local,
+    nanoid64, refresh_local, verify_password,
 };
-pub use verify::{VerifiedIdentity, fetch_global_access, fetch_roles_tree, verify_token};
+pub use verify::{
+    IDENTITY_CACHE_TTL, VerifiedIdentity, fetch_global_access, fetch_roles_tree,
+    invalidate_identity_cache, verify_token, verify_token_cached_read,
+};
 
 use std::fmt;
 

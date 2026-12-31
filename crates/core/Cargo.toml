@@ -13,6 +13,8 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 directus-testkit = { workspace = true }
+# Bounded-fuzz battery (tests/ip_fuzz.rs) — workspace pin, already adopted.
+proptest = { workspace = true }
 
 [lints]
 workspace = true

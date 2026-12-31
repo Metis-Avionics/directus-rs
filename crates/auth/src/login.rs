@@ -107,12 +107,73 @@ pub fn verify_password(password: &str, stored_hash: &str) -> Result<(), Directus
     let params =
         argon2::Params::try_from(&parsed).map_err(|_| DirectusError::InvalidCredentials)?;
 
+    // Fail-closed resource caps (2026-12-19 sweep): the PHC string is
+    // DB-stored data, and its m/t/p parameters size the verification work.
+    // A planted hash with enormous parameters would turn every login
+    // attempt for that user into a memory/CPU exhaustion. The fork mints
+    // m=65536,t=3,p=4; the caps keep generous headroom for re-parameterised
+    // hashes while refusing absurd work factors as InvalidCredentials.
+    if params.m_cost() > 262_144 || params.t_cost() > 10 || params.p_cost() > 16 {
+        return Err(DirectusError::InvalidCredentials);
+    }
+
     let engine = argon2::Argon2::new(algorithm, version, params);
 
     use argon2::password_hash::PasswordVerifier;
     engine
         .verify_password(password.as_bytes(), &parsed)
         .map_err(|_| DirectusError::InvalidCredentials)
+}
+
+/// Hash a password for storage / persona seeding — the mint side of
+/// [`verify_password`], in the fork's exact PHC shape: `argon2id` v19,
+/// node-argon2@0.44 default params (`m=65536,t=3,p=4`), 16-byte random salt,
+/// 32-byte output (`$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>`), so a hash
+/// minted here verifies in the fork and vice versa. Salt randomness rides
+/// `/dev/urandom`, the same entropy posture as [`nanoid64`] (no RNG crate in
+/// the pinned surface; a failed read panics rather than minting from a
+/// deterministic fallback).
+///
+/// An empty password refuses (`InvalidPayload` — an internal seeding
+/// closure, not a wire shape: no route calls this yet, and seeding a
+/// credential-less persona is exactly the footgun this exists to prevent).
+pub fn hash_password(password: &str) -> Result<String, DirectusError> {
+    use std::io::Read;
+
+    if password.is_empty() {
+        return Err(DirectusError::InvalidPayload {
+            reason: "password must not be empty".into(),
+        });
+    }
+
+    let mut salt_bytes = [0u8; 16];
+    let mut urandom = std::fs::File::open("/dev/urandom").expect("entropy /dev/urandom opens");
+    urandom
+        .read_exact(&mut salt_bytes)
+        .expect("16 random salt bytes");
+
+    let salt = argon2::password_hash::SaltString::encode_b64(&salt_bytes).map_err(|_| {
+        DirectusError::ServiceUnavailable {
+            service: "argon2".into(),
+            reason: "Couldn't hash password.".into(),
+        }
+    })?;
+    let params = argon2::Params::new(65_536, 3, 4, Some(32)).map_err(|_| {
+        DirectusError::ServiceUnavailable {
+            service: "argon2".into(),
+            reason: "Couldn't hash password.".into(),
+        }
+    })?;
+    let engine = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+
+    use argon2::password_hash::PasswordHasher;
+    engine
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|_| DirectusError::ServiceUnavailable {
+            service: "argon2".into(),
+            reason: "Couldn't hash password.".into(),
+        })
 }
 
 // ── public surface ───────────────────────────────────────────────────────────
@@ -308,8 +369,8 @@ impl SessionRow {
     /// is the function that writes "the SAME DB row Node would write", with
     /// the same field set, NULL posture and timestamp binding.
     pub async fn create(db: &Db, row: &SessionRow) -> Result<(), DbError> {
-        let mut insert = session_insert_sql(db, SessionKind::Login);
-        row_binds(db, &mut insert, row, SessionKind::Login);
+        let mut insert = session_insert_sql(db, SessionKind::Login, false);
+        row_binds(db, &mut insert, row, SessionKind::Login, false);
         insert.push_raw(")");
         db.execute_in_transaction(&[insert]).await
     }
@@ -325,16 +386,52 @@ enum SessionKind {
     Stateful,
 }
 
+/// Whether `directus_sessions` carries the fork-only `oauth_client`
+/// column (2026-12-25 G1): the REBORN fork schema has it, upstream
+/// Directus 11.17.4 does not, and selecting/inserting it there 503s
+/// refresh/logout. Probed per call from the catalog — no cache, so
+/// mixed-schema processes and tests stay correct — and a probe failure
+/// propagates (fail closed: never silently drop the oauth guard on a
+/// schema that has the column).
+pub(crate) async fn sessions_has_oauth_client(db: &Db) -> Result<bool, DbError> {
+    use directus_db::Dialect;
+    let mut query = match db.dialect() {
+        Dialect::Postgres | Dialect::CockroachDb | Dialect::Redshift => Sql::raw(
+            "SELECT 1 AS present FROM information_schema.columns              WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
+        ),
+        Dialect::MySql => Sql::raw(
+            "SELECT 1 AS present FROM information_schema.columns              WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+        ),
+        Dialect::Sqlite => Sql::raw("SELECT 1 AS present FROM pragma_table_info(?) WHERE name = ?"),
+        Dialect::MsSql => Sql::raw(
+            "SELECT 1 AS present FROM INFORMATION_SCHEMA.COLUMNS              WHERE TABLE_NAME = ? AND COLUMN_NAME = ?",
+        ),
+        Dialect::Oracle => Sql::raw(
+            "SELECT 1 AS present FROM USER_TAB_COLUMNS              WHERE TABLE_NAME = ? AND COLUMN_NAME = ?",
+        ),
+    };
+    let (table, column) = if db.dialect() == Dialect::Oracle {
+        ("DIRECTUS_SESSIONS", "OAUTH_CLIENT")
+    } else {
+        ("directus_sessions", "oauth_client")
+    };
+    query.binds.push(Value::String(table.to_owned()));
+    query.binds.push(Value::String(column.to_owned()));
+    Ok(!db.fetch_rows(&query).await?.is_empty())
+}
+
 /// INSERT column list per write kind, in the fork's declared order.
-fn session_insert_sql(db: &Db, kind: SessionKind) -> Sql {
+/// `include_oauth` is the [`sessions_has_oauth_client`] probe result:
+/// stateful copies name the column only where the schema carries it.
+fn session_insert_sql(db: &Db, kind: SessionKind, include_oauth: bool) -> Sql {
     let mut sql = Sql::raw(format!(
         "INSERT INTO {} (",
         quote_ident(db, "directus_sessions")
     ));
 
-    let columns: &[&str] = match kind {
-        SessionKind::Login => &["token", "user", "expires", "ip", "user_agent", "origin"],
-        SessionKind::Stateful => &[
+    let columns: &[&str] = match (kind, include_oauth) {
+        (SessionKind::Login, _) => &["token", "user", "expires", "ip", "user_agent", "origin"],
+        (SessionKind::Stateful, true) => &[
             "token",
             "user",
             "expires",
@@ -343,6 +440,15 @@ fn session_insert_sql(db: &Db, kind: SessionKind) -> Sql {
             "origin",
             "share",
             "oauth_client",
+        ],
+        (SessionKind::Stateful, false) => &[
+            "token",
+            "user",
+            "expires",
+            "ip",
+            "user_agent",
+            "origin",
+            "share",
         ],
     };
 
@@ -359,10 +465,19 @@ fn session_insert_sql(db: &Db, kind: SessionKind) -> Sql {
 
 /// Bind the row values onto an insert fragment, in the same column order as
 /// [`session_insert_sql`]. Callers append the closing `)`.
-fn row_binds(db: &Db, sql: &mut Sql, row: &SessionRow, kind: SessionKind) {
+fn row_binds(db: &Db, sql: &mut Sql, row: &SessionRow, kind: SessionKind, include_oauth: bool) {
     sql.push_bind(Value::String(row.token.clone()));
     sql.push_raw(", ");
-    sql.push_bind(Value::String(row.user.clone()));
+    // `user` is a uuid column on postgres: sqlx binds TEXT, which the
+    // server rejects against uuid (G1 login 503) — cast like every
+    // uuid comparison in this module. An empty user is a share session:
+    // bind NULL, never '' (which no uuid column accepts).
+    if row.user.is_empty() {
+        sql.push_bind(Value::Null);
+    } else {
+        sql.push_bind(Value::String(row.user.clone()));
+    }
+    sql.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
     sql.push_raw(", ");
     push_timestamp(db, sql, row.expires);
     sql.push_raw(", ");
@@ -375,8 +490,11 @@ fn row_binds(db: &Db, sql: &mut Sql, row: &SessionRow, kind: SessionKind) {
     if matches!(kind, SessionKind::Stateful) {
         sql.push_raw(", ");
         opt_string_bind(sql, &row.share);
-        sql.push_raw(", ");
-        opt_string_bind(sql, &row.oauth_client);
+        sql.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
+        if include_oauth {
+            sql.push_raw(", ");
+            opt_string_bind(sql, &row.oauth_client);
+        }
     }
 }
 
@@ -451,6 +569,50 @@ impl LoginAttemptsLimiter {
     }
 }
 
+/// Fail-closed SECRET posture for the mint paths (login/refresh). The fork
+/// refuses to boot without `SECRET`, so no fork wire bytes exist for this
+/// arm; the port's env surface defaults an unset `SECRET` to empty
+/// (`crates/api/src/state.rs`), and minting HS256 tokens under an empty,
+/// publicly-known key would hand out forgeable credentials that
+/// `verify_token` then refuses anyway. Refuse up front — before password
+/// verification (no credential oracle) and before any session-row write or
+/// rotation — with the same `ServiceUnavailable` shape `verify_token`
+/// already uses for this posture.
+fn require_signing_secret(config: &AuthConfig) -> Result<(), DirectusError> {
+    if config.secret.is_empty() {
+        return Err(DirectusError::ServiceUnavailable {
+            service: "jwt".into(),
+            reason: "Couldn't verify token.".into(),
+        });
+    }
+    Ok(())
+}
+
+/// `now + ttl` for session expirations, checked: a TTL near `i64::MAX`
+/// (env-parseable) must refuse as a posture failure, never overflow-panic
+/// (debug) or wrap into a past expiry (release).
+/// `iat + ttl_secs` for the access-token `exp` claim, checked the same
+/// way: an env TTL near i64::MAX must refuse, never overflow-panic
+/// (debug) or wrap into a past/far-future exp (release).
+fn checked_exp_claim(now_unix_ms: i64, ttl_ms: i64) -> Result<i64, DirectusError> {
+    now_unix_ms
+        .div_euclid(1_000)
+        .checked_add(ttl_ms / 1_000)
+        .ok_or_else(|| DirectusError::ServiceUnavailable {
+            service: "jwt".into(),
+            reason: "Couldn't verify token.".into(),
+        })
+}
+
+fn checked_expiration(now_unix_ms: i64, ttl_ms: i64) -> Result<i64, DirectusError> {
+    now_unix_ms
+        .checked_add(ttl_ms)
+        .ok_or_else(|| DirectusError::ServiceUnavailable {
+            service: "jwt".into(),
+            reason: "Couldn't verify token.".into(),
+        })
+}
+
 // ── the login service ────────────────────────────────────────────────────────
 
 /// Which failures the fork stalls before rethrowing (`stall(ms, start)`
@@ -505,6 +667,7 @@ pub async fn login_local(
     limiter: &LoginAttemptsLimiter,
     now_unix_ms: i64,
 ) -> Result<LoginOutcome, DirectusError> {
+    require_signing_secret(config)?;
     let start = Instant::now();
 
     let result = login_local_inner(db, input, options, context, config, limiter, now_unix_ms).await;
@@ -631,7 +794,9 @@ async fn login_local_inner(
 
     // ── token payload (authentication.ts:233-257) ──
     let refresh_token = nanoid64();
-    let refresh_expiration_ms = now_unix_ms + config.refresh_token_ttl_ms;
+    let refresh_expiration_ms = checked_expiration(now_unix_ms, config.refresh_token_ttl_ms)
+        .map_err(Box::new)
+        .map_err(Stalling::Pass)?;
 
     let mut claims = serde_json::Map::new();
     claims.insert("id".into(), Value::String(user.id.clone()));
@@ -659,7 +824,12 @@ async fn login_local_inner(
     claims.insert("iat".into(), Value::Number(issued_at_s.into()));
     claims.insert(
         "exp".into(),
-        Value::Number((issued_at_s + ttl / 1_000).into()),
+        Value::Number(
+            checked_exp_claim(now_unix_ms, ttl)
+                .map_err(Box::new)
+                .map_err(Stalling::Pass)?
+                .into(),
+        ),
     );
     claims.insert("iss".into(), Value::String("directus".into()));
 
@@ -717,6 +887,10 @@ pub async fn refresh_local(
     config: &AuthConfig,
     now_unix_ms: i64,
 ) -> Result<LoginOutcome, DirectusError> {
+    // Before any session-row mutation: a refresh must never rotate (and
+    // thereby invalidate) the presented token only to mint an access token
+    // signed with an empty secret that verification then refuses.
+    require_signing_secret(config)?;
     if refresh_token.is_empty() {
         return Err(DirectusError::InvalidCredentials);
     }
@@ -767,7 +941,7 @@ pub async fn refresh_local(
     } else {
         config.refresh_token_ttl_ms
     };
-    let refresh_expiration_ms = now_unix_ms + session_duration_ms;
+    let refresh_expiration_ms = checked_expiration(now_unix_ms, session_duration_ms)?;
 
     let new_refresh_token = record.session_next_token.clone().unwrap_or_else(nanoid64);
 
@@ -805,9 +979,38 @@ pub async fn refresh_local(
         swap.push_raw(&quote_ident(db, "token"));
         swap.push_raw(" = ");
         swap.push_bind(Value::String(refresh_token.to_owned()));
-        db.execute_in_transaction(&[swap])
-            .await
-            .map_err(db_error_to_service)?;
+        // Harden6b S1 (compare-and-swap): the swap and the proof it
+        // landed ride ONE transaction. Previously the UPDATE's effect
+        // was never checked, so concurrent presenters of the same
+        // token — and a refresh racing logout's delete — each minted
+        // an access token plus a phantom refresh token that exists in
+        // no session row. If the successor row is absent inside the
+        // transaction, another presenter rotated (or logout deleted)
+        // first: refuse, mint nothing.
+        let mut tx = db.begin_transaction().await.map_err(db_error_to_service)?;
+        if let Err(error) = tx.execute(&swap).await {
+            tx.rollback().await;
+            return Err(db_error_to_service(error));
+        }
+        let mut proof = Sql::raw(format!(
+            "SELECT {} FROM {} WHERE {} = ",
+            quote_ident(db, "token"),
+            quote_ident(db, "directus_sessions"),
+            quote_ident(db, "token"),
+        ));
+        proof.push_bind(Value::String(new_refresh_token.clone()));
+        let landed = match tx.fetch_rows(&proof).await {
+            Ok(rows) => !rows.is_empty(),
+            Err(error) => {
+                tx.rollback().await;
+                return Err(db_error_to_service(error));
+            }
+        };
+        if !landed {
+            tx.rollback().await;
+            return Err(DirectusError::InvalidCredentials);
+        }
+        tx.commit().await.map_err(db_error_to_service)?;
         None
     };
 
@@ -855,7 +1058,7 @@ pub async fn refresh_local(
     claims.insert("iat".into(), Value::Number(issued_at_s.into()));
     claims.insert(
         "exp".into(),
-        Value::Number((issued_at_s + ttl / 1_000).into()),
+        Value::Number(checked_exp_claim(now_unix_ms, ttl)?.into()),
     );
     claims.insert("iss".into(), Value::String("directus".into()));
 
@@ -920,9 +1123,34 @@ async fn update_stateful_session(
         bump.push_raw(&quote_ident(db, "token"));
         bump.push_raw(" = ");
         bump.push_bind(Value::String(new_session_token.to_owned()));
-        db.execute_in_transaction(&[bump])
-            .await
-            .map_err(db_error_to_service)?;
+        // Harden6b S1: prove the continuation row still exists inside
+        // the same transaction — a logout that deleted it between the
+        // record read and here must not yield a session JWT pointing
+        // at a dead row.
+        let mut tx = db.begin_transaction().await.map_err(db_error_to_service)?;
+        if let Err(error) = tx.execute(&bump).await {
+            tx.rollback().await;
+            return Err(db_error_to_service(error));
+        }
+        let mut proof = Sql::raw(format!(
+            "SELECT {} FROM {} WHERE {} = ",
+            quote_ident(db, "token"),
+            quote_ident(db, "directus_sessions"),
+            quote_ident(db, "token"),
+        ));
+        proof.push_bind(Value::String(new_session_token.to_owned()));
+        let landed = match tx.fetch_rows(&proof).await {
+            Ok(rows) => !rows.is_empty(),
+            Err(error) => {
+                tx.rollback().await;
+                return Err(db_error_to_service(error));
+            }
+        };
+        if !landed {
+            tx.rollback().await;
+            return Err(DirectusError::InvalidCredentials);
+        }
+        tx.commit().await.map_err(db_error_to_service)?;
         return Ok(new_session_token.to_owned());
     }
 
@@ -938,7 +1166,11 @@ async fn update_stateful_session(
     point.push_raw(", ");
     point.push_raw(&quote_ident(db, "expires"));
     point.push_raw(" = ");
-    push_timestamp(db, &mut point, now_unix_ms + grace_period_ms);
+    push_timestamp(
+        db,
+        &mut point,
+        checked_expiration(now_unix_ms, grace_period_ms)?,
+    );
     point.push_raw(" WHERE ");
     point.push_raw(&quote_ident(db, "token"));
     point.push_raw(" = ");
@@ -975,13 +1207,52 @@ async fn update_stateful_session(
                 oauth_client: record.oauth_client.clone(),
             };
 
-            let mut insert = session_insert_sql(db, SessionKind::Stateful);
-            row_binds(db, &mut insert, &copy_row, SessionKind::Stateful);
-            insert.push_raw(")");
-
-            db.execute_in_transaction(&[insert])
+            let include_oauth = sessions_has_oauth_client(db)
                 .await
                 .map_err(db_error_to_service)?;
+            let mut insert = session_insert_sql(db, SessionKind::Stateful, include_oauth);
+            row_binds(
+                db,
+                &mut insert,
+                &copy_row,
+                SessionKind::Stateful,
+                include_oauth,
+            );
+            insert.push_raw(")");
+
+            // Harden6b S1: re-prove the old row still points at this
+            // token INSIDE the insert transaction. A logout deleting
+            // the old row between the point and the insert previously
+            // resurrected the session as the new row.
+            let mut tx = db.begin_transaction().await.map_err(db_error_to_service)?;
+            let mut proof = Sql::raw(format!(
+                "SELECT {} FROM {} WHERE {} = ",
+                quote_ident(db, "next_token"),
+                quote_ident(db, "directus_sessions"),
+                quote_ident(db, "token"),
+            ));
+            proof.push_bind(Value::String(old_session_token.to_owned()));
+            let still_pointed = match tx.fetch_rows(&proof).await {
+                Ok(rows) => {
+                    rows.first()
+                        .and_then(|row| row.get("next_token"))
+                        .and_then(Value::as_str)
+                        == Some(new_session_token)
+                }
+                Err(error) => {
+                    tx.rollback().await;
+                    return Err(db_error_to_service(error));
+                }
+            };
+            if !still_pointed {
+                tx.rollback().await;
+                return Err(DirectusError::InvalidCredentials);
+            }
+            if let Err(error) = tx.execute(&insert).await {
+                tx.rollback().await;
+                return Err(db_error_to_service(error));
+            }
+            tx.commit().await.map_err(db_error_to_service)?;
 
             Ok(new_session_token.to_owned())
         }
@@ -1136,11 +1407,23 @@ pub async fn read_auth_login_attempts(db: &Db) -> Result<Option<u32>, DbError> {
 
     let rows = db.fetch_rows(&query).await?;
 
-    Ok(rows
-        .first()
-        .and_then(|row| row.get("auth_login_attempts"))
-        .and_then(Value::as_u64)
-        .map(|value| u32::try_from(value).unwrap_or(u32::MAX)))
+    // NULL / absent row = limiter off (fork parity). A PRESENT but
+    // malformed value (string, negative, float, bool — type confusion in
+    // the settings row) must NOT silently disable the limiter
+    // (2026-12-19 sweep): refuse loud as a configuration failure, which
+    // the login path surfaces as ServiceUnavailable, never unlimited
+    // attempts.
+    match rows.first().and_then(|row| row.get("auth_login_attempts")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(|value| Some(u32::try_from(value).unwrap_or(u32::MAX)))
+            .ok_or_else(|| {
+                DbError::Configuration(format!(
+                    "auth_login_attempts is not a non-negative integer: {value}"
+                ))
+            }),
+    }
 }
 
 /// `directus_users.update({status: 'suspended'})` + the fork's UPDATE
@@ -1189,8 +1472,8 @@ async fn write_login_side_effects(
         oauth_client: None,
     };
 
-    let mut insert = session_insert_sql(db, SessionKind::Login);
-    row_binds(db, &mut insert, &row, SessionKind::Login);
+    let mut insert = session_insert_sql(db, SessionKind::Login, false);
+    row_binds(db, &mut insert, &row, SessionKind::Login, false);
     insert.push_raw(")");
 
     db.execute_in_transaction(&[
@@ -1246,7 +1529,9 @@ fn activity_insert_sql(
     ));
     sql.push_bind(Value::String(action.to_owned()));
     sql.push_raw(", ");
+    // directus_activity.user is uuid on postgres (same G1 cast).
     sql.push_bind(Value::String(user_id.to_owned()));
+    sql.push_raw(directus_db::cast_suffix(db.dialect(), "uuid").as_str());
     sql.push_raw(", ");
     opt_string_bind(&mut sql, &context.ip);
     sql.push_raw(", ");
@@ -1342,14 +1627,20 @@ async fn fetch_refresh_record(
     token: &str,
     now_unix_ms: i64,
 ) -> Result<Option<RefreshRecord>, DbError> {
+    let has_oauth = sessions_has_oauth_client(db).await?;
+    let oauth_select = if has_oauth {
+        format!("s.{} AS oauth_client", quote_ident(db, "oauth_client"))
+    } else {
+        // Upstream schema: no column; a regular session's value is NULL.
+        "NULL AS oauth_client".to_owned()
+    };
     let mut query = Sql::raw(format!(
-        "SELECT s.{} AS session_next_token, s.{} AS session_user, s.{} AS session_share, s.{} AS oauth_client, \
+        "SELECT s.{} AS session_next_token, s.{} AS session_user, s.{} AS session_share, {oauth_select}, \
          u.{} AS user_id, u.{} AS user_status, u.{} AS user_role, d.{} AS share_id \
          FROM {} s LEFT JOIN {} u ON s.{} = u.{} LEFT JOIN {} d ON s.{} = d.{} WHERE s.{} = ",
         quote_ident(db, "next_token"),
         quote_ident(db, "user"),
         quote_ident(db, "share"),
-        quote_ident(db, "oauth_client"),
         quote_ident(db, "id"),
         quote_ident(db, "status"),
         quote_ident(db, "role"),
@@ -1368,7 +1659,9 @@ async fn fetch_refresh_record(
     query.push_raw(format!(" AND s.{} >= ", quote_ident(db, "expires")).as_str());
     push_now_or_bind(db, &mut query, now_unix_ms);
 
-    query.push_raw(format!(" AND s.{} IS NULL", quote_ident(db, "oauth_client")).as_str());
+    if has_oauth {
+        query.push_raw(format!(" AND s.{} IS NULL", quote_ident(db, "oauth_client")).as_str());
+    }
     query.push_raw(" AND (d.date_end IS NULL OR d.date_end >= ");
     push_now_or_bind(db, &mut query, now_unix_ms);
     query.push_raw(")");
@@ -1431,7 +1724,9 @@ async fn fetch_logout_user_id(db: &Db, token: &str) -> Result<Option<String>, Db
         quote_ident(db, "token"),
     ));
     query.push_bind(Value::String(token.to_owned()));
-    query.push_raw(format!(" AND s.{} IS NULL", quote_ident(db, "oauth_client")).as_str());
+    if sessions_has_oauth_client(db).await? {
+        query.push_raw(format!(" AND s.{} IS NULL", quote_ident(db, "oauth_client")).as_str());
+    }
     query.push_raw(" LIMIT 1");
 
     let rows = db.fetch_rows(&query).await?;
@@ -1604,7 +1899,7 @@ fn unix_millis_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
+        .unwrap_or(i64::MAX)
 }
 
 /// `stall(ms, start)` port (`api/src/utils/stall.ts`): sleep the remaining
@@ -1674,6 +1969,100 @@ mod tests {
         assert_eq!(
             verify_password("x", "$2b$10$abcdefghijklmnopqrstuvabcdefghijklmnopqrstuv"),
             Err(DirectusError::InvalidCredentials)
+        );
+    }
+
+    /// Persona-seeding mint: fork PHC shape, verifies through the same path
+    /// fork hashes take, random salt per mint, empty password refuses.
+    #[test]
+    fn hash_password_mints_the_fork_phc_shape_and_roundtrips() {
+        let hash = hash_password("correct horse battery staple").expect("hash");
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=65536,t=3,p=4$"),
+            "fork PHC shape: {hash}"
+        );
+        assert_eq!(
+            verify_password("correct horse battery staple", &hash),
+            Ok(())
+        );
+        assert_eq!(
+            verify_password("wrong", &hash),
+            Err(DirectusError::InvalidCredentials)
+        );
+        let second = hash_password("correct horse battery staple").expect("hash");
+        assert_ne!(hash, second, "random salt per mint");
+        assert!(matches!(
+            hash_password(""),
+            Err(DirectusError::InvalidPayload { .. })
+        ));
+    }
+
+    /// Fail-open sweep 2026-12-19: a planted PHC hash with absurd work
+    /// factors refuses BEFORE the expensive verify runs.
+    #[test]
+    fn absurd_argon2_work_factors_refuse_without_verifying() {
+        for hash in [
+            "$argon2id$v=19$m=4294967295,t=3,p=4$ojwMRJIkdLXyQGhldRlprQ$AlfhZVlMUzbuHEcFJtN6FhfQBXqcDlXWz7CrrmYspYY",
+            "$argon2id$v=19$m=65536,t=4294967295,p=4$ojwMRJIkdLXyQGhldRlprQ$AlfhZVlMUzbuHEcFJtN6FhfQBXqcDlXWz7CrrmYspYY",
+            "$argon2id$v=19$m=65536,t=3,p=16777215$ojwMRJIkdLXyQGhldRlprQ$AlfhZVlMUzbuHEcFJtN6FhfQBXqcDlXWz7CrrmYspYY",
+        ] {
+            assert_eq!(
+                verify_password("directusrspass", hash),
+                Err(DirectusError::InvalidCredentials),
+                "{hash}"
+            );
+        }
+    }
+
+    /// Fail-open sweep 2026-12-19: exp arithmetic is checked.
+    #[test]
+    fn exp_claim_overflow_refuses() {
+        // ms inputs are divided by 1000 first, so even maximal now+ttl
+        // stays finite in exp-seconds — the checked add proves it rather
+        // than assuming it.
+        assert!(checked_exp_claim(i64::MAX, i64::MAX).is_ok());
+        assert_eq!(
+            checked_exp_claim(1_700_000_000_000, 900_000),
+            Ok(1_700_000_900)
+        );
+    }
+
+    /// Fail-open sweep 2026-12-19: malformed auth_login_attempts refuses
+    /// loud instead of disabling the limiter; NULL stays limiter-off.
+    #[tokio::test]
+    async fn malformed_auth_login_attempts_refuses_loud() {
+        let db = Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite pool");
+        db.execute_in_transaction(&[
+            Sql::raw(
+                "CREATE TABLE directus_settings (id INTEGER PRIMARY KEY, auth_login_attempts)",
+            ),
+            Sql::raw("INSERT INTO directus_settings VALUES (1, NULL)"),
+        ])
+        .await
+        .expect("seed null");
+        assert_eq!(read_auth_login_attempts(&db).await.expect("null ok"), None);
+        db.execute_in_transaction(&[Sql::raw(
+            "UPDATE directus_settings SET auth_login_attempts = 'banana'",
+        )])
+        .await
+        .expect("seed malformed");
+        assert!(read_auth_login_attempts(&db).await.is_err());
+        db.execute_in_transaction(&[Sql::raw(
+            "UPDATE directus_settings SET auth_login_attempts = -5",
+        )])
+        .await
+        .expect("seed negative");
+        assert!(read_auth_login_attempts(&db).await.is_err());
+        db.execute_in_transaction(&[Sql::raw(
+            "UPDATE directus_settings SET auth_login_attempts = 25",
+        )])
+        .await
+        .expect("seed valid");
+        assert_eq!(
+            read_auth_login_attempts(&db).await.expect("valid ok"),
+            Some(25)
         );
     }
 
