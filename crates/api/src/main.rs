@@ -45,11 +45,39 @@ async fn main() {
         .unwrap_or_else(|error| panic!("cannot bind {host}:{port}: {error}"));
 
     tracing::info!(%host, %port, "directus-rs api listening (M1 items-read rung)");
-    // Bounded serve loop (lane A): connection cap + header-read
-    // timeout; bare axum::serve had neither configured.
-    directus_api::serve(listener, app)
-        .await
-        .unwrap_or_else(|error| panic!("server failed: {error}"));
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("server failed: {error}"));
+}
+
+/// `PORT` env parse: absent → fork default 8055; present must be a valid
+/// u16 port, otherwise a loud boot refusal (never a silent default).
+fn parse_port(raw: Option<&str>) -> Result<u16, String> {
+    match raw {
+        None => Ok(8055),
+        Some(raw) => raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("invalid PORT: {raw:?} (expected 0-65535)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_port_refuses_loud_not_silent_default() {
+        assert_eq!(parse_port(None), Ok(8055));
+        assert_eq!(parse_port(Some("8057")), Ok(8057));
+        assert!(parse_port(Some("banana")).is_err());
+        assert!(parse_port(Some("99999")).is_err());
+        assert!(parse_port(Some("-1")).is_err());
+        assert!(parse_port(Some("")).is_err());
+    }
 }
 
 /// `PORT` env parse: absent → fork default 8055; present must be a valid

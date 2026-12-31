@@ -35,13 +35,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 image = { workspace = true }
-# Bounded serve loop (lane A): hyper/hyper-util/tower already pinned
-# in the workspace table (bench transport); feature-unified here for
-# the server side (header-read timeout, connection cap).
-hyper = { workspace = true, features = ["server"] }
-hyper-util = { workspace = true, features = ["server-auto", "service"] }
-tower = { workspace = true }
-futures-util = { workspace = true }
 
 [features]
 # Heavier integration tests (shadow selftest drives the router in-process).

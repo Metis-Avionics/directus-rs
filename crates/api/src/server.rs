@@ -34,13 +34,12 @@ use crate::permissions;
 use crate::reads;
 use crate::relations;
 use crate::state::AppState;
-use axum::extract::DefaultBodyLimit;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::header;
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, head, patch, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use directus_core::envelope::ErrorEnvelope;
 use directus_core::error::DirectusError;
@@ -370,18 +369,13 @@ pub fn router(state: AppState) -> Router {
         // minimal GraphQL, assets valve, read-only management lists.
         .route(
             "/files",
-            get(crate::management::files_many)
-                .post(crate::files::files_create)
-                .layer(DefaultBodyLimit::max(upload_cap_bytes(&state)))
-                .layer(middleware::from_fn(files_write_gate)),
+            get(crate::management::files_many).post(crate::files::files_create),
         )
         .route(
             "/files/{id}",
             get(crate::management::files_one)
                 .patch(crate::files::files_update)
-                .delete(crate::files::files_delete)
-                .layer(DefaultBodyLimit::max(upload_cap_bytes(&state)))
-                .layer(middleware::from_fn(files_write_gate)),
+                .delete(crate::files::files_delete),
         )
         .route("/assets/{id}", get(crate::files::assets_one))
         .route(
@@ -428,101 +422,16 @@ pub fn router(state: AppState) -> Router {
             "/settings",
             get(crate::management::settings_read).patch(crate::management::settings_update),
         )
-        // 12.8.0 licence-status surface (directus-rs's own state,
-        // divergence-labelled, admin-only; see license_status.rs).
-        .route(
-            "/license/status",
-            get(crate::license_status::license_status),
-        )
-        .route("/schema/snapshot", get(crate::schema_diff::schema_snapshot))
-        .route("/schema/diff", post(crate::schema_diff::schema_diff))
-        .route("/schema/apply", post(crate::schema_diff::schema_apply))
-        .route(
-            "/graphql",
-            post(crate::graphql::graphql).get(graphql_get_or_ws),
-        )
-        .route(
-            "/graphql/system",
-            post(crate::graphql::graphql).get(crate::graphql::graphql_get),
-        )
-        // Import/export + utils + tus rung (2026-12-25). Tus routes
-        // mount unconditionally but refuse ROUTE_NOT_FOUND unless
-        // TUS_ENABLED (oracle default posture, tus.rs).
-        .route(
-            "/utils/random/string",
-            get(crate::utils::random_string_handler),
-        )
-        // GHSA-xw72-c69j-h2rj: /utils/hash/* removed in 12.8.0;
-        // anon Argon2 oracle must not be re-imported for 11.17.4 parity.
-        .route("/utils/cache/clear", post(crate::utils::cache_clear))
-        .route(
-            "/utils/sort/{collection}",
-            post(crate::utils::sort_collection),
-        )
-        .route(
-            "/utils/export/{collection}",
-            post(crate::utils::export_collection),
-        )
-        .route(
-            "/utils/import/{collection}",
-            post(crate::utils::import_collection),
-        )
-        .route("/utils/revert/{id}", post(crate::utils::revert))
-        .route(
-            "/files/tus",
-            post(crate::tus::tus_create)
-                .get(crate::tus::tus_get)
-                .options(crate::tus::tus_options),
-        )
-        .route(
-            "/files/tus/{id}",
-            head(crate::tus::tus_head)
-                .patch(crate::tus::tus_patch)
-                .delete(crate::tus::tus_delete),
-        )
-        // Extensions/flows execution + Studio shell slice (2026-12-25):
-        // allowlisted flow trigger, registry read surface, auth-gated
-        // static shell + module manifest (shell-not-parity).
-        .route(
-            "/flows/trigger/{id}",
-            post(crate::extensions_studio::flows_trigger)
-                .get(crate::extensions_studio::flows_trigger),
-        )
-        .route(
-            "/extensions",
-            get(crate::extensions_studio::extensions_many),
-        )
-        .route("/studio", get(crate::extensions_studio::studio_shell))
-        .route(
-            "/studio/modules.json",
-            get(crate::extensions_studio::studio_manifest),
-        )
-        .route(
-            "/studio/{*path}",
-            get(crate::extensions_studio::studio_shell),
-        )
+        .route("/schema/snapshot", get(crate::management::schema_snapshot))
+        .route("/schema/diff", post(crate::management::schema_diff))
+        .route("/graphql", post(crate::management::graphql))
+        .route("/graphql/system", post(crate::management::graphql))
         .route("/translations", get(crate::management::translations_many))
         .route("/dashboards", get(crate::management::dashboards_many))
         .route("/notifications", get(crate::management::notifications_many))
         .route("/shares", get(crate::management::shares_many))
         .route("/activity", get(crate::management::activity_many))
-        .route("/revisions", get(crate::management::revisions_many));
-    // WebSocket controllers mount at their configured paths
-    // (fork WEBSOCKETS_REST_PATH / WEBSOCKETS_GRAPHQL_PATH). The
-    // GraphQL default path already carries the upgrade GET above;
-    // a custom GraphQL path mounts its own GET. Handlers refuse
-    // typed 404 while WEBSOCKETS_ENABLED is off (fork unmounted).
-    let app = if ws_rest_path == "/graphql" {
-        app
-    } else {
-        app.route(&ws_rest_path, get(crate::websocket::ws_rest))
-    };
-    let app = if ws_graphql_path == "/graphql" || ws_graphql_path == ws_rest_path {
-        app
-    } else {
-        app.route(&ws_graphql_path, get(crate::websocket::ws_graphql))
-    };
-    let app = app
+        .route("/revisions", get(crate::management::revisions_many))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(state.clone(), auth_layer))
@@ -535,11 +444,6 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             security_headers,
         ))
-        // Lane A bounds: explicit body cap (route-level upload cap
-        // above overrides for /files), then the outermost
-        // in-flight/timeout guard.
-        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
-        .layer(middleware::from_fn(request_guard))
         .with_state(state.clone());
 
     // ── Track C console seam (router-seam integration point) ──────────
@@ -632,17 +536,10 @@ async fn method_not_allowed(method: axum::http::Method, uri: Uri) -> Response {
             &["GET", "POST"]
         }
         "/users/me" | "/settings" => &["GET", "PATCH"],
-        "/schema/snapshot" | "/extensions" | "/studio" | "/studio/modules.json" => &["GET"],
-        "/flows/trigger/{id}" => &["GET", "POST"],
-        "/schema/diff" | "/schema/apply" | "/utils/cache/clear" => &["POST"],
-        "/utils/random/string" => &["GET"],
-        "/files/tus" => &["GET", "POST", "OPTIONS"],
-        "/graphql" | "/graphql/system" => &["GET", "POST"],
-        "/websocket" => &["GET"],
+        "/schema/snapshot" => &["GET"],
+        "/schema/diff" | "/graphql" | "/graphql/system" => &["POST"],
         "/fields" | "/translations" | "/dashboards" | "/notifications" | "/shares"
         | "/activity" | "/revisions" => &["GET"],
-        _ if path.starts_with("/flows/trigger/") => &["GET", "POST"],
-        _ if path.starts_with("/studio/") => &["GET"],
         _ if path.starts_with("/items/") => &["GET", "POST", "PATCH", "DELETE"],
         _ if path.starts_with("/collections/")
             || path.starts_with("/fields/")
@@ -663,14 +560,6 @@ async fn method_not_allowed(method: axum::http::Method, uri: Uri) -> Response {
         {
             &["GET", "PATCH", "DELETE"]
         }
-        _ if path.starts_with("/utils/sort/")
-            || path.starts_with("/utils/export/")
-            || path.starts_with("/utils/import/")
-            || path.starts_with("/utils/revert/") =>
-        {
-            &["POST"]
-        }
-        _ if path.starts_with("/files/tus/") => &["HEAD", "PATCH", "DELETE"],
         _ if path.starts_with("/assets/") => &["GET"],
         _ => &[],
     };
@@ -823,37 +712,12 @@ async fn auth_layer(
 
     let path = request.uri().path().to_owned();
     let response = next.run(request).await;
-    // Identity-affecting mutations invalidate the identity cache
-    // immediately (next read rechecks, no TTL wait): DOS-B-05
-    // prefix planes (incl. `/{id}` forms) + defensive-rung widening
-    // (/shares, /users/me via /users prefix), on success only (a
-    // refused mutation changed nothing).
-    if !is_read && response.status().is_success() && invalidates_identity_cache(&path) {
+    // Policy/permission/logout mutations invalidate the identity
+    // cache immediately (next read rechecks, no TTL wait).
+    if !is_read && matches!(path.as_str(), "/permissions" | "/policies" | "/auth/logout") {
         directus_auth::invalidate_identity_cache(None);
     }
     response
-}
-
-/// Whether a mutation path can change who a principal is or what
-/// they may do (DOS-B-05): identity/policy planes plus logout.
-/// Prefix match so `/{id}` forms count; the planes are top-level
-/// route roots, so no user collection can shadow them here.
-fn invalidates_identity_cache(path: &str) -> bool {
-    const PLANES: &[&str] = &[
-        "/permissions",
-        "/policies",
-        "/access",
-        "/users",
-        "/roles",
-        "/auth/logout",
-        "/shares",
-    ];
-    PLANES.iter().any(|plane| {
-        path == *plane
-            || path
-                .strip_prefix(plane)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
 }
 
 /// Baseline headers + TLS-proxy posture (Leo decision 2026-12-25).
@@ -914,43 +778,6 @@ async fn security_headers(
     };
 
     let headers = response.headers_mut();
-    // DOS-B-04 (threat hunt 2026-12-25): authenticated API responses
-    // must never be shared-cacheable. Only the auth routes set
-    // Cache-Control; items/files/assets/users responses rode with
-    // none, so a shared cache keying on URL alone could serve one
-    // principal's (cookie-auth) response to another. Default every
-    // API response to `private, no-cache` + credential Vary unless
-    // the handler already set a policy.
-    if !headers.contains_key(header::CACHE_CONTROL) {
-        headers.insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("private, no-cache"),
-        );
-    }
-    {
-        let existing_vary = headers
-            .get(header::VARY)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let mut vary: Vec<&str> = Vec::new();
-        if !existing_vary.contains("authorization") {
-            vary.push("Authorization");
-        }
-        if !existing_vary.contains("cookie") {
-            vary.push("Cookie");
-        }
-        if !vary.is_empty() {
-            let joined = if existing_vary.is_empty() {
-                vary.join(", ")
-            } else {
-                format!("{}, {}", existing_vary, vary.join(", "))
-            };
-            if let Ok(value) = header::HeaderValue::from_str(&joined) {
-                headers.insert(header::VARY, value);
-            }
-        }
-    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
@@ -1001,16 +828,7 @@ async fn security_headers(
             header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
             header::HeaderValue::from_static("true"),
         );
-        // Append Origin to the credential Vary set above (DOS-B-04),
-        // never replace it.
-        let vary = headers
-            .get(header::VARY)
-            .and_then(|value| value.to_str().ok())
-            .map(|existing| format!("{existing}, Origin"))
-            .unwrap_or_else(|| "Origin".to_owned());
-        if let Ok(value) = header::HeaderValue::from_str(&vary) {
-            headers.insert(header::VARY, value);
-        }
+        headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
         if is_preflight {
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_METHODS,
@@ -1179,38 +997,6 @@ mod tests {
                 .contains("Secure"),
             "proxy drift must not issue an insecure cookie"
         );
-    }
-
-    /// DOS-B-05: every privilege-plane mutation path invalidates the
-    /// identity cache, including `/{id}` forms; lookalike prefixes
-    /// and content planes do not.
-    #[test]
-    fn identity_invalidation_covers_privilege_planes() {
-        for path in [
-            "/permissions",
-            "/permissions/42",
-            "/policies",
-            "/policies/abc",
-            "/access",
-            "/access/abc",
-            "/users",
-            "/users/user-victim",
-            "/users/me",
-            "/roles",
-            "/roles/abc",
-            "/auth/logout",
-        ] {
-            assert!(invalidates_identity_cache(path), "{path} invalidates");
-        }
-        for path in [
-            "/items/posts",
-            "/usersx",
-            "/policiesx/1",
-            "/auth/login",
-            "/files",
-        ] {
-            assert!(!invalidates_identity_cache(path), "{path} does not");
-        }
     }
 
     /// Campaign 2026-12-25: wrong-method on a known route must render the

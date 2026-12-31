@@ -73,38 +73,6 @@ fn require_admin_or_app(accountability: &Accountability, table: &str) -> Result<
     }
 }
 
-/// Collections the caller holds a read permission row for — Node
-/// app-access schema reads include custom collections the caller can
-/// read (writer `GET /collections/blog_posts` parity, 2026-12-25).
-async fn permitted_read_collections(
-    state: &AppState,
-    accountability: &Accountability,
-) -> Vec<String> {
-    if accountability.admin {
-        return Vec::new();
-    }
-    let Ok(policies) =
-        directus_permissions::policy::fetch_policies(&state.db, accountability).await
-    else {
-        return Vec::new();
-    };
-    let Ok(rows) = directus_permissions::policy::fetch_permissions(
-        &state.db,
-        accountability,
-        &policies,
-        "read",
-        None,
-    )
-    .await
-    else {
-        return Vec::new();
-    };
-    rows.into_iter()
-        .filter(|row| row.fields.as_ref().is_some_and(|f| !f.is_empty()))
-        .map(|row| row.collection)
-        .collect()
-}
-
 fn data_response(data: Value) -> Response {
     Json(serde_json::json!({ "data": data })).into_response()
 }
@@ -145,6 +113,33 @@ async fn fetch_where(
     ));
     sql.binds.push(Value::String(value.to_owned()));
     state.db.fetch_rows(&sql).await.map_err(translate_db_error)
+}
+
+/// N+1 fix (2026-12-26): group preloaded rows by a string key column,
+/// collecting `value_column` values in row order. List handlers preload
+/// the joined table once (`fetch_all`) and shape from this map instead
+/// of one `fetch_where` per row.
+fn group_ids(
+    rows: &[Map<String, Value>],
+    key_column: &str,
+    value_column: &str,
+) -> std::collections::HashMap<String, Vec<Value>> {
+    let mut out: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
+    for row in rows {
+        if let (Some(key), Some(value)) = (
+            row.get(key_column).and_then(Value::as_str),
+            row.get(value_column),
+        ) {
+            out.entry(key.to_owned()).or_default().push(value.clone());
+        }
+    }
+    out
+}
+
+fn ids_of(rows: &[Map<String, Value>], value_column: &str) -> Vec<Value> {
+    rows.iter()
+        .filter_map(|r| r.get(value_column).cloned())
+        .collect()
 }
 
 /// Shape a raw row by registry field type: boolean columns render
@@ -362,29 +357,47 @@ fn collection_meta(
     Value::Object(meta)
 }
 
-async fn collection_schema(state: &AppState, name: &str) -> Value {
-    // SQLite oracle carries the CREATE TABLE sql; other dialects
-    // carry name only in this rung (ledgered divergence).
+/// N+1 fix (2026-12-26): one `sqlite_master` query for every table's
+/// CREATE sql, instead of one query per collection in `GET /collections`.
+/// Non-SQLite dialects carry name only in this rung (ledgered divergence),
+/// so the map stays empty there.
+async fn collection_schemas(state: &AppState) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
     if state.db.dialect() == Dialect::Sqlite {
-        let mut sql = Sql::raw("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?");
-        sql.binds.push(Value::String(name.to_owned()));
-        if let Ok(rows) = state.db.fetch_rows(&sql).await
-            && let Some(text) = rows
-                .first()
-                .and_then(|r| r.get("sql"))
-                .and_then(Value::as_str)
-        {
-            return serde_json::json!({ "name": name, "sql": text });
+        let sql = Sql::raw("SELECT name, sql FROM sqlite_master WHERE type = 'table'");
+        if let Ok(rows) = state.db.fetch_rows(&sql).await {
+            for row in rows {
+                if let (Some(name), Some(text)) = (
+                    row.get("name").and_then(Value::as_str),
+                    row.get("sql").and_then(Value::as_str),
+                ) {
+                    out.insert(name.to_owned(), text.to_owned());
+                }
+            }
         }
-        return Value::Null;
+    }
+    out
+}
+
+fn collection_schema(
+    state: &AppState,
+    name: &str,
+    schemas: &std::collections::HashMap<String, String>,
+) -> Value {
+    if state.db.dialect() == Dialect::Sqlite {
+        return match schemas.get(name) {
+            Some(text) => serde_json::json!({ "name": name, "sql": text }),
+            None => Value::Null,
+        };
     }
     serde_json::json!({ "name": name })
 }
 
-async fn collection_record(
+fn collection_record(
     state: &AppState,
     name: &str,
     meta_row: Option<&Map<String, Value>>,
+    schemas: &std::collections::HashMap<String, String>,
 ) -> Value {
     let system = directus_schema::system_data::system_collection_rows()
         .iter()
@@ -392,7 +405,7 @@ async fn collection_record(
     serde_json::json!({
         "collection": name,
         "meta": collection_meta(name, meta_row, system),
-        "schema": collection_schema(state, name).await,
+        "schema": collection_schema(state, name, schemas),
     })
 }
 
@@ -416,13 +429,10 @@ async fn collections_many_inner(
     let meta_rows = fetch_all(state, "directus_collections")
         .await
         .unwrap_or_default();
-    let permitted = permitted_read_collections(state, accountability).await;
     let mut names: Vec<String> = registry
         .collections
         .keys()
-        .filter(|n| {
-            accountability.admin || APP_COLLECTIONS.contains(&n.as_str()) || permitted.contains(n)
-        })
+        .filter(|n| accountability.admin || APP_COLLECTIONS.contains(&n.as_str()))
         .cloned()
         .collect();
     // Meta-only collections (folders) ride along.
@@ -435,12 +445,13 @@ async fn collections_many_inner(
         }
     }
     names.sort();
+    let schemas = collection_schemas(state).await;
     let mut out = Vec::new();
     for name in &names {
         let row = meta_rows
             .iter()
             .find(|r| r.get("collection").and_then(Value::as_str) == Some(name.as_str()));
-        out.push(collection_record(state, name, row).await);
+        out.push(collection_record(state, name, row, &schemas));
     }
     Ok(Value::Array(out))
 }
@@ -469,13 +480,15 @@ pub async fn collections_one(
         }
         if !accountability.0.admin
             && !(accountability.0.app && APP_COLLECTIONS.contains(&collection.as_str()))
-            && !permitted_read_collections(&state, &accountability.0)
-                .await
-                .contains(&collection)
         {
             return Err(forbidden_read(&collection));
         }
-        Ok(collection_record(&state, &collection, rows.first()).await)
+        Ok(collection_record(
+            &state,
+            &collection,
+            rows.first(),
+            &collection_schemas(&state).await,
+        ))
     };
     match inner.await {
         Ok(data) => data_response(data),
@@ -813,17 +826,13 @@ async fn user_policies(state: &AppState, user_id: &str) -> Vec<Value> {
     let rows = fetch_where(state, "directus_access", "user", user_id)
         .await
         .unwrap_or_default();
-    rows.iter()
-        .filter_map(|r| r.get("policy").cloned())
-        .collect()
+    ids_of(&rows, "policy")
 }
 
-async fn shape_user(state: &AppState, row: Map<String, Value>) -> Value {
-    let id = row
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+/// `policies` is preloaded by the caller (N+1 fix 2026-12-26: list
+/// handlers group one `directus_access` fetch; single reads use
+/// [`user_policies`]).
+fn shape_user(state: &AppState, row: Map<String, Value>, policies: Vec<Value>) -> Value {
     let mut shaped = match shape_row(state, "directus_users", row) {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -839,10 +848,7 @@ async fn shape_user(state: &AppState, row: Map<String, Value>) -> Value {
     if shaped.contains_key("auth_data") {
         shaped.insert("auth_data".into(), Value::Null);
     }
-    shaped.insert(
-        "policies".into(),
-        Value::Array(user_policies(state, &id).await),
-    );
+    shaped.insert("policies".into(), Value::Array(policies));
     Value::Object(shaped)
 }
 
@@ -894,6 +900,10 @@ pub async fn users_many(
     let inner = async {
         require_admin_or_app(&accountability.0, "directus_users")?;
         let rows = fetch_all(&state, "directus_users").await?;
+        let access = fetch_all(&state, "directus_access")
+            .await
+            .unwrap_or_default();
+        let policies_by_user = group_ids(&access, "user", "policy");
         let mut out = Vec::new();
         for row in rows {
             if !accountability.0.admin
@@ -901,7 +911,12 @@ pub async fn users_many(
             {
                 continue;
             }
-            let shaped = shape_user(&state, row).await;
+            let policies = row
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| policies_by_user.get(id).cloned())
+                .unwrap_or_default();
+            let shaped = shape_user(&state, row, policies);
             out.push(if accountability.0.admin {
                 shaped
             } else {
@@ -928,9 +943,17 @@ pub async fn users_me(
         let rows = fetch_where(&state, "directus_users", "id", &user_id).await?;
         let row = rows.into_iter().next().ok_or_else(forbidden)?;
         if accountability.0.admin {
-            Ok::<_, DirectusError>(shape_user(&state, row).await)
+            Ok::<_, DirectusError>(shape_user(
+                &state,
+                row,
+                user_policies(&state, &user_id).await,
+            ))
         } else if accountability.0.app {
-            Ok(subset_user(shape_user(&state, row).await))
+            Ok(subset_user(shape_user(
+                &state,
+                row,
+                user_policies(&state, &user_id).await,
+            )))
         } else {
             Ok(serde_json::json!({ "id": user_id }))
         }
@@ -958,7 +981,7 @@ pub async fn users_one(
         }
         let rows = fetch_where(&state, "directus_users", "id", &id).await?;
         let row = rows.into_iter().next().ok_or_else(forbidden)?;
-        Ok::<_, DirectusError>(shape_user(&state, row).await)
+        Ok::<_, DirectusError>(shape_user(&state, row, user_policies(&state, &id).await))
     };
     match inner.await {
         Ok(data) => data_response(data),
@@ -966,11 +989,14 @@ pub async fn users_one(
     }
 }
 
-async fn shape_role(
+/// `access_ids`/`user_ids` preloaded by caller (N+1 fix 2026-12-26).
+fn shape_role(
     state: &AppState,
     row: Map<String, Value>,
     all_roles: &[Map<String, Value>],
     include_policies: bool,
+    access_ids: Vec<Value>,
+    user_ids: Vec<Value>,
 ) -> Value {
     let id = row
         .get("id")
@@ -986,15 +1012,8 @@ async fn shape_role(
         .filter(|r| r.get("parent").and_then(Value::as_str) == Some(id.as_str()))
         .filter_map(|r| r.get("id").cloned())
         .collect();
-    let access = fetch_where(state, "directus_access", "role", &id)
-        .await
-        .unwrap_or_default();
     // Oracle quirk: roles.policies carries directus_access row ids.
-    let policies: Vec<Value> = access.iter().filter_map(|r| r.get("id").cloned()).collect();
-    let users = fetch_where(state, "directus_users", "role", &id)
-        .await
-        .unwrap_or_default();
-    let user_ids: Vec<Value> = users.iter().filter_map(|r| r.get("id").cloned()).collect();
+    let policies: Vec<Value> = access_ids;
     shaped.insert("children".into(), Value::Array(children));
     if include_policies {
         shaped.insert("policies".into(), Value::Array(policies));
@@ -1011,6 +1030,14 @@ pub async fn roles_many(
     let inner = async {
         require_admin_or_app(&accountability.0, "directus_roles")?;
         let rows = fetch_all(&state, "directus_roles").await?;
+        let access = fetch_all(&state, "directus_access")
+            .await
+            .unwrap_or_default();
+        let users = fetch_all(&state, "directus_users")
+            .await
+            .unwrap_or_default();
+        let access_by_role = group_ids(&access, "role", "id");
+        let users_by_role = group_ids(&users, "role", "id");
         let mut out = Vec::new();
         for row in &rows {
             let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -1020,7 +1047,14 @@ pub async fn roles_many(
             {
                 continue;
             }
-            out.push(shape_role(&state, row.clone(), &rows, accountability.0.admin).await);
+            out.push(shape_role(
+                &state,
+                row.clone(),
+                &rows,
+                accountability.0.admin,
+                access_by_role.get(id).cloned().unwrap_or_default(),
+                users_by_role.get(id).cloned().unwrap_or_default(),
+            ));
         }
         Ok::<_, DirectusError>(Value::Array(out))
     };
@@ -1052,7 +1086,20 @@ pub async fn roles_one(
             .find(|r| r.get("id").and_then(Value::as_str) == Some(id.as_str()))
             .cloned()
             .ok_or_else(forbidden)?;
-        Ok::<_, DirectusError>(shape_role(&state, row, &rows, accountability.0.admin).await)
+        let access = fetch_where(&state, "directus_access", "role", &id)
+            .await
+            .unwrap_or_default();
+        let users = fetch_where(&state, "directus_users", "role", &id)
+            .await
+            .unwrap_or_default();
+        Ok::<_, DirectusError>(shape_role(
+            &state,
+            row,
+            &rows,
+            accountability.0.admin,
+            ids_of(&access, "id"),
+            ids_of(&users, "id"),
+        ))
     };
     match inner.await {
         Ok(data) => data_response(data),
@@ -1060,30 +1107,21 @@ pub async fn roles_one(
     }
 }
 
-async fn shape_policy(state: &AppState, row: Map<String, Value>) -> Value {
-    let id = row
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+/// `access_ids`/`permission_ids` preloaded by caller (N+1 fix 2026-12-26).
+fn shape_policy(
+    state: &AppState,
+    row: Map<String, Value>,
+    access_ids: Vec<Value>,
+    permission_ids: Vec<Value>,
+) -> Value {
     let mut shaped = match shape_row(state, "directus_policies", row) {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    let access = fetch_where(state, "directus_access", "policy", &id)
-        .await
-        .unwrap_or_default();
     // Oracle quirk: policies.users AND policies.roles both carry
     // every directus_access row id for the policy.
-    let users: Vec<Value> = access.iter().filter_map(|r| r.get("id").cloned()).collect();
+    let users: Vec<Value> = access_ids;
     let roles = users.clone();
-    let permissions = fetch_where(state, "directus_permissions", "policy", &id)
-        .await
-        .unwrap_or_default();
-    let permission_ids: Vec<Value> = permissions
-        .iter()
-        .filter_map(|r| r.get("id").cloned())
-        .collect();
     shaped.insert("users".into(), Value::Array(users));
     shaped.insert("roles".into(), Value::Array(roles));
     shaped.insert("permissions".into(), Value::Array(permission_ids));
@@ -1100,9 +1138,27 @@ pub async fn policies_many(
             return Err(forbidden_collection("directus_policies"));
         }
         let rows = fetch_all(&state, "directus_policies").await?;
+        let access = fetch_all(&state, "directus_access")
+            .await
+            .unwrap_or_default();
+        let permissions = fetch_all(&state, "directus_permissions")
+            .await
+            .unwrap_or_default();
+        let access_by_policy = group_ids(&access, "policy", "id");
+        let permissions_by_policy = group_ids(&permissions, "policy", "id");
         let mut out = Vec::new();
         for row in rows {
-            out.push(shape_policy(&state, row).await);
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            out.push(shape_policy(
+                &state,
+                row,
+                access_by_policy.get(&id).cloned().unwrap_or_default(),
+                permissions_by_policy.get(&id).cloned().unwrap_or_default(),
+            ));
         }
         Ok::<_, DirectusError>(Value::Array(out))
     };
@@ -1124,7 +1180,18 @@ pub async fn policies_one(
         }
         let rows = fetch_where(&state, "directus_policies", "id", &id).await?;
         let row = rows.into_iter().next().ok_or_else(forbidden)?;
-        Ok::<_, DirectusError>(shape_policy(&state, row).await)
+        let access = fetch_where(&state, "directus_access", "policy", &id)
+            .await
+            .unwrap_or_default();
+        let permissions = fetch_where(&state, "directus_permissions", "policy", &id)
+            .await
+            .unwrap_or_default();
+        Ok::<_, DirectusError>(shape_policy(
+            &state,
+            row,
+            ids_of(&access, "id"),
+            ids_of(&permissions, "id"),
+        ))
     };
     match inner.await {
         Ok(data) => data_response(data),
@@ -1331,12 +1398,31 @@ mod tests {
     async fn identity_reads_mask_secrets_and_join_ids() {
         let state = seeded_state().await;
         let rows = fetch_all(&state, "directus_users").await.expect("users");
-        let shaped = shape_user(&state, rows[0].clone()).await;
+        let shaped = shape_user(
+            &state,
+            rows[0].clone(),
+            user_policies(&state, "user-admin").await,
+        );
         assert_eq!(shaped["password"], "**********");
         assert!(shaped["tfa_secret"].is_null());
 
         let roles = fetch_all(&state, "directus_roles").await.expect("roles");
-        let admin_role = shape_role(&state, roles[0].clone(), &roles, true).await;
+        let access = fetch_all(&state, "directus_access").await.expect("access");
+        let users = fetch_all(&state, "directus_users").await.expect("users");
+        let admin_role = shape_role(
+            &state,
+            roles[0].clone(),
+            &roles,
+            true,
+            group_ids(&access, "role", "id")
+                .get("role-admin")
+                .cloned()
+                .unwrap_or_default(),
+            group_ids(&users, "role", "id")
+                .get("role-admin")
+                .cloned()
+                .unwrap_or_default(),
+        );
         assert_eq!(admin_role["children"][0], "role-reader");
         assert_eq!(admin_role["policies"][0], "acc-1");
         assert_eq!(admin_role["users"][0], "user-admin");
@@ -1344,7 +1430,22 @@ mod tests {
         let policies = fetch_all(&state, "directus_policies")
             .await
             .expect("policies");
-        let policy = shape_policy(&state, policies[0].clone()).await;
+        let permissions = fetch_all(&state, "directus_permissions")
+            .await
+            .expect("permissions");
+        let policy_id = policies[0]["id"].as_str().unwrap_or_default().to_owned();
+        let policy = shape_policy(
+            &state,
+            policies[0].clone(),
+            group_ids(&access, "policy", "id")
+                .get(&policy_id)
+                .cloned()
+                .unwrap_or_default(),
+            group_ids(&permissions, "policy", "id")
+                .get(&policy_id)
+                .cloned()
+                .unwrap_or_default(),
+        );
         assert_eq!(policy["roles"][0], "acc-1");
         assert_eq!(policy["admin_access"], true);
         assert!(!policy["permissions"].as_array().unwrap().is_empty());

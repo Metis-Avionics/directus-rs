@@ -51,6 +51,24 @@ impl McpSettings {
     /// settings are not read at all — a stale env cannot resurrect
     /// the tool.
     pub fn from_env() -> Self {
+        let enabled = env_flag("MCP_ENABLED");
+        let oauth_enabled = env_flag("MCP_OAUTH_ENABLED");
+        let allow_deletes = env_flag("MCP_ALLOW_DELETES");
+        let prompts_collection = std::env::var("MCP_PROMPTS_COLLECTION")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let system_prompt = std::env::var("MCP_SYSTEM_PROMPT")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        // Strict parse (2026-12-19 sweep): absent keeps the fork default
+        // (enabled); an explicit true/1/on enables; anything else —
+        // including garbage — disables. The previous
+        // not-false-means-true read turned a typo into an enabled tool.
+        let system_prompt_enabled = match std::env::var("MCP_SYSTEM_PROMPT_ENABLED") {
+            Err(_) => true,
+            Ok(raw) => matches!(raw.trim(), "true" | "1" | "on"),
+        };
+        let public_url = std::env::var("PUBLIC_URL").unwrap_or_default().to_owned();
         Self {
             mcp_enabled: env_flag("MCP_ENABLED"),
             mcp_oauth_enabled: env_flag_default_on("MCP_OAUTH_ENABLED"),

@@ -173,30 +173,12 @@ claim of at-rest hashing); static user tokens do not expire (fork
 semantics). Authenticated scanning now rides this login path — the
 scan-target fixture token was replaced 2026-12-18 (docs/SECURITY_SCANNING.md §3).
 
-Seams (loud, named): license-lock branch (unreachable until the
-license milestone), revisions row on suspension (revisions
-milestone), non-admin fallback message on malformed JSON
+Seams (loud, named): TFA/TOTP verify (InvalidOtp refuse; TFA milestone),
+license-lock branch (unreachable until the license milestone),
+`enforce_tfa` claim (M4 policy-globals wave), revisions row on suspension
+(revisions milestone), non-admin fallback message on malformed JSON
 (500 `INTERNAL_SERVER_ERROR` bytes are fork-exact; the admin-branched
 verbatim parser text is engine-native).
-
-Defensive auth rung (2026-12-25, Leo-authorised, local; deliberate
-fail-closed divergences from fork parity, each unit-tested in
-`crates/auth` / `crates/api` lib scope): `enforce_tfa` honoured at
-login/refresh/verify (unenrolled → `INVALID_OTP` refuse, static
-tokens refuse outright, claim minted when enforced; TOTP verify is
-real RFC 6238 with replay refusal — enrolment surface still
-absent); login throttle per (ip, account) + per-ip with bounded
-Argon2 concurrency and no suspension (above); password/email
-change requires current-password proof (self-service) and revokes
-session rows + pre-change access JWTs (in-process registry —
-restart/multi-instance limit recorded) + static token;
-share claims recheck the share row/date window every request and
-never carry admin/app; identity-cache invalidation on every
-identity-affecting write; weak `SECRET` (empty/<32 chars/known
-default/low diversity) refuses boot in `AppState::from_env`;
-static tokens stored SHA-256-hashed with a labelled
-legacy-plaintext migration-compat read that upgrades on first
-use. Refresh tokens still rest verbatim (residual above).
 
 ## 5b. Environment
 
@@ -377,110 +359,6 @@ mixed granted+ungranted batch 403 all-or-nothing. Differential
 Postgres 16.16: write matrix on Node-seeded DB incl. writer
 row-filter and ungranted-field 403s. Intentional divergence:
 bounded item-writer gate typed 429 (Leo decision, not fork
-parity). Nested relational payload writes (m2o object upsert/link/update,
-o2m array + {create,update,delete} structure, omitted-child
-unlink, one transaction, per-collection gates) landed
-2026-12-25; intentional divergence: malformed m2o array refuses
-typed where Node creates an empty related row. Not yet parity:
-m2m junction payloads (valve), presets, activity/revisions
-side effects, singleton handling.
+parity). Not yet parity: nested relational payload writes,
+presets, activity/revisions side effects, singleton handling.
 Full `cargo xtask ci` owed.
-
-## Schema snapshot/diff/apply rung (2026-12-25)
-
-`GET /schema/snapshot`, `POST /schema/diff`, `POST /schema/apply`
-wired (`crates/api/src/schema_diff.rs`), admin-only generic
-FORBIDDEN. Oracle Node 11.17.4: identical diff 204, version [1],
-vendor match unless `force=true`, deep-diff N/D/E entries, apply
-`{hash,diff}` 204. Differential 24 ops: status 24/24, body 19/24
-(hash value, field-schema subset, wrong-hash/stale reason bytes).
-Intentional fail-closed divergences: apply verifies `hash`
-against the current snapshot (oracle requires presence only —
-wrong hash and tampered diff reached execution in probes) and
-cross-checks every entry before DDL; `directus_` apply refuses;
-field schema-shape and systemFields changes refuse typed
-(meta-only updates apply); sqlite relation delete refuses
-(FK rebuild removal unbuilt). PG 16.16 proof: apply 204,
-diff-after-apply 204, applied field usable.
-## THC-01..04 static defensive fix (2026-12-25)
-
-Intentional fail-closed divergences pending permission-gate
-integration: GraphQL roots admin-only (no full-table app read);
-flows/operations/revisions/dashboards reads admin-only with
-secret-key redaction in flow/operation options; presets,
-notifications, activity, shares and files app reads owner/row
-scoped; user token and share password masked; file replace/assets
-owner-or-admin, replace preserves uploaded_by. Static/unit scope
-only; no live verification claimed. Full `cargo xtask ci` owed.
-
-## GraphQL permission-aware rung (2026-12-25)
-
-Replaces the THC-01 admin-only GraphQL stopgap (base `7b011cf` +
-injection fix `4b4b682`, cherry-picked `cab9507` with the stricter
-admin-only shares/activity/notifications read union kept).
-Non-admin GraphQL reads are governed by `read` permission rows:
-field projection and row filters evaluated per row (a field from a
-policy that does not admit the row nulls). No permission row:
-app-access callers get a scoped system fallback (own user/file
-rows, own policies/permissions, roles/collections meta; flows
-refuse), plain callers refuse. Selection/aliases, `filter`
-(Directus operators, `_and`/`_or`/`_not`), `sort`, `limit`/
-`offset`/`page` and variables honoured; unknown roots/fields/
-args/filter fields/operators, fragments, directives, nested
-selections and mutations refuse `GRAPHQL_VALIDATION` — never
-ignored. Filtering/sorting on an ungranted field refuses (no
-oracle). Token/password/tfa/auth_data masked always, every table
-and caller, aliases included. Limits: no nested/relational
-selections, fragments, directives, mutations, search/aggregate
-args, or anonymous/public-policy GraphQL; rows fetched then
-gated in-process (no SQL pushdown). Static/unit scope only; no
-live/oracle verification claimed. Full `cargo xtask ci` owed.
-Corpus: `reports/graphql-permission-aware-corpus-2026-12-25.jsonl`.
-
-## Directus 12.8.0 delta (2026-12-25, black-box from release notes)
-
-Sourced from the upstream 12.8.0 release notes (web), NOT the fork
-oracle — no oracle clone was present for this lane, and no upstream
-expression was copied. Implemented bounded slices: `_ieq`/`_nieq`/
-`_nicontains` string filter operators (REST SQL lowering + validation
-already carried them; GraphQL evaluator and `_json` inner operators
-added here, non-string compares refuse typed 400); MCP OAuth+CIMD on
-by default with MCP opt-in, DCR off, OAuth kept off without a full
-`PUBLIC_URL`, discovery metadata + fail-closed authorize/token/
-register valves (full OAuth remains M4), `system-prompt` tool and
-settings removed (11-tool catalog); `inactive-license` collection
-status refuses item access like `inactive`/`archived`; settings
-writes reject `license_key`/`license_token`; admin-only
-`GET /license/status` reports directus-rs's OWN licence state
-(fail-closed `unknown`, divergence-labelled, never a Monospace key
-check). Not implemented: licence-violation resolution/restoration
-tooling, CIMD document fetching (SSRF rung), MCP 2026-07-28 protocol
-response format, `_some`/`_none` full sub-filter application (still
-the NotImplemented valve in SQL lowering).
-## Extensions/flows execution + Studio shell slice (2026-12-25)
-
-`GET|POST /flows/trigger/{id}` executes manual/webhook flows through
-the flows engine behind an operation allowlist (`log`/`transform`/
-`condition`/`throw-error`/`sleep` capped, run time-boxed);
-`exec`/`request`/`mail`/`notification`/`trigger`/valved/unknown ops
-refuse typed pre-flight (valve → 503, unknown → 400). Semantics
-black-box differential-verified vs Node 11.17.4 (SQLite + Postgres,
-loopback, admin/app/plain/anon): manual = admin/app + payload
-collection in `options.collections`, success 204; webhook method
-must match `options.method` (mismatch generic FORBIDDEN, default
-GET), sync success is the raw return value unenveloped,
-`async:true` answers 204 (executed synchronously first — ledgered),
-`error_on_reject` throw-error surfaces status/code/message. Webhook
-privilege = admin/app or configured `options.secret` via
-`x-flow-secret`; DIVERGENCE stricter than Node (anonymous webhooks):
-unconfigured webhook is not anonymous-callable. `GET /extensions`
-admin-only read-only builtin registry (17 ops + ext-host
-`not-mounted`); DIVERGENCE: oracle lists installed extensions (`[]`
-when none), not marketplace. `GET /studio[/{*path}]` +
-`/studio/modules.json` serve an original auth-gated static shell +
-module manifest (collections/users/files/settings/flows/extensions),
-labelled shell-not-parity; DIVERGENCE: oracle serves its shell at
-`/admin` unauthenticated. No Node Studio code/assets copied. Probes:
-`crates/api/tests/extensions_studio.rs` plus lane differential pack.
-Event/schedule/operation triggers, async queue, audit rows,
-extension loading: absent/valved. Full `cargo xtask ci` owed.

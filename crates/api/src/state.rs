@@ -79,104 +79,12 @@ pub struct ApiConfig {
     /// kb/mb/gb accepted). Fail-closed default 100 MiB — an uncapped
     /// upload surface is a disk-fill vector.
     pub files_max_upload_bytes: u64,
-    /// `TUS_ENABLED` (fork env): tus resumable uploads mount only
-    /// when explicitly enabled; default off = oracle posture
-    /// (`/files/tus` falls to `ROUTE_NOT_FOUND`).
-    pub tus_enabled: bool,
-    /// `QUERY_LIMIT_MAX` (DOS-B-10): operator ceiling on items-read
-    /// `limit` (including `-1` unlimited). `None` = lane A hard cap
-    /// (10,000) applies; a positive value may only lower it.
-    pub query_limit_max: Option<i64>,
-    /// `WEBSOCKETS_ENABLED` (fork default false): master switch for
-    /// the REST + GraphQL subscription controllers. Off = upgrade
-    /// requests refuse typed 404, exactly the unmounted fork shape.
-    pub websockets_enabled: bool,
-    /// `WEBSOCKETS_REST_ENABLED` (fork default true).
-    pub ws_rest_enabled: bool,
-    /// `WEBSOCKETS_GRAPHQL_ENABLED` (fork default true).
-    pub ws_graphql_enabled: bool,
-    /// `WEBSOCKETS_REST_AUTH` (fork default `handshake`).
-    pub ws_rest_auth: WsAuthMode,
-    /// `WEBSOCKETS_GRAPHQL_AUTH` (fork default `handshake`).
-    pub ws_graphql_auth: WsAuthMode,
-    /// `WEBSOCKETS_REST_AUTH_TIMEOUT` seconds (fork default 10).
-    pub ws_rest_auth_timeout_secs: u64,
-    /// `WEBSOCKETS_GRAPHQL_AUTH_TIMEOUT` seconds (fork default 10).
-    pub ws_graphql_auth_timeout_secs: u64,
-    /// `WEBSOCKETS_REST_PATH` (fork default `/websocket`).
-    pub ws_rest_path: String,
-    /// `WEBSOCKETS_GRAPHQL_PATH` (fork default `/graphql`).
-    pub ws_graphql_path: String,
-    /// `WEBSOCKETS_HEARTBEAT_ENABLED` (fork default true).
-    pub ws_heartbeat_enabled: bool,
-    /// `WEBSOCKETS_HEARTBEAT_PERIOD` seconds (fork default 30).
-    pub ws_heartbeat_period_secs: u64,
-    /// Per-endpoint connection cap (`WEBSOCKETS_*_CONN_LIMIT`).
-    /// Fork default is unbounded; ours is bounded 1024 by default
-    /// (fail-closed resource posture, ledgered divergence).
-    pub ws_conn_limit: usize,
-}
-
-/// WebSocket authentication mode (fork `AuthMode` zod union).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WsAuthMode {
-    /// Anonymous connections allowed; auth message may upgrade.
-    Public,
-    /// First message must authenticate within the timeout
-    /// (GraphQL: `connection_init` payload token).
-    Handshake,
-    /// Token required on the upgrade request itself.
-    Strict,
-}
-
-impl WsAuthMode {
-    /// Parse the fork env spelling; anything else refuses boot.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "public" => Ok(Self::Public),
-            "handshake" => Ok(Self::Handshake),
-            "strict" => Ok(Self::Strict),
-            other => Err(format!(
-                "invalid websocket auth mode: {other:?} (public|handshake|strict)"
-            )),
-        }
-    }
-
-    /// The fork env spelling.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Handshake => "handshake",
-            Self::Strict => "strict",
-        }
-    }
-}
-
-/// Validate a websocket mount path: absolute, no params/wildcards,
-/// no query/fragment. Invalid refuses boot loud.
-pub fn parse_ws_path(name: &str, raw: Option<&str>, default: &str) -> Result<String, String> {
-    let path = raw
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .unwrap_or(default);
-    if !path.starts_with('/')
-        || path.len() > 128
-        || path
-            .chars()
-            .any(|c| matches!(c, '{' | '}' | '*' | '?' | '#' | ' ' | '\\'))
-        || path.contains("//")
-    {
-        return Err(format!("invalid {name}: {path:?}"));
-    }
-    Ok(path.to_owned())
 }
 
 impl ApiConfig {
     /// The fork-default configuration for a given secret — the values the
     /// boot env would parse (`packages/env defaults.ts`), used by fixtures
-    /// and tests that don't drive `from_env`. TEST/FIXTURE ONLY: this
-    /// bypasses the boot weak-`SECRET` refusal; production boot is
-    /// `from_env`, which validates. Entitlement defaults to the
+    /// and tests that don't drive `from_env`. Entitlement defaults to the
     /// LICENSED posture here (fixtures stage narrowed-fields/custom-rule
     /// rows through the rung); `from_env` defaults UNLICENSED (fail-closed,
     /// the fork's unlicensed parity) unless explicitly enabled.
@@ -198,20 +106,6 @@ impl ApiConfig {
             cors_allowed_origins: Vec::new(),
             storage_local_root: "./uploads".into(),
             files_max_upload_bytes: 100 * 1024 * 1024,
-            tus_enabled: false,
-            query_limit_max: None,
-            websockets_enabled: false,
-            ws_rest_enabled: true,
-            ws_graphql_enabled: true,
-            ws_rest_auth: WsAuthMode::Handshake,
-            ws_graphql_auth: WsAuthMode::Handshake,
-            ws_rest_auth_timeout_secs: 10,
-            ws_graphql_auth_timeout_secs: 10,
-            ws_rest_path: "/websocket".into(),
-            ws_graphql_path: "/graphql".into(),
-            ws_heartbeat_enabled: true,
-            ws_heartbeat_period_secs: 30,
-            ws_conn_limit: 1024,
         }
     }
 
@@ -425,15 +319,6 @@ impl AppState {
             std::env::var("STORAGE_LOCAL_ROOT").unwrap_or_else(|_| "./uploads".into());
         let files_max_upload_bytes =
             parse_upload_cap(std::env::var("FILES_MAX_UPLOAD_SIZE").ok().as_deref())?;
-        let tus_enabled = std::env::var("TUS_ENABLED")
-            .map(|raw| to_boolean(&raw))
-            .unwrap_or(false);
-        // DOS-B-10: QUERY_LIMIT_MAX was never wired (sanitize always
-        // rode QueryLimits::default). Absent/-1 = fork uncapped;
-        // a positive value is the operator ceiling; anything else
-        // refuses boot loud.
-        let query_limit_max =
-            parse_query_limit_max(std::env::var("QUERY_LIMIT_MAX").ok().as_deref())?;
 
         let crash_replication = match std::env::var("PARITY_CRASH_REPLICATION") {
             Ok(raw) => to_boolean(&raw),
@@ -524,20 +409,6 @@ impl AppState {
                 cors_allowed_origins,
                 storage_local_root,
                 files_max_upload_bytes,
-                tus_enabled,
-                query_limit_max,
-                websockets_enabled,
-                ws_rest_enabled,
-                ws_graphql_enabled,
-                ws_rest_auth,
-                ws_graphql_auth,
-                ws_rest_auth_timeout_secs,
-                ws_graphql_auth_timeout_secs,
-                ws_rest_path,
-                ws_graphql_path,
-                ws_heartbeat_enabled,
-                ws_heartbeat_period_secs,
-                ws_conn_limit,
             },
             login_attempts_limiter: directus_auth::login::LoginAttemptsLimiter::default(),
         })
@@ -691,25 +562,6 @@ pub fn extract_token<'t>(
                 .unwrap_or(header),
         )?)),
         (None, None) => Ok(None),
-    }
-}
-
-/// Parse `QUERY_LIMIT_MAX`: absent/empty/`-1` = uncapped (fork
-/// default); positive = ceiling; zero/negative-other/garbage
-/// refuses boot.
-pub fn parse_query_limit_max(raw: Option<&str>) -> Result<Option<i64>, String> {
-    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
-        return Ok(None);
-    };
-    let value: i64 = raw
-        .parse()
-        .map_err(|_| format!("invalid QUERY_LIMIT_MAX: {raw:?}"))?;
-    match value {
-        -1 => Ok(None),
-        v if v > 0 => Ok(Some(v)),
-        _ => Err(format!(
-            "invalid QUERY_LIMIT_MAX: must be -1 or positive, got {value}"
-        )),
     }
 }
 

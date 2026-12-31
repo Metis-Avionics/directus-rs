@@ -51,12 +51,10 @@
 //!   `/auth/login/<provider>` and `GET /auth` fall to the fork-shaped
 //!   `ROUTE_NOT_FOUND` fallback. A user whose `provider != 'default'` refuses
 //!   local login with the credentials bytes (status/provider gate).
-//! * **TFA/2FA verify** (defensive rung 2026-12-25): a user with
-//!   `tfa_secret` set must present a valid, unreplayed TOTP `otp`
-//!   or refuses `InvalidOtp` (401). An `enforce_tfa` policy is
-//!   honoured at login/refresh/verify: no enrolment → refuse
-//!   (enrolment surface absent, fail closed), static tokens refuse
-//!   outright, and the `enforce_tfa` claim rides minted tokens.
+//! * **TFA/2FA verify**: a user with `tfa_secret` set always refuses with
+//!   `InvalidOtp` (401), with or without a supplied `otp` — TOTP verification
+//!   is the named TFA milestone seam in `crates/auth/src/login.rs`, never a
+//!   silent pass. The `enforce_tfa` claim likewise stays absent (policy wave).
 //! * **License lock**: unreachable (no license manager yet); the fork
 //!   dev/parity posture is unlocked. Named seam, not a pass-through claim.
 //! * **Refresh token at rest**: `directus_sessions.token` holds the refresh
@@ -71,16 +69,11 @@
 //!   mode access JWT carries no `session` claim and stays valid until its
 //!   `exp` (fork-identical); the short `ACCESS_TOKEN_TTL` is the bound.
 //! * **Static tokens** (`directus_users.token`) do not expire — fork
-//!   semantics, kept for parity — but are stored SHA-256-hashed
-//!   (defensive rung; legacy plaintext rows upgrade on first use,
-//!   labelled migration compat in `crates/auth/src/verify.rs`).
-//! * **Weak `SECRET`**: boot refuses empty/short/known-default
-//!   secrets (`AppState::from_env`); login/refresh additionally
-//!   refuse an empty secret with `503` before any credential check.
-//! * **Login throttle** (defensive rung): per-(ip, account) +
-//!   per-ip failure windows checked before Argon2, bounded Argon2
-//!   concurrency, and NO attacker-triggerable account suspension
-//!   (divergence from fork parity, recorded in CONFORMANCE.md).
+//!   semantics, kept for parity; they are long-lived credentials and must be
+//!   treated as such by seeding/scan tooling.
+//! * **Empty `SECRET`**: login/refresh refuse `503 SERVICE_UNAVAILABLE`
+//!   before any credential check or session-row mutation (the fork refuses
+//!   to boot without `SECRET`, so no fork bytes exist for this arm).
 //!
 //! Authenticated scanning rides this login path (landed 2026-12-18, lane C):
 //! `xtask/src/tasks/scan_target.rs` seeds the login-path extension, generates

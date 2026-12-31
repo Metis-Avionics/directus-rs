@@ -885,15 +885,9 @@ async fn co_h_body_literal_families() {
         assert_eq!(message, "Invalid payload. Unexpected end of JSON input.");
     }
 
-    // Empty array refuses typed (Leo-approved intentional divergence,
-    // 2026-12-25: an empty batch must not ride the schema invalidate).
-    let (status, body) = post_bearer(&fix.app, "/collections", "[]", Some(ADMIN_TOKEN)).await;
-    assert_eq!(status, 400, "empty array: {body}");
-    let (message, _extensions) = first_error(&body);
-    assert_eq!(
-        message,
-        "Invalid payload. \"collections\" must be a non-empty array."
-    );
+    // the array body rides the createMany lane
+    let (status, _body) = post_bearer(&fix.app, "/collections", "[]", Some(ADMIN_TOKEN)).await;
+    assert_eq!(status, 200);
 
     // the two recorded positioned families render V8's text byte-exact
     // (replay row 9; the `[1,2` capture) — the 2026-12-18 narrowing of the

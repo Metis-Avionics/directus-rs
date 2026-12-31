@@ -445,6 +445,9 @@ fn parse_sqlite_catalog(rows: Vec<RowMap>) -> DbIntrospection {
 // ── Postgres ─────────────────────────────────────────────────────────────────
 
 async fn introspect_postgres(db: &Db) -> Result<DbIntrospection, DbError> {
+    // N+1 fix (2026-12-26): was 1 + 2-per-table queries (columns + pk
+    // per table via `introspect_postgres_table`). Now three queries total:
+    // tables, all columns, all primary keys — grouped in memory.
     // Current-schema base tables + views; column spellings match the fork's
     // pg inspector (information_schema is the least-common-denominator source).
     let table_rows = db
@@ -455,41 +458,43 @@ async fn introspect_postgres(db: &Db) -> Result<DbIntrospection, DbError> {
         ))
         .await?;
 
-    let mut tables = BTreeMap::new();
-
+    let mut tables: BTreeMap<String, DbTable> = BTreeMap::new();
     for row in table_rows {
         let Some(name) = row.get("table_name").and_then(Value::as_str) else {
             continue;
         };
-
         if name.starts_with("pg_") {
             continue;
         }
-
-        let table = introspect_postgres_table(db, name).await?;
-        tables.insert(name.to_owned(), table);
+        tables.insert(
+            name.to_owned(),
+            DbTable {
+                name: name.to_owned(),
+                columns: Vec::new(),
+                primary_key: None,
+            },
+        );
     }
 
-    Ok(DbIntrospection { tables })
-}
-
-async fn introspect_postgres_table(db: &Db, table: &str) -> Result<DbTable, DbError> {
-    let mut columns_query = directus_db::Sql::raw(
-        "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = ",
-    );
-    columns_query.push_bind(Value::String(table.to_owned()));
-    columns_query.text.push_str(" ORDER BY ordinal_position");
-
-    let rows = db.fetch_rows(&columns_query).await?;
-
-    let mut columns = Vec::new();
-
-    for row in rows {
-        let Some(column_name) = row.get("column_name").and_then(Value::as_str) else {
+    let column_rows = db
+        .fetch_rows(&directus_db::Sql::raw(
+            "SELECT table_name, column_name, data_type, is_nullable, column_default \
+             FROM information_schema.columns \
+             WHERE table_schema = current_schema() \
+             ORDER BY table_name, ordinal_position",
+        ))
+        .await?;
+    for row in column_rows {
+        let (Some(table_name), Some(column_name)) = (
+            row.get("table_name").and_then(Value::as_str),
+            row.get("column_name").and_then(Value::as_str),
+        ) else {
             continue;
         };
-
-        columns.push(DbColumn {
+        let Some(table) = tables.get_mut(table_name) else {
+            continue;
+        };
+        table.columns.push(DbColumn {
             name: column_name.to_owned(),
             data_type: row
                 .get("data_type")
@@ -501,27 +506,33 @@ async fn introspect_postgres_table(db: &Db, table: &str) -> Result<DbTable, DbEr
         });
     }
 
-    // Primary key via the pg catalog.
-    let mut pk_query = directus_db::Sql::raw(
-        "SELECT a.attname FROM pg_index i \
-         JOIN pg_class c ON c.oid = i.indrelid \
-         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = any(i.indkey) \
-         WHERE i.indisprimary AND c.relname = ",
-    );
-    pk_query.push_bind(Value::String(table.to_owned()));
-    pk_query.text.push_str(" LIMIT 1");
+    // Primary keys via the pg catalog, one query for every table.
+    // First pk column per table wins (fork reports a single `primary`).
+    let pk_rows = db
+        .fetch_rows(&directus_db::Sql::raw(
+            "SELECT c.relname AS table_name, a.attname AS attname \
+             FROM pg_index i \
+             JOIN pg_class c ON c.oid = i.indrelid \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = any(i.indkey) \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE i.indisprimary AND n.nspname = current_schema()",
+        ))
+        .await?;
+    for row in pk_rows {
+        let (Some(table_name), Some(attname)) = (
+            row.get("table_name").and_then(Value::as_str),
+            row.get("attname").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if let Some(table) = tables.get_mut(table_name)
+            && table.primary_key.is_none()
+        {
+            table.primary_key = Some(attname.to_owned());
+        }
+    }
 
-    let pk_rows = db.fetch_rows(&pk_query).await?;
-    let primary_key = pk_rows
-        .first()
-        .and_then(|row| row.get("attname").and_then(Value::as_str))
-        .map(str::to_owned);
-
-    Ok(DbTable {
-        name: table.to_owned(),
-        columns,
-        primary_key,
-    })
+    Ok(DbIntrospection { tables })
 }
 
 // ── Oracle (rung oracle, feature-gated) ──────────────────────────────────────

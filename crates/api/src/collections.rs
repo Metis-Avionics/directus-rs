@@ -132,17 +132,6 @@ fn validate_batch_shape(
             reason: "\"collections\" must be a non-empty array".to_owned(),
         });
     }
-    // Lane A: each batch entry is DDL + meta writes in one
-    // transaction; cap the batch (admin-only, but one request must
-    // not hold the writer/schema path unboundedly).
-    if payloads.len() > 100 {
-        return Err(DirectusError::InvalidPayload {
-            reason: format!(
-                "Batch size {} exceeds the maximum of 100 collections per request",
-                payloads.len()
-            ),
-        });
-    }
     Ok(())
 }
 
@@ -248,11 +237,8 @@ async fn handle(
             .map_err(translate_db_error)?;
 
         // Fork controller: `readMany(collectionKeys)` → `{data: records}`.
-        let mut records = Vec::with_capacity(names.len());
-
-        for name in &names {
-            records.push(read_one_collection(state, name).await?);
-        }
+        // N+1 fix (2026-12-26): one IN read-back for the whole batch.
+        let records = read_many_collections(state, &names).await?;
 
         return Ok((StatusCode::OK, Json(serde_json::json!({ "data": records }))).into_response());
     }
@@ -961,9 +947,6 @@ pub(crate) fn meta_row_insert(
         // placeholder to the column family, mirroring the untyped
         // knex/pg param. Numbers/booleans already bind typed.
         if !matches!(value, Value::Bool(_) | Value::Number(_)) {
-            // Null binds ride as text in the db layer, so a null into
-            // a typed column needs the family cast too (schema-apply
-            // PG proof 2026-12-25: directus_collections.sort null).
             let cast = match field.r#type.as_str() {
                 "uuid" => Some("uuid"),
                 "json" => Some("jsonb"),
@@ -971,10 +954,6 @@ pub(crate) fn meta_row_insert(
                 "dateTime" => Some("timestamp"),
                 "date" => Some("date"),
                 "time" => Some("time"),
-                "integer" if value.is_null() => Some("integer"),
-                "bigInteger" if value.is_null() => Some("bigint"),
-                "boolean" if value.is_null() => Some("boolean"),
-                "float" | "decimal" if value.is_null() => Some("double precision"),
                 _ => None,
             };
             if let Some(cast) = cast {
@@ -1087,6 +1066,52 @@ async fn read_one_collection(state: &AppState, collection: &str) -> Result<Value
     });
 
     Ok(record)
+}
+
+/// Batched collection read-back (N+1 fix 2026-12-26): chunked
+/// `collection IN (…)` instead of one SELECT per created collection,
+/// preserving name order and per-name Forbidden semantics.
+async fn read_many_collections(
+    state: &AppState,
+    names: &[String],
+) -> Result<Vec<Value>, DirectusError> {
+    let (registry_schema, _) = state.schema.schema();
+    let quoted = state.db.dialect().quote_identifier("directus_collections");
+    let mut by_name: std::collections::HashMap<String, Map<String, Value>> =
+        std::collections::HashMap::new();
+    for chunk in names.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let mut select = Sql::raw(format!(
+            "SELECT * FROM {quoted} WHERE collection IN ({placeholders})"
+        ));
+        select.binds = chunk.iter().cloned().map(Value::String).collect();
+        let rows = state
+            .db
+            .fetch_rows(&select)
+            .await
+            .map_err(translate_db_error)?;
+        for row in rows {
+            if let Some(name) = row.get("collection").and_then(Value::as_str) {
+                by_name.entry(name.to_owned()).or_insert(row);
+            }
+        }
+    }
+    let mut records = Vec::with_capacity(names.len());
+    for name in names {
+        let row = by_name.remove(name);
+        if registry_schema.collection(name).is_none() && row.is_none() {
+            return Err(DirectusError::Forbidden { reason: None });
+        }
+        let meta = row
+            .map(|row| shape_meta_row(state, "directus_collections", row))
+            .unwrap_or(Value::Null);
+        records.push(serde_json::json!({
+            "collection": name,
+            "meta": meta,
+            "schema": null,
+        }));
+    }
+    Ok(records)
 }
 
 /// The meta-row readback shaping: boolean-typed columns render fork

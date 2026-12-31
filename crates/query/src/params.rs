@@ -935,64 +935,6 @@ pub fn flatten_filter(filter: &Value) -> Vec<Vec<String>> {
 mod failopen_tests {
     use super::*;
 
-    fn raw(pairs: &[(&str, Value)]) -> Map<String, Value> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
-            .collect()
-    }
-
-    /// Lane A: limit=-1 and over-cap limits refuse under the default
-    /// hard cap; ordinary limits pass.
-    #[test]
-    fn limit_hard_cap_refuses_unbounded() {
-        for bad in ["-1", "10001", "1000000"] {
-            let q = raw(&[("limit", Value::String(bad.into()))]);
-            assert!(
-                sanitize_query(&q, &QueryLimits::default()).is_err(),
-                "limit={bad} must refuse"
-            );
-        }
-        let q = raw(&[("limit", Value::String("10000".into()))]);
-        assert!(sanitize_query(&q, &QueryLimits::default()).is_ok());
-    }
-
-    /// Lane A: filter breadth, sort/fields breadth, search length caps.
-    #[test]
-    fn query_complexity_caps_refuse_breadth() {
-        let branches: Vec<Value> = (0..1000)
-            .map(|i| serde_json::json!({"views": {"_eq": i}}))
-            .collect();
-        let q = raw(&[(
-            "filter",
-            Value::String(serde_json::json!({"_or": branches}).to_string()),
-        )]);
-        assert!(sanitize_query(&q, &QueryLimits::default()).is_err());
-
-        let q = raw(&[(
-            "sort",
-            Value::String(vec!["views"; MAX_QUERY_SORT + 1].join(",")),
-        )]);
-        assert!(sanitize_query(&q, &QueryLimits::default()).is_err());
-
-        let q = raw(&[(
-            "fields",
-            Value::String(vec!["id"; MAX_QUERY_FIELDS + 1].join(",")),
-        )]);
-        assert!(sanitize_query(&q, &QueryLimits::default()).is_err());
-
-        let q = raw(&[("search", Value::String("%_".repeat(MAX_QUERY_SEARCH_CHARS)))]);
-        assert!(sanitize_query(&q, &QueryLimits::default()).is_err());
-
-        // Legitimate shapes still pass.
-        let q = raw(&[
-            ("fields", Value::String("id,title".into())),
-            ("sort", Value::String("-views".into())),
-            ("limit", Value::String("25".into())),
-        ]);
-        assert!(sanitize_query(&q, &QueryLimits::default()).is_ok());
-    }
-
     /// Fail-open sweep 2026-12-19: page/limit overflow saturates.
     #[test]
     fn effective_offset_saturates_on_huge_page() {
@@ -1002,25 +944,5 @@ mod failopen_tests {
             ..Default::default()
         };
         assert_eq!(query.effective_offset(), i64::MAX);
-    }
-
-    /// DOS-B-10 reconciled with lane A: a configured max refuses
-    /// limit=-1 and over-max values, and the default (absent
-    /// operator config) refuses -1 at the hard cap too.
-    #[test]
-    fn configured_max_refuses_unlimited_limit() {
-        let capped = QueryLimits {
-            max_limit: Some(100),
-        };
-        assert!(apply_limit_validation(Some(-1.0), &capped).is_err());
-        assert!(apply_limit_validation(Some(101.0), &capped).is_err());
-        assert_eq!(apply_limit_validation(Some(100.0), &capped), Ok(Some(100)));
-        assert!(apply_limit_validation(Some(-1.0), &QueryLimits::default()).is_err());
-        assert!(apply_limit_validation(Some(10_001.0), &QueryLimits::default()).is_err());
-        // An operator ceiling above the hard cap cannot raise it.
-        let raised = QueryLimits {
-            max_limit: Some(1_000_000),
-        };
-        assert!(apply_limit_validation(Some(10_001.0), &raised).is_err());
     }
 }

@@ -13,8 +13,8 @@
 //! * refresh rotation + logout 204-empty + cookie modes,
 //! * the Track C unblock assertion: login → access token → items read via
 //!   the same token,
-//! * the login throttle (defensive rung: per-(ip, account) +
-//!   per-ip failure windows, no account suspension),
+//! * the auth_login_attempts limiter (fork install default 25; the
+//!   exhaustion semantics verified against knex/rlf behavior),
 //! * the fail-closed refusal table: expired refresh, refresh-after-logout,
 //!   tampered/expired access tokens, TFA + non-default-provider closures,
 //!   empty-SECRET mint refusal with no session-row side effects.
@@ -1245,9 +1245,9 @@ async fn tampered_and_expired_access_tokens_refuse_on_items() {
     assert!(body.contains("TOKEN_EXPIRED"), "{body}");
 }
 
-/// TFA gate: a user with `tfa_secret` refuses with InvalidOtp (401)
-/// without an `otp` or with a wrong one — TOTP verify is real
-/// (defensive rung), never a silent pass.
+/// TFA closure: a user with `tfa_secret` refuses with InvalidOtp (401)
+/// whether or not an `otp` is supplied — TOTP verify is the named seam,
+/// never a silent pass.
 #[tokio::test]
 async fn tfa_user_refuses_with_invalid_otp_with_or_without_otp() {
     let fx = fixture().await;

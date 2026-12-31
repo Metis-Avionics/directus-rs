@@ -100,8 +100,6 @@ struct CachedIdentity {
     roles: Vec<String>,
     admin: bool,
     app: bool,
-    enforce_tfa: bool,
-    tfa_enrolled: bool,
     expires: std::time::Instant,
 }
 
@@ -142,68 +140,6 @@ pub fn invalidate_identity_cache(user: Option<&str>) {
             None => cache.clear(),
         }
     }
-}
-
-/// Whether `table.column` exists, probed from the catalog (the
-/// sessions `oauth_client` posture generalised): minimal fixture
-/// schemas may lack fork columns (`enforce_tfa`, `tfa_secret`); a
-/// probe failure propagates (fail closed — never silently assume a
-/// security column is absent on a schema that has it).
-pub(crate) async fn column_exists(db: &Db, table: &str, column: &str) -> Result<bool, DbError> {
-    use directus_db::Dialect;
-    let mut query = match db.dialect() {
-        Dialect::Postgres | Dialect::CockroachDb | Dialect::Redshift => directus_db::Sql::raw(
-            "SELECT 1 AS present FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
-        ),
-        Dialect::MySql => directus_db::Sql::raw(
-            "SELECT 1 AS present FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
-        ),
-        Dialect::Sqlite => {
-            directus_db::Sql::raw("SELECT 1 AS present FROM pragma_table_info(?) WHERE name = ?")
-        }
-        Dialect::MsSql => directus_db::Sql::raw(
-            "SELECT 1 AS present FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = ? AND COLUMN_NAME = ?",
-        ),
-        Dialect::Oracle => directus_db::Sql::raw(
-            "SELECT 1 AS present FROM USER_TAB_COLUMNS WHERE TABLE_NAME = ? AND COLUMN_NAME = ?",
-        ),
-    };
-    let (table, column) = if db.dialect() == Dialect::Oracle {
-        (table.to_ascii_uppercase(), column.to_ascii_uppercase())
-    } else {
-        (table.to_owned(), column.to_owned())
-    };
-    query.binds.push(Value::String(table));
-    query.binds.push(Value::String(column));
-    Ok(!db.fetch_rows(&query).await?.is_empty())
-}
-
-/// Delete every session row for a user (password/email change,
-/// suspension, deletion — the durable half of revocation; stateless
-/// JWTs ride the in-process registry in [`crate::hardening`]).
-/// A schema without `directus_sessions` (minimal fixtures) has no
-/// sessions to revoke; the probe keeps that a labelled no-op rather
-/// than an error, and any real delete failure propagates.
-pub async fn revoke_user_sessions(db: &Db, user_id: &str) -> Result<(), DirectusError> {
-    if !column_exists(db, "directus_sessions", "user")
-        .await
-        .map_err(db_error_to_service)?
-    {
-        return Ok(());
-    }
-    let mut sql = directus_db::Sql::raw(format!(
-        "DELETE FROM {} WHERE {} = ",
-        qid(db, "directus_sessions"),
-        qid(db, "user"),
-    ));
-    sql.push_bind(Value::String(user_id.to_owned()));
-    sql.text
-        .push_str(&directus_db::cast_suffix(db.dialect(), "uuid"));
-    db.execute_in_transaction(&[sql])
-        .await
-        .map_err(db_error_to_service)?;
-    invalidate_identity_cache(Some(user_id));
-    Ok(())
 }
 
 /// `getAccountabilityForToken` port — always-fresh recheck
@@ -282,24 +218,6 @@ async fn verify_token_mode(
             .await?;
         }
 
-        // Share-session recheck (defensive rung): a share claim
-        // rechecks the share row + date window on every request,
-        // even without a session claim — a deleted/expired share
-        // must not ride a stateless JWT until `exp`. Never cached.
-        if let Some(share_id) = claims.share.as_deref() {
-            recheck_share(db, share_id, now_unix_ms).await?;
-        }
-
-        // Password/email-change revocation (defensive rung): a JWT
-        // issued before the recorded change refuses even though its
-        // signature and `exp` are fine. Never cached.
-        if let Some(user_id) = claims.id.as_deref()
-            && crate::hardening::token_revoked(user_id, claims.iat)
-        {
-            invalidate_identity_cache(Some(user_id));
-            return Err(DirectusError::InvalidCredentials);
-        }
-
         // Harden6b S7 (stateless-JWT recheck posture): a user-claim JWT
         // rechecks the user row per request — existence, `active`
         // status, and the CURRENT role. Previously the claims were
@@ -332,19 +250,12 @@ async fn verify_token_mode(
             None
         };
 
-        let (role, roles, admin, app, enforce_tfa, tfa_enrolled) = if let Some(cached) = cached {
-            (
-                cached.role,
-                cached.roles,
-                cached.admin,
-                cached.app,
-                cached.enforce_tfa,
-                cached.tfa_enrolled,
-            )
+        let (role, roles, admin, app) = if let Some(cached) = cached {
+            (cached.role, cached.roles, cached.admin, cached.app)
         } else {
-            let (role, tfa_enrolled) = match claims.id.as_deref() {
+            let role = match claims.id.as_deref() {
                 Some(user_id) => match recheck_jwt_user(db, user_id).await {
-                    Ok(recheck) => recheck,
+                    Ok(role) => role,
                     Err(error) => {
                         // A fresh refusal evicts any stale read-cache
                         // entry at once (suspended/deleted).
@@ -352,12 +263,12 @@ async fn verify_token_mode(
                         return Err(error);
                     }
                 },
-                None => (claims.role.clone(), false),
+                None => claims.role.clone(),
             };
             let roles = fetch_roles_tree(db, role.as_deref())
                 .await
                 .map_err(db_error_to_service)?;
-            let globals = fetch_policy_globals(db, claims.id.as_deref(), &roles, ip)
+            let (admin, app) = fetch_global_access(db, claims.id.as_deref(), &roles, ip)
                 .await
                 .map_err(db_error_to_service)?;
             if let Some(key) = cache_key
@@ -369,45 +280,12 @@ async fn verify_token_mode(
                     CachedIdentity {
                         role: role.clone(),
                         roles: roles.clone(),
-                        admin: globals.admin,
-                        app: globals.app,
-                        enforce_tfa: globals.enforce_tfa,
-                        tfa_enrolled,
+                        admin,
+                        app,
                         expires: std::time::Instant::now() + IDENTITY_CACHE_TTL,
                     },
                 );
             }
-            (
-                role,
-                roles,
-                globals.admin,
-                globals.app,
-                globals.enforce_tfa,
-                tfa_enrolled,
-            )
-        };
-
-        // enforce_tfa honoured at verify (defensive rung): a token
-        // minted before the policy was enforced — or by a path that
-        // never proved a second factor — does not bypass it. A user
-        // with no TFA enrolled under an enforcing policy refuses
-        // until enrolment (no enrolment surface in this rung; the
-        // refusal is the fail-closed half). Share identities skip:
-        // they are not user logins.
-        if claims.share.is_none() && claims.id.is_some() && enforce_tfa && !tfa_enrolled {
-            if let Some(user_id) = claims.id.as_deref() {
-                invalidate_identity_cache(Some(user_id));
-            }
-            return Err(DirectusError::InvalidOtp);
-        }
-
-        // A share identity never carries admin/app or a role tree,
-        // whatever the claims say (defensive rung): the share row
-        // rechecked above is its whole authority, and permission
-        // rows scope what it may read.
-        let (role, roles, admin, app) = if claims.share.is_some() {
-            (None, Vec::new(), false, false)
-        } else {
             (role, roles, admin, app)
         };
 
@@ -552,26 +430,10 @@ async fn verify_token_mode(
 /// Harden6b S7: per-request user recheck for user-claim JWTs. The user
 /// must exist and be `active` (the same gate the static-token branch
 /// applies); returns the user's CURRENT role (revocation/demotion is
-/// effective on the next request, not at token expiry) and whether
-/// TFA is enrolled (non-empty `tfa_secret`; a schema without the
-/// column reads as not enrolled — under an enforcing policy that
-/// refuses, the fail-closed direction).
-async fn recheck_jwt_user(db: &Db, user_id: &str) -> Result<(Option<String>, bool), DirectusError> {
-    let has_tfa = column_exists(db, "directus_users", "tfa_secret")
-        .await
-        .map_err(db_error_to_service)?;
-    let tfa_select = if has_tfa {
-        format!(
-            "{}.{} AS {}",
-            qid(db, "directus_users"),
-            qid(db, "tfa_secret"),
-            qid(db, "tfa_secret")
-        )
-    } else {
-        format!("NULL AS {}", qid(db, "tfa_secret"))
-    };
+/// effective on the next request, not at token expiry).
+async fn recheck_jwt_user(db: &Db, user_id: &str) -> Result<Option<String>, DirectusError> {
     let mut query = directus_db::Sql::raw(format!(
-        "SELECT {}.{} AS {}, {}.{} AS {}, {tfa_select} FROM {} WHERE {}.{} = ",
+        "SELECT {}.{} AS {}, {}.{} AS {} FROM {} WHERE {}.{} = ",
         qid(db, "directus_users"),
         qid(db, "status"),
         qid(db, "status"),
@@ -593,70 +455,7 @@ async fn recheck_jwt_user(db: &Db, user_id: &str) -> Result<(Option<String>, boo
     if user.get("status").and_then(Value::as_str) != Some("active") {
         return Err(DirectusError::InvalidCredentials);
     }
-    let tfa_enrolled = user
-        .get("tfa_secret")
-        .and_then(Value::as_str)
-        .is_some_and(|secret| !secret.trim().is_empty());
-    Ok((
-        user.get("role").and_then(Value::as_str).map(str::to_owned),
-        tfa_enrolled,
-    ))
-}
-
-/// Share-session recheck (defensive rung): the share row must exist
-/// and `now` must sit inside its date window. Date comparison rides
-/// the same dialect posture as the refresh select (server `now()` on
-/// pg/mysql, integer-ms bind on sqlite). A schema without
-/// `directus_shares` cannot prove the share — refuse.
-async fn recheck_share(db: &Db, share_id: &str, now_unix_ms: i64) -> Result<(), DirectusError> {
-    if !column_exists(db, "directus_shares", "id")
-        .await
-        .map_err(db_error_to_service)?
-    {
-        return Err(DirectusError::InvalidCredentials);
-    }
-    let has_window = column_exists(db, "directus_shares", "date_start")
-        .await
-        .map_err(db_error_to_service)?
-        && column_exists(db, "directus_shares", "date_end")
-            .await
-            .map_err(db_error_to_service)?;
-    let mut query = directus_db::Sql::raw(format!(
-        "SELECT {} AS {} FROM {} WHERE {} = ",
-        qid(db, "id"),
-        qid(db, "id"),
-        qid(db, "directus_shares"),
-        qid(db, "id"),
-    ));
-    query.push_bind(Value::String(share_id.to_owned()));
-    query
-        .text
-        .push_str(&directus_db::cast_suffix(db.dialect(), "uuid"));
-    if has_window {
-        // (date_start IS NULL OR date_start <= now) AND
-        // (date_end IS NULL OR date_end >= now)
-        for (column, op) in [("date_start", "<="), ("date_end", ">=")] {
-            query.text.push_str(&format!(
-                " AND ({} IS NULL OR {} {op} ",
-                qid(db, column),
-                qid(db, column)
-            ));
-            match db.dialect() {
-                directus_db::Dialect::Postgres | directus_db::Dialect::MySql => {
-                    query.text.push_str("now()")
-                }
-                directus_db::Dialect::MsSql => query.text.push_str("GETDATE()"),
-                directus_db::Dialect::Oracle => query.text.push_str("SYSDATE"),
-                _ => query.push_bind(Value::Number(now_unix_ms.into())),
-            }
-            query.text.push(')');
-        }
-    }
-    let rows = db.fetch_rows(&query).await.map_err(db_error_to_service)?;
-    if rows.is_empty() {
-        return Err(DirectusError::InvalidCredentials);
-    }
-    Ok(())
+    Ok(user.get("role").and_then(Value::as_str).map(str::to_owned))
 }
 
 /// `verifySessionJWT` port: the session row must exist for the token id, match
@@ -1070,8 +869,6 @@ mod identity_cache_bound_tests {
             roles: Vec::new(),
             admin: false,
             app: false,
-            enforce_tfa: false,
-            tfa_enrolled: false,
             expires,
         }
     }
@@ -1099,233 +896,5 @@ mod identity_cache_bound_tests {
         identity_cache_insert(&mut cache, ("new".into(), "127.0.0.1".into()), entry(live));
         assert!(cache.contains_key(&("new".to_owned(), "127.0.0.1".to_owned())));
         assert!(!cache.contains_key(&("stale".to_owned(), "127.0.0.1".to_owned())));
-    }
-}
-
-#[cfg(test)]
-mod defensive_rung_tests {
-    use super::*;
-    use directus_db::Sql;
-
-    const SECRET: &str = "unit-test-secret-0123456789abcdef0123456789";
-
-    async fn fixture() -> Db {
-        let db = Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
-            .await
-            .expect("sqlite pool");
-        db.execute_in_transaction(&[
-            Sql::raw("CREATE TABLE directus_users (id VARCHAR(36) PRIMARY KEY, status VARCHAR(64), role VARCHAR(36), token VARCHAR(255), tfa_secret VARCHAR(255))"),
-            Sql::raw("CREATE TABLE directus_roles (id VARCHAR(36) PRIMARY KEY, parent VARCHAR(36))"),
-            Sql::raw("CREATE TABLE directus_policies (id VARCHAR(36) PRIMARY KEY, ip_access TEXT, enforce_tfa BOOLEAN DEFAULT 0, admin_access BOOLEAN DEFAULT 0, app_access BOOLEAN DEFAULT 0)"),
-            Sql::raw("CREATE TABLE directus_access (id VARCHAR(36) PRIMARY KEY, role VARCHAR(36), \"user\" VARCHAR(36), policy VARCHAR(36))"),
-            Sql::raw("CREATE TABLE directus_sessions (token VARCHAR(64) PRIMARY KEY, \"user\" VARCHAR(36), expires INTEGER, share VARCHAR(36))"),
-            Sql::raw("CREATE TABLE directus_shares (id VARCHAR(36) PRIMARY KEY, date_start INTEGER, date_end INTEGER)"),
-        ])
-        .await
-        .expect("fixture DDL");
-        db
-    }
-
-    async fn exec(db: &Db, sql: &str) {
-        db.execute_in_transaction(&[Sql::raw(sql)])
-            .await
-            .expect("seed");
-    }
-
-    fn jwt(claims: serde_json::Value) -> String {
-        let Value::Object(map) = claims else {
-            panic!("claims object")
-        };
-        crate::jwt::sign_access_jwt(&map, SECRET)
-    }
-
-    #[tokio::test]
-    async fn static_token_hashed_at_rest_and_legacy_upgrades() {
-        let db = fixture().await;
-        let hashed = crate::hardening::hash_static_token("live-static-token");
-        exec(
-            &db,
-            &format!(
-                "INSERT INTO directus_users VALUES ('u1','active',NULL,'{hashed}',NULL),('u2','active',NULL,'legacy-plain',NULL)"
-            ),
-        )
-        .await;
-
-        // Hashed stored form authenticates the plaintext presentation.
-        let identity = verify_token(&db, Some("live-static-token"), SECRET, 1_000, "127.0.0.1")
-            .await
-            .expect("hashed static token");
-        assert_eq!(identity.user.as_deref(), Some("u1"));
-        // Pass-the-hash: presenting the stored hash itself refuses.
-        assert!(
-            verify_token(&db, Some(&hashed), SECRET, 1_000, "127.0.0.1")
-                .await
-                .is_err()
-        );
-        // Legacy plaintext matches once (migration compat) and is
-        // upgraded to the hash in place.
-        let identity = verify_token(&db, Some("legacy-plain"), SECRET, 1_000, "127.0.0.1")
-            .await
-            .expect("legacy static token");
-        assert_eq!(identity.user.as_deref(), Some("u2"));
-        let rows = db
-            .fetch_rows(&Sql::raw(
-                "SELECT token FROM directus_users WHERE id = 'u2'",
-            ))
-            .await
-            .expect("read back");
-        assert_eq!(
-            rows[0]["token"],
-            Value::String(crate::hardening::hash_static_token("legacy-plain"))
-        );
-    }
-
-    #[tokio::test]
-    async fn enforce_tfa_refuses_static_and_unenrolled_jwt() {
-        let db = fixture().await;
-        let hashed = crate::hardening::hash_static_token("tok-enforced");
-        exec(
-            &db,
-            &format!("INSERT INTO directus_users VALUES ('u-enf','active',NULL,'{hashed}',NULL)"),
-        )
-        .await;
-        exec(
-            &db,
-            "INSERT INTO directus_policies VALUES ('p1',NULL,1,0,1)",
-        )
-        .await;
-        exec(
-            &db,
-            "INSERT INTO directus_access VALUES ('a1',NULL,'u-enf','p1')",
-        )
-        .await;
-
-        // Static token proves no second factor: refused.
-        assert_eq!(
-            verify_token(&db, Some("tok-enforced"), SECRET, 1_000, "127.0.0.1").await,
-            Err(DirectusError::InvalidOtp)
-        );
-        // Pre-enforcement JWT for the unenrolled user: refused.
-        let token = jwt(serde_json::json!({
-            "id": "u-enf", "role": null, "app_access": true, "admin_access": false,
-            "iat": 1, "exp": 4_102_444_800i64, "iss": "directus"
-        }));
-        assert_eq!(
-            verify_token(&db, Some(&token), SECRET, 1_000, "127.0.0.1").await,
-            Err(DirectusError::InvalidOtp)
-        );
-        // Enrolled user under the same policy passes verify (the
-        // OTP was proved at login).
-        exec(
-            &db,
-            "UPDATE directus_users SET tfa_secret = 'GEZDGNBVGY3TQOJQ' WHERE id = 'u-enf'",
-        )
-        .await;
-        invalidate_identity_cache(None);
-        assert!(
-            verify_token(&db, Some(&token), SECRET, 1_000, "127.0.0.1")
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn share_claim_rechecks_row_window_and_never_admin() {
-        let db = fixture().await;
-        exec(
-            &db,
-            "INSERT INTO directus_shares VALUES ('share-live', NULL, NULL), ('share-expired', NULL, 500)",
-        )
-        .await;
-        let share_jwt = |share: &str| {
-            jwt(serde_json::json!({
-                "share": share, "role": "role-admin", "app_access": true,
-                "admin_access": true, "iat": 1, "exp": 4_102_444_800i64,
-                "iss": "directus"
-            }))
-        };
-        // Live share: identity carries no admin/app/role despite claims.
-        let identity = verify_token(
-            &db,
-            Some(&share_jwt("share-live")),
-            SECRET,
-            1_000,
-            "127.0.0.1",
-        )
-        .await
-        .expect("live share");
-        assert_eq!(identity.share.as_deref(), Some("share-live"));
-        assert!(!identity.admin && !identity.app && identity.role.is_none());
-        // Expired window and deleted share both refuse, session
-        // claim or not.
-        assert!(
-            verify_token(
-                &db,
-                Some(&share_jwt("share-expired")),
-                SECRET,
-                1_000,
-                "127.0.0.1"
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            verify_token(
-                &db,
-                Some(&share_jwt("share-gone")),
-                SECRET,
-                1_000,
-                "127.0.0.1"
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn revoked_jwt_refuses_and_sessions_delete() {
-        let db = fixture().await;
-        exec(
-            &db,
-            "INSERT INTO directus_users VALUES ('u-rev','active',NULL,NULL,NULL)",
-        )
-        .await;
-        exec(
-            &db,
-            "INSERT INTO directus_sessions VALUES ('sess-1','u-rev',4102444800000,NULL)",
-        )
-        .await;
-        let token = jwt(serde_json::json!({
-            "id": "u-rev", "role": null, "app_access": false, "admin_access": false,
-            "iat": 1_700_000_000i64, "exp": 4_102_444_800i64, "iss": "directus"
-        }));
-        assert!(
-            verify_token(&db, Some(&token), SECRET, 1_700_000_100_000, "127.0.0.1")
-                .await
-                .is_ok()
-        );
-        // Password change: registry + session deletion.
-        crate::hardening::revoke_user_tokens("u-rev", 1_700_000_200_000);
-        revoke_user_sessions(&db, "u-rev").await.expect("revoke");
-        assert!(
-            verify_token(&db, Some(&token), SECRET, 1_700_000_300_000, "127.0.0.1")
-                .await
-                .is_err()
-        );
-        let rows = db
-            .fetch_rows(&Sql::raw("SELECT COUNT(*) AS c FROM directus_sessions"))
-            .await
-            .expect("sessions");
-        assert_eq!(rows[0]["c"], Value::Number(0.into()));
-        // A token issued after the change verifies.
-        let fresh = jwt(serde_json::json!({
-            "id": "u-rev", "role": null, "app_access": false, "admin_access": false,
-            "iat": 1_700_000_201i64, "exp": 4_102_444_800i64, "iss": "directus"
-        }));
-        assert!(
-            verify_token(&db, Some(&fresh), SECRET, 1_700_000_300_000, "127.0.0.1")
-                .await
-                .is_ok()
-        );
     }
 }

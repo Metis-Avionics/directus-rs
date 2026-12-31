@@ -39,10 +39,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The read paths gate with `read`; the create path gates with `create`
 /// (fork: `createOne` → `assertCollectionActive('create')`,
 /// services/items.ts:123).
-pub(crate) const READ_ACTION: &str = "read";
-pub(crate) const CREATE_ACTION: &str = "create";
-pub(crate) const UPDATE_ACTION: &str = "update";
-pub(crate) const DELETE_ACTION: &str = "delete";
+const READ_ACTION: &str = "read";
+const CREATE_ACTION: &str = "create";
+const UPDATE_ACTION: &str = "update";
+const DELETE_ACTION: &str = "delete";
 
 /// Bounded item-writer gate (Leo decision 2026-12-25: bounded gate
 /// with typed shedding, explicitly NOT fork parity). Item writes
@@ -52,64 +52,6 @@ pub(crate) const DELETE_ACTION: &str = "delete";
 /// briefly in-process (no connection held), then shed with the typed
 /// `HitRateLimitError` 429 the client can retry.
 const ITEM_WRITER_PERMITS: usize = 2;
-
-/// Batch write cap (lane A): updateMany/deleteMany keys/rows per
-/// request. Each key costs a gate + visibility read (and a read-back
-/// on update) before the single transaction, so an unbounded batch
-/// inside the 2 MiB body is a per-key amplification lane for any
-/// writer/deleter, not just admin. Query-form batches resolve at
-/// most cap+1 keys and refuse above the cap (fail closed, never a
-/// silent partial batch).
-pub(crate) const MAX_BATCH_KEYS: usize = 1000;
-
-fn check_batch_len(len: usize) -> Result<(), DirectusError> {
-    if len > MAX_BATCH_KEYS {
-        return Err(DirectusError::InvalidPayload {
-            reason: format!(
-                "Batch size {len} exceeds the maximum of {MAX_BATCH_KEYS} items per request"
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Execute write statements in one scope, refusing (with rollback)
-/// when a non-admin statement affects 0 rows: the permission
-/// predicate folded into the write WHERE no longer matches, i.e.
-/// the row left the caller's filter between the visibility check
-/// and the write (TOCTOU). Admin 0-affected stays the oracle's
-/// silent missing-row no-op.
-async fn execute_writes_checked(
-    state: &AppState,
-    statements: &[directus_db::Sql],
-    accountability: &Accountability,
-    action: &str,
-    collection: &str,
-) -> Result<(), DirectusError> {
-    let mut tx = state
-        .db
-        .begin_transaction()
-        .await
-        .map_err(translate_db_error)?;
-    for statement in statements {
-        match tx.execute_affected(statement).await {
-            Ok(0) if !accountability.admin => {
-                tx.rollback().await;
-                return Err(DirectusError::Forbidden {
-                    reason: Some(format!(
-                        "You don't have permission to perform \"{action}\" for collection \"{collection}\" or it does not exist."
-                    )),
-                });
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tx.rollback().await;
-                return Err(translate_db_error(error));
-            }
-        }
-    }
-    tx.commit().await.map_err(translate_db_error)
-}
 const ITEM_WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn item_writer_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
@@ -118,8 +60,7 @@ fn item_writer_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
     GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(ITEM_WRITER_PERMITS)))
 }
 
-pub(crate) async fn acquire_item_writer() -> Result<tokio::sync::OwnedSemaphorePermit, DirectusError>
-{
+async fn acquire_item_writer() -> Result<tokio::sync::OwnedSemaphorePermit, DirectusError> {
     match tokio::time::timeout(ITEM_WRITER_WAIT, item_writer_gate().clone().acquire_owned()).await {
         Ok(Ok(permit)) => Ok(permit),
         _ => {
@@ -569,7 +510,7 @@ pub(crate) async fn handle_create_one(
 /// fetch the row through the permission filter; invisible = plain
 /// Forbidden, same privacy bytes as a missing row). Admin rows are
 /// empty, so this degrades to an existence check.
-pub(crate) async fn assert_write_row_visible(
+async fn assert_write_row_visible(
     state: &AppState,
     registry_schema: &directus_schema::RegistrySchema,
     collection: &str,
@@ -586,51 +527,12 @@ pub(crate) async fn assert_write_row_visible(
         .await
 }
 
-pub(crate) fn key_to_string(value: &Value) -> Option<String> {
+fn key_to_string(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
-}
-
-/// Default-selection masking: absent `fields` intersects the expanded
-/// wildcard with read-granted fields (Node writer parity). No read
-/// grant leaves the query untouched so the gate refuses typed.
-pub(crate) async fn mask_default_selection(
-    state: &AppState,
-    registry_schema: &directus_schema::RegistrySchema,
-    collection: &str,
-    accountability: &Accountability,
-    mut query: ItemsQuery,
-) -> ItemsQuery {
-    if accountability.admin
-        || query
-            .aggregate
-            .as_ref()
-            .is_some_and(|aggregate| !aggregate.is_empty())
-        || query.group.as_ref().is_some_and(|group| !group.is_empty())
-    {
-        return query;
-    }
-    let Some(Some(allowed)) =
-        read_back_fields(state, registry_schema, collection, accountability).await
-    else {
-        return query;
-    };
-    if let Some(fields) = &query.fields {
-        query.fields = Some(
-            fields
-                .iter()
-                .filter(|field| {
-                    let root = field.split('.').next().unwrap_or(field);
-                    allowed.contains(root)
-                })
-                .cloned()
-                .collect(),
-        );
-    }
-    query
 }
 
 /// Read-back permission + field masking: oracle PATCH success is
@@ -713,9 +615,7 @@ async fn resolve_query_keys(
     let query = ItemsQuery {
         fields: Some(vec![primary.clone()]),
         filter: Some(filter),
-        // Cap+1: enough to prove the batch is over the cap without
-        // materialising a whole-table key list (lane A).
-        limit: Some((MAX_BATCH_KEYS + 1) as i64),
+        limit: Some(-1),
         ..Default::default()
     };
     let gate_query = ItemsQuery {
@@ -723,13 +623,7 @@ async fn resolve_query_keys(
         filter: query.filter.clone(),
         ..Default::default()
     };
-    // GHSA-2xcm-7h22-3m66 + fail-open hunt: gate errors must refuse,
-    // never default to empty rows (empty gate_rows = unrestricted
-    // merged permission filter in the engine). Filter evaluation
-    // also rides the READ gate: update/delete-by-query must not
-    // oracle hidden fields the caller cannot read. Concatenating
-    // write+read rows intersects their permission filters (_and).
-    let mut gate_rows = run_gate(
+    let gate_outcome = run_gate(
         state,
         registry_schema,
         collection,
@@ -737,28 +631,12 @@ async fn resolve_query_keys(
         action,
         &gate_query,
     )
-    .await?
-    .rows;
-    if !accountability.admin {
-        let read_rows = run_gate(
-            state,
-            registry_schema,
-            collection,
-            accountability,
-            READ_ACTION,
-            &gate_query,
-        )
-        .await?
-        .rows;
-        if read_rows.is_empty() {
-            return Err(DirectusError::Forbidden { reason: None });
-        }
-        gate_rows.extend(read_rows);
-    }
+    .await
+    .unwrap_or_default();
     let engine = directus_query::engine::Engine {
         db: &state.db,
         schema: registry_schema,
-        gate_rows,
+        gate_rows: gate_outcome.rows,
     };
     let rows = engine.read_by_query(collection, &query).await?;
     Ok(rows
@@ -809,7 +687,6 @@ async fn prepare_update(
 
     // Oracle: admin PATCH of a missing row is a silent 204 no-op;
     // non-admin missing/filtered is 403 (existence not leaked).
-    let statement_gate_rows = gate_outcome.rows.clone();
     let existing = match assert_write_row_visible(
         state,
         registry_schema,
@@ -867,7 +744,7 @@ async fn prepare_update(
     let engine = directus_query::engine::Engine {
         db: &state.db,
         schema: registry_schema,
-        gate_rows: statement_gate_rows,
+        gate_rows: Vec::new(),
     };
     engine.update_statement(collection, key, payload).map(Some)
 }
@@ -894,7 +771,6 @@ async fn prepare_delete(
     )
     .await?;
 
-    let statement_gate_rows = gate_outcome.rows.clone();
     match assert_write_row_visible(state, registry_schema, collection, key, gate_outcome.rows).await
     {
         Ok(_) => {}
@@ -911,7 +787,7 @@ async fn prepare_delete(
     let engine = directus_query::engine::Engine {
         db: &state.db,
         schema: registry_schema,
-        gate_rows: statement_gate_rows,
+        gate_rows: Vec::new(),
     };
     engine.delete_statement(collection, key).map(Some)
 }
@@ -934,7 +810,7 @@ pub async fn update_one(
         })
 }
 
-pub(crate) async fn handle_update_one(
+async fn handle_update_one(
     state: &AppState,
     collection: &str,
     key: &str,
@@ -952,17 +828,7 @@ pub(crate) async fn handle_update_one(
         });
     };
 
-    if crate::nested::has_nested(&registry_schema, collection, payload) {
-        crate::nested::update_root(
-            state,
-            &registry_schema,
-            collection,
-            key,
-            payload,
-            accountability,
-        )
-        .await?;
-    } else if let Some(statement) = prepare_update(
+    let statement = prepare_update(
         state,
         &registry_schema,
         collection,
@@ -970,18 +836,15 @@ pub(crate) async fn handle_update_one(
         payload,
         accountability,
     )
-    .await?
-    {
+    .await?;
+
+    if let Some(statement) = statement {
         let _writer_permit = acquire_item_writer().await?;
-        execute_writes_checked(
-            state,
-            &[statement],
-            accountability,
-            UPDATE_ACTION,
-            collection,
-        )
-        .await?;
-        crate::websocket::publish_item_event(collection, "update", vec![key.to_owned()]);
+        state
+            .db
+            .execute_in_transaction(&[statement])
+            .await
+            .map_err(translate_db_error)?;
     }
 
     // Oracle: missing-row admin PATCH and write-only PATCH are 204.
@@ -1022,7 +885,7 @@ pub async fn update_many(
         })
 }
 
-pub(crate) async fn handle_update_many(
+async fn handle_update_many(
     state: &AppState,
     collection: &str,
     body: &Value,
@@ -1096,27 +959,10 @@ pub(crate) async fn handle_update_many(
         }
     };
 
-    check_batch_len(updates.len())?;
-
     let mut statements = Vec::new();
     let mut applied_keys = Vec::new();
     for (key, payload) in &updates {
-        if crate::nested::has_nested(&registry_schema, collection, payload) {
-            // Nested rows execute as their own transaction tree each;
-            // scalar rows below keep the single batch transaction.
-            let applied = crate::nested::update_root(
-                state,
-                &registry_schema,
-                collection,
-                key,
-                payload,
-                accountability,
-            )
-            .await?;
-            if applied {
-                applied_keys.push(key.clone());
-            }
-        } else if let Some(statement) = prepare_update(
+        if let Some(statement) = prepare_update(
             state,
             &registry_schema,
             collection,
@@ -1144,19 +990,12 @@ pub(crate) async fn handle_update_many(
         }
     }
 
-    let wrote = !statements.is_empty();
     let _writer_permit = acquire_item_writer().await?;
-    execute_writes_checked(
-        state,
-        &statements,
-        accountability,
-        UPDATE_ACTION,
-        collection,
-    )
-    .await?;
-    if wrote {
-        crate::websocket::publish_item_event(collection, "update", applied_keys.clone());
-    }
+    state
+        .db
+        .execute_in_transaction(&statements)
+        .await
+        .map_err(translate_db_error)?;
 
     let engine = directus_query::engine::Engine {
         db: &state.db,
@@ -1168,13 +1007,13 @@ pub(crate) async fn handle_update_many(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let mask = mask.unwrap_or_default();
-    let mut nodes = Vec::new();
-    for key in &applied_keys {
-        nodes.push(mask_read_back(
-            engine.read_back_by_key(collection, key).await?,
-            &mask,
-        ));
-    }
+    // N+1 fix (2026-12-26): one batched IN read-back for the batch.
+    let nodes: Vec<Value> = engine
+        .read_back_by_keys(collection, &applied_keys)
+        .await?
+        .into_iter()
+        .map(|node| mask_read_back(node, &mask))
+        .collect();
     let mut payload_map = Map::new();
     payload_map.insert("data".to_owned(), Value::Array(nodes));
     Ok((StatusCode::OK, Json(payload_map)).into_response())
@@ -1254,8 +1093,6 @@ pub async fn delete_many(
         other => other,
     };
 
-    let keys = keys.and_then(|keys| check_batch_len(keys.len()).map(|()| keys));
-
     match keys {
         Ok(keys) if !keys.is_empty() => {
             handle_delete(&state, &collection, &keys, &accountability.0)
@@ -1273,7 +1110,7 @@ pub async fn delete_many(
     }
 }
 
-pub(crate) async fn handle_delete(
+async fn handle_delete(
     state: &AppState,
     collection: &str,
     keys: &[String],
@@ -1284,180 +1121,23 @@ pub(crate) async fn handle_delete(
     assert_collection_active(collection, &registry_schema)?;
     assert_not_system(collection)?;
 
-    check_batch_len(keys.len())?;
-
     let mut statements = Vec::new();
-    let mut applied_keys = Vec::new();
     for key in keys {
         if let Some(statement) =
             prepare_delete(state, &registry_schema, collection, key, accountability).await?
         {
             statements.push(statement);
-            applied_keys.push(key.clone());
         }
     }
 
     let _writer_permit = acquire_item_writer().await?;
-    execute_writes_checked(
-        state,
-        &statements,
-        accountability,
-        DELETE_ACTION,
-        collection,
-    )
-    .await?;
-    if !applied_keys.is_empty() {
-        crate::websocket::publish_item_event(collection, "delete", applied_keys);
-    }
+    state
+        .db
+        .execute_in_transaction(&statements)
+        .await
+        .map_err(translate_db_error)?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-/// Subscription read (websocket rung): permission-filtered rows for
-/// a subscriber, through the SAME read gate + engine as
-/// `GET /items/:collection` — field masking and row filters are the
-/// gate's, never a parallel implementation. `keys` restricts to the
-/// event's primary keys (merged into the subscriber filter with
-/// `_and`); `None` is the init read. System collections refuse
-/// (plain Forbidden, items-route posture); the fork's system-table
-/// subscription payloads (collections/fields/relations services)
-/// are a named later slice, never silently approximated.
-pub(crate) async fn subscription_read(
-    state: &AppState,
-    collection: &str,
-    accountability: &Accountability,
-    raw_query: Option<&Value>,
-    keys: Option<&[String]>,
-) -> Result<Vec<Value>, DirectusError> {
-    let (registry_schema, _) = state.schema.schema();
-    collection_exists(collection, &registry_schema)?;
-    assert_collection_active(collection, &registry_schema)?;
-    assert_not_system(collection)?;
-
-    let mut query = match raw_query {
-        Some(Value::Object(map)) => sanitize_query(map, &QueryLimits::default())?,
-        Some(_) => {
-            return Err(DirectusError::InvalidPayload {
-                reason: "Subscription query must be an object".into(),
-            });
-        }
-        None => ItemsQuery::default(),
-    };
-    // Aggregate/group/deep subscription shapes refuse typed rather
-    // than silently dropping the requested shape.
-    if query.aggregate.is_some() || query.group.is_some() || query.deep.is_some() {
-        return Err(DirectusError::InvalidPayload {
-            reason: "Aggregate/group/deep subscription queries are not supported".into(),
-        });
-    }
-    // Implicit wildcard (no fields, or bare `*`): fork masks the
-    // expansion to read-granted fields instead of refusing on the
-    // first ungranted column. Explicit field lists keep the gate's
-    // refusal for ungranted fields.
-    let implicit_wildcard = match &query.fields {
-        None => true,
-        Some(fields) => fields.len() == 1 && fields[0] == "*",
-    };
-    if query.fields.is_none() {
-        query.fields = Some(vec!["*".to_owned()]);
-    }
-    let mut query = expand_query_fields(&registry_schema, collection, query)?;
-    if implicit_wildcard && !accountability.admin {
-        let probe = ItemsQuery {
-            fields: Some(Vec::new()),
-            ..Default::default()
-        };
-        let outcome = run_gate(
-            state,
-            &registry_schema,
-            collection,
-            accountability,
-            READ_ACTION,
-            &probe,
-        )
-        .await?;
-        let mut allowed = std::collections::BTreeSet::new();
-        let mut wildcard_grant = false;
-        for row in &outcome.rows {
-            if let Some(fields) = &row.fields {
-                for field in fields {
-                    if field == "*" {
-                        wildcard_grant = true;
-                    }
-                    allowed.insert(field.clone());
-                }
-            }
-        }
-        if !wildcard_grant {
-            if let Some(fields) = &mut query.fields {
-                fields.retain(|field| allowed.contains(field));
-            }
-            if query.fields.as_ref().is_none_or(|fields| fields.is_empty()) {
-                return Err(DirectusError::Forbidden { reason: None });
-            }
-        }
-    }
-
-    if let Some(keys) = keys {
-        let primary = registry_schema
-            .collection(collection)
-            .map(|meta| meta.primary.clone())
-            .unwrap_or_else(|| "id".to_owned());
-        // Keys ride as strings on the bus; integer pks re-type to
-        // numbers so the filter binds the column's own type.
-        let primary_type = registry_schema
-            .collection(collection)
-            .and_then(|meta| meta.fields.get(&primary))
-            .map(|field| field.r#type.clone())
-            .unwrap_or_default();
-        let typed_keys: Vec<Value> = keys
-            .iter()
-            .map(|key| {
-                if matches!(
-                    primary_type.as_str(),
-                    "integer" | "bigInteger" | "float" | "decimal"
-                ) && let Ok(number) = key.parse::<i64>()
-                {
-                    Value::from(number)
-                } else {
-                    Value::from(key.clone())
-                }
-            })
-            .collect();
-        let key_filter = serde_json::json!({ primary: { "_in": typed_keys } });
-        query.filter = Some(match query.filter.take() {
-            Some(existing) => serde_json::json!({ "_and": [existing, key_filter] }),
-            None => key_filter,
-        });
-        query.limit = Some(-1);
-        query.offset = None;
-        query.page = None;
-    }
-
-    let gate_outcome = run_gate(
-        state,
-        &registry_schema,
-        collection,
-        accountability,
-        READ_ACTION,
-        &query,
-    )
-    .await?;
-    let engine = directus_query::engine::Engine {
-        db: &state.db,
-        schema: &registry_schema,
-        gate_rows: gate_outcome.rows,
-    };
-    engine.read_by_query(collection, &query).await
-}
-
-/// Whether a collection exists in the registry (subscribe-time
-/// `INVALID_COLLECTION` check mirrors the fork: non-admin unknown
-/// collection refuses; admin unknown reaches the payload read and
-/// refuses there — ours refuses typed at read either way).
-pub(crate) fn collection_known(state: &AppState, collection: &str) -> bool {
-    let (registry_schema, _) = state.schema.schema();
-    registry_schema.collection(collection).is_some()
 }
 
 /// Evaluate one permission `validation` filter against a create payload
@@ -1468,7 +1148,7 @@ pub(crate) fn collection_known(state: &AppState, collection: &str) -> bool {
 /// Anything else — non-object filter, unknown operator, nested relation
 /// shape — is the NotImplemented valve: loud refusal, never a silent
 /// pass (2026-12-19 fail-open sweep).
-pub(crate) fn enforce_validation_filter(
+fn enforce_validation_filter(
     filter: &Value,
     payload: &Map<String, Value>,
 ) -> Result<(), DirectusError> {
