@@ -169,3 +169,120 @@ async fn schema_registry_resolves_through_a_generation_seal() {
         new_generation
     );
 }
+
+/// Round-five scoped refresh differential: `invalidate_created` must land
+/// exactly the entry a full `build_schema` produces (same merge, scoped
+/// inputs), for a physical collection with field meta and for a meta-only
+/// collection (absent in both).
+#[tokio::test]
+async fn scoped_refresh_matches_full_rebuild_entry_for_entry() {
+    let db = fixture_db().await;
+    let registry = directus_schema::SchemaRegistry::connect(&db)
+        .await
+        .expect("registry");
+
+    db.execute_in_transaction(&[
+        Sql::raw(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, pinned BOOLEAN DEFAULT 0)",
+        ),
+        Sql::raw(
+            "INSERT INTO directus_collections (collection, singleton, accountability, status, note) VALUES ('notes', 0, 'all', 'active', 'hi')",
+        ),
+        Sql::raw(
+            "INSERT INTO directus_fields (collection, field, special, searchable) VALUES ('notes', 'body', null, 0)",
+        ),
+        Sql::raw(
+            "INSERT INTO directus_fields (collection, field, special) VALUES ('notes', 'thumbs', 'o2m')",
+        ),
+        // meta-only: no physical table
+        Sql::raw(
+            "INSERT INTO directus_collections (collection, singleton, accountability, status) VALUES ('folderish', 0, 'all', 'active')",
+        ),
+    ])
+    .await
+    .expect("create notes + folderish");
+
+    registry
+        .invalidate_created(&db, &["notes".to_owned(), "folderish".to_owned()])
+        .await
+        .expect("scoped refresh");
+
+    let (scoped, _) = registry.schema();
+    let full = build_schema(&db).await.expect("full rebuild");
+    assert_eq!(
+        scoped.collection("notes"),
+        full.collection("notes"),
+        "scoped entry must equal full-rebuild entry"
+    );
+    assert_eq!(scoped.collection("folderish"), None);
+    assert_eq!(full.collection("folderish"), None);
+    // Untouched entries survive the scoped refresh.
+    assert_eq!(
+        scoped.collection("blog_posts"),
+        full.collection("blog_posts")
+    );
+    assert_eq!(scoped.relations.len(), full.relations.len());
+}
+
+/// Round-five coalescing: many concurrent scoped invalidates after
+/// concurrent creates all succeed and every created collection resolves;
+/// no waiter serves a snapshot missing its own write.
+#[tokio::test]
+async fn concurrent_scoped_invalidates_all_cover_their_writes() {
+    // File-backed (WAL) like production: shared-cache in-memory sqlite
+    // answers concurrent DDL with "database schema is locked", which is
+    // a fixture artifact, not the registry's contract.
+    let path = std::env::temp_dir().join(format!(
+        "directus-round5-registry-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let db = Db::connect(
+        directus_db::Dialect::Sqlite,
+        &format!("sqlite:{}?mode=rwc", path.display()),
+    )
+    .await
+    .expect("sqlite file");
+    db.execute_in_transaction(&[
+        Sql::raw("CREATE TABLE directus_collections (collection VARCHAR(64) PRIMARY KEY, singleton BOOLEAN DEFAULT 0, accountability VARCHAR(255), status VARCHAR(100))"),
+        Sql::raw("CREATE TABLE directus_fields (id INTEGER PRIMARY KEY AUTOINCREMENT, collection VARCHAR(64), field VARCHAR(64), special VARCHAR(64), searchable BOOLEAN DEFAULT 1)"),
+        Sql::raw("CREATE TABLE directus_relations (id INTEGER PRIMARY KEY AUTOINCREMENT, many_collection VARCHAR(64), many_field VARCHAR(64), one_collection VARCHAR(64), one_field VARCHAR(64), junction_field VARCHAR(64))"),
+    ])
+    .await
+    .expect("seed system tables");
+    let registry = std::sync::Arc::new(
+        directus_schema::SchemaRegistry::connect(&db)
+            .await
+            .expect("registry"),
+    );
+
+    let mut tasks = Vec::new();
+    for i in 0..16 {
+        let db = db.clone();
+        let registry = registry.clone();
+        tasks.push(tokio::spawn(async move {
+            let name = format!("conc_{i}");
+            db.execute_in_transaction(&[Sql::raw(format!(
+                "CREATE TABLE {name} (id INTEGER PRIMARY KEY)"
+            ))])
+            .await
+            .expect("ddl");
+            registry
+                .invalidate_created(&db, std::slice::from_ref(&name))
+                .await
+                .expect("invalidate_created");
+            assert!(
+                registry.schema().0.collection(&name).is_some(),
+                "{name} must resolve after its invalidate returns"
+            );
+        }));
+    }
+    for task in tasks {
+        task.await.expect("task");
+    }
+    let (schema, _) = registry.schema();
+    for i in 0..16 {
+        assert!(schema.collection(&format!("conc_{i}")).is_some());
+    }
+    let _ = std::fs::remove_file(&path);
+}

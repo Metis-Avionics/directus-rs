@@ -107,8 +107,9 @@ fn async_trait_pin_is_exact() {
 }
 
 /// The dependency SHAPE: internal deps are exactly the platform-seam set
-/// (core+agents+store) — the no-direct-DB invariant is a manifest fact, and
-/// no data-plane crate (db/query/schema/...) appears.
+/// (core+agents+store) plus the flows registry (the ops:bridge allow-list's
+/// ONE authority — the bridge mirrors nothing; doctrine Q7=B keeps exec in
+/// the flows crate). No data-plane crate (db/query/schema/...) appears.
 #[test]
 fn internal_deps_are_exactly_the_seam_set() {
     let manifest = crate_manifest();
@@ -121,8 +122,13 @@ fn internal_deps_are_exactly_the_seam_set() {
     internal.sort();
     assert_eq!(
         internal,
-        vec!["directus-agents", "directus-core", "directus-store"],
-        "internal deps: exactly core + agents + store (CONTRACT platform-sdk-no-db)"
+        vec![
+            "directus-agents",
+            "directus-core",
+            "directus-flows",
+            "directus-store"
+        ],
+        "internal deps: exactly core + agents + flows + store (CONTRACT platform-sdk-no-db + capability.ops_bridge)"
     );
     for forbidden in [
         "directus-db",
@@ -153,16 +159,81 @@ fn the_invariant_rows_are_declared() {
     assert_eq!(
         ids,
         vec![
+            "bridge-executor-both-sides",
+            "capability-default-deny",
+            "capability-loader-composition",
             "durable-actions",
+            "event-dispatch-planes",
             "event-ordering",
             "exact-pins",
+            "loader-cache-identity",
+            "loader-manifest-fail-closed",
+            "loader-pins-and-bounds",
             "no-direct-node",
+            "ops-bridge-allow-list",
             "platform-sdk-no-db",
+            "policy-parse-fail-closed",
             "sandbox-scope-fail-closed",
             "sdk-surface-parity",
             "vendor-only-resolver",
         ],
-        "the eight invariants of the skeleton wave"
+        "the seventeen invariants: the W1 skeleton wave eight + the W2 capability seam three + the W3 loader-isolation five + the W4 bridge-adapter two"
+    );
+}
+
+/// The SHA-2 pin for the loader's content hashes: exact, single-sourced,
+/// on the digest 0.10 lock line (see the workspace sha2 row's comment).
+#[test]
+fn sha2_pin_is_exact_and_single_sourced() {
+    let workspace = workspace_manifest();
+    let sha2 = &workspace["workspace"]["dependencies"]["sha2"];
+    assert_eq!(
+        sha2.as_str()
+            .or(sha2.get("version").and_then(|version| version.as_str())),
+        Some("=0.10.9"),
+        "the exact pin (verified crates.io 2026-12-15: 0.10.9 stable, NOT yanked; pins the digest 0.10 tree)"
+    );
+    let edge = &crate_manifest()["dependencies"]["sha2"];
+    assert!(
+        edge["workspace"].as_bool().expect("bool"),
+        "the crate edge points at the workspace table (single-sourced)"
+    );
+    assert!(
+        edge.get("optional").is_none(),
+        "the loader compiles ALWAYS (the isolation logic is never feature-gated)"
+    );
+}
+
+/// The loader-isolation contract rows: schema literal, spec file pin, and
+/// the always-compile + host-gate split.
+#[test]
+fn the_loader_rows_name_the_manifest_format_and_the_spec_file() {
+    let contract = contract();
+    let loader = &contract["loader"];
+    let manifest_row = loader["manifest"].as_str().expect("row");
+    assert!(
+        manifest_row.contains("ext-host.loader.v1"),
+        "the manifest schema literal is the contract's row"
+    );
+    assert_eq!(
+        directus_ext_host::loader::MANIFEST_SCHEMA,
+        "ext-host.loader.v1",
+        "the crate constant matches the contract row"
+    );
+    assert!(
+        manifest_row.contains("MANIFEST_SPEC.md"),
+        "the committed spec file is named by the contract"
+    );
+    // The default-deny row carries the loader's stated posture.
+    let default_deny = loader["default_deny"].as_str().expect("row");
+    assert!(
+        default_deny.contains("loads NOTHING by default"),
+        "the loader's default is the deny: {default_deny}"
+    );
+    let composition = loader["composition"].as_str().expect("row");
+    assert!(
+        composition.contains("INDEPENDENT"),
+        "the two-plane composition rule is on the record: {composition}"
     );
 }
 

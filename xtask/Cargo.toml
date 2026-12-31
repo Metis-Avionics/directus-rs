@@ -17,7 +17,8 @@ toml.workspace = true
 pulldown-cmark.workspace = true
 # scan-target: throwaway seeded sqlite via the SAME fixture APIs the selftest
 # uses (Db::connect + Sql::raw + execute_in_transaction; never network
-# mutation) and the fork-shaped session JWT mint (sign_access_jwt). All
+# mutation) and the scan persona's argon2 password hash (hash_password;
+# the session itself is created by a real loopback POST /auth/login). All
 # workspace-pinned path deps (AGENTS.md §1; crates untouched — read-use only).
 directus-db.workspace = true
 directus-auth.workspace = true

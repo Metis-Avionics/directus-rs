@@ -7,6 +7,13 @@
 //! 2. This test battery: `XTEST_SOAK=1 cargo test -p directus-xtest --test soak`
 //!    against `XTEST_REFERENCE_URL` (default http://127.0.0.1:8056); absent or
 //!    unreachable reference = loud skip, not a fake pass.
+//! 3. In-gate floor (2026-12-19 unhappy-path audit): the live soak above
+//!    never executes in `cargo xtask ci`, so the gate had NO soak evidence
+//!    at all. `in_gate_soak_replays_normalize_and_diff_without_drift`
+//!    replays the harness's own normalize+diff pipeline 500× over fixed
+//!    captures on every gate run — cheap, hermetic, and it catches
+//!    nondeterminism (hash-order, clock, env leakage) in the pipeline the
+//!    live soak depends on. It does NOT replace the live-reference soak.
 
 use directus_xtest::capture::{self};
 use directus_xtest::diff::{self, Verdict};
@@ -112,4 +119,51 @@ fn soak_reports_clean_when_idle_budget_is_zero_iterations_floor() {
     };
     assert!(report.is_clean());
     assert_eq!(report.fixtures_per_iteration, 36);
+}
+
+/// In-gate soak floor: 500 replays of normalize+diff over fixed captures
+/// must be byte-identical every iteration (no drift, no nondeterminism).
+#[test]
+fn in_gate_soak_replays_normalize_and_diff_without_drift() {
+    let captures = [
+        diff::Captured {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: r#"{"data":[{"id":1,"title":"a"}]}"#.into(),
+        },
+        diff::Captured {
+            status: 403,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: r#"{"errors":[{"message":"no","extensions":{"code":"FORBIDDEN","stack":"x"}}]}"#
+                .into(),
+        },
+        diff::Captured {
+            status: 400,
+            headers: vec![],
+            body: r#"{"errors":[{"message":"bad","extensions":{"code":"INVALID_QUERY"}}]}"#.into(),
+        },
+    ];
+    let baseline: Vec<String> = captures
+        .iter()
+        .map(|capture| {
+            let (body, _rules) =
+                directus_xtest::normalize::normalize_body(capture.status, &capture.body);
+            format!("{}:{body}", capture.status)
+        })
+        .collect();
+    for iteration in 0..500 {
+        for (capture, expected) in captures.iter().zip(&baseline) {
+            let (body, _rules) =
+                directus_xtest::normalize::normalize_body(capture.status, &capture.body);
+            assert_eq!(
+                &format!("{}:{body}", capture.status),
+                expected,
+                "normalize drift at iteration {iteration}"
+            );
+            assert!(
+                diff::diff(capture, capture).is_equal(),
+                "self-diff drift at iteration {iteration}"
+            );
+        }
+    }
 }

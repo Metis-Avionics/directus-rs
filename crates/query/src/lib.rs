@@ -29,8 +29,8 @@ pub use lower_selection::{
     parse_selection, resolve_relation,
 };
 pub use params::{
-    Aggregate, AggregateValue, ItemsQuery, QUERY_LIMIT_DEFAULT, QUERY_LIMIT_MAX_UNSET, QueryLimits,
-    SortItem, flatten_filter, sanitize_query,
+    Aggregate, AggregateValue, ItemsQuery, QUERY_LIMIT_DEFAULT, QUERY_LIMIT_HARD_MAX,
+    QUERY_LIMIT_MAX_UNSET, QueryLimits, SortItem, flatten_filter, sanitize_query,
 };
 pub use qs::parse_qs;
 

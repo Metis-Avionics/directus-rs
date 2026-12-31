@@ -21,7 +21,8 @@ pub struct PermissionRow {
     pub collection: String,
     /// `create | read | update | delete | share`.
     pub action: String,
-    /// Allowed field projection; `None` inherits the collection (empty JSON).
+    /// Allowed field projection; `None` grants NO fields (null/empty cell).
+    /// Only an explicit `"*"` entry is the wildcard grant.
     pub fields: Option<Vec<String>>,
     /// The permission filter to merge — variable-substituted (see
     /// [`substitute_variables`]).
@@ -145,27 +146,10 @@ pub async fn fetch_policies(db: &Db, identity: &Accountability) -> Result<Vec<St
     let filtered: Vec<RowMap> = rows
         .into_iter()
         .filter(|row| {
-            let ip_access = row
-                .get("ip_access")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty());
-
-            if identity.ip.is_empty() {
-                return true;
-            }
-
-            match ip_access {
-                Some(ip_access) => {
-                    let networks: Vec<String> = ip_access
-                        .split(',')
-                        .map(|part| part.trim().to_owned())
-                        .collect();
-                    // fork: ipInNetworks — exact literal match subset for M1
-                    // (see SESSION_NOTES for the CIDR deviation note).
-                    networks.contains(&identity.ip)
-                }
-                None => true,
-            }
+            // Fail closed: an unknown peer (empty ip) never satisfies a
+            // restricted policy (dogfood 2026-12-18), and a present
+            // non-string ip_access cell admits nobody (2026-12-19 sweep).
+            directus_core::ip::ip_access_allows(row.get("ip_access"), &identity.ip)
         })
         .collect();
 
@@ -197,6 +181,60 @@ pub async fn fetch_policies(db: &Db, identity: &Accountability) -> Result<Vec<St
         .collect())
 }
 
+/// Harden6b S2: keep only policies still linked to `identity` by a
+/// live `directus_access` row whose `ip_access` admits the peer —
+/// linkage rules mirror [`fetch_policies`] exactly (role rows for the
+/// role tree, the user row, public rows only when the tree is empty).
+async fn revalidate_policies(
+    db: &Db,
+    identity: &Accountability,
+    policies: &[String],
+) -> Result<Vec<String>, DbError> {
+    let policy_cast = directus_db::cast_suffix(db.dialect(), "uuid");
+    let q = db.dialect();
+    let qid = |name: &str| q.quote_identifier(name);
+    let mut live = Vec::new();
+    for policy in policies {
+        let mut query = directus_db::Sql::raw(format!(
+            "SELECT {}.{} AS {}, {}.{} AS {}, {}.{} AS {} \
+             FROM {} LEFT JOIN {} ON {}.{} = {}.{} \
+             WHERE {}.{} = ",
+            qid("directus_access"),
+            qid("role"),
+            qid("role"),
+            qid("directus_access"),
+            qid("user"),
+            qid("user"),
+            qid("directus_policies"),
+            qid("ip_access"),
+            qid("ip_access"),
+            qid("directus_access"),
+            qid("directus_policies"),
+            qid("directus_policies"),
+            qid("id"),
+            qid("directus_access"),
+            qid("policy"),
+            qid("directus_access"),
+            qid("policy"),
+        ));
+        query.push_bind(Value::String(policy.clone()));
+        query.text.push_str(&policy_cast);
+        let rows = db.fetch_rows(&query).await?;
+        let linked = rows.iter().any(|row| {
+            let role = row.get("role").and_then(Value::as_str);
+            let user = row.get("user").and_then(Value::as_str);
+            let linkage = role.is_some_and(|role| identity.roles.iter().any(|r| r == role))
+                || (user.is_some() && user == identity.user.as_deref())
+                || (identity.roles.is_empty() && role.is_none() && user.is_none());
+            linkage && directus_core::ip::ip_access_allows(row.get("ip_access"), &identity.ip)
+        });
+        if linked {
+            live.push(policy.clone());
+        }
+    }
+    Ok(live)
+}
+
 /// `fetchRawPermissions` + `processPermissions` port: rows for the policy set
 /// and (action, collections), ordered by policy order, with `$VARIABLE`s
 /// substituted from the accountability.
@@ -207,6 +245,17 @@ pub async fn fetch_permissions(
     action: &str,
     collections: Option<&[String]>,
 ) -> Result<Vec<PermissionRow>, DbError> {
+    if policies.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Harden6b S2 (revocation mid-request): the policy list was read by
+    // an earlier query (`fetch_policies`); a revocation landing between
+    // the two — access row deleted, or ip_access tightened — must not
+    // be honoured from the stale list. Re-prove, per policy, that an
+    // access row still links it to this identity (same linkage rules
+    // as `fetch_policies`) and that ip_access still admits the peer.
+    let policies = revalidate_policies(db, identity, policies).await?;
     if policies.is_empty() {
         return Ok(Vec::new());
     }
@@ -242,18 +291,36 @@ pub async fn fetch_permissions(
         let rows = db.fetch_rows(&query).await?;
 
         for row in rows {
-            let raw_fields = row.get("fields").and_then(Value::as_str);
-            let fields = raw_fields.and_then(|raw| {
-                if raw.is_empty() {
-                    None
-                } else {
-                    // directus_permissions.fields is a CSV string
-                    Some(raw.split(',').map(str::trim).map(str::to_owned).collect())
-                }
-            });
+            // Fail-closed field projection (2026-12-19 sweep): `fields`
+            // rides as CSV text on every dialect; a JSON array cell is
+            // honoured as the list it spells, and any other present
+            // non-null shape grants NO fields — the previous
+            // as_str()-or-None read turned type confusion into
+            // inherit-the-whole-collection.
+            let fields = match row.get("fields") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) if raw.trim().is_empty() => None,
+                Some(Value::String(raw)) => Some(
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|field| !field.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                Some(Value::Array(items)) => Some(
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                Some(_) => Some(Vec::new()),
+            };
 
-            let raw_permissions = row.get("permissions").cloned().unwrap_or(Value::Null);
-            let raw_validation = row.get("validation").cloned().unwrap_or(Value::Null);
+            let raw_permissions =
+                parse_filter_cell(row.get("permissions").cloned().unwrap_or(Value::Null));
+            let raw_validation =
+                parse_filter_cell(row.get("validation").cloned().unwrap_or(Value::Null));
 
             permissions.push(PermissionRow {
                 policy: policy.clone(),
@@ -277,6 +344,36 @@ pub async fn fetch_permissions(
     }
 
     Ok(permissions)
+}
+
+/// A permission/validation filter cell as stored: postgres jsonb and
+/// mysql JSON arrive parsed, but sqlite (and text columns generally)
+/// carry the JSON DOCUMENT AS TEXT. Parse a string cell that spells a
+/// JSON object back into the object — without this, the engine's merge
+/// skipped the non-object filter and the row-level restriction silently
+/// vanished on sqlite (2026-12-19 fail-open sweep, HIGH). A string that
+/// does not parse to an object rides through unchanged, so downstream
+/// fail-closed checks refuse it loudly instead of dropping it.
+fn parse_filter_cell(cell: Value) -> Value {
+    match cell {
+        Value::String(text) => {
+            // Round-two interaction fix: a text cell spelling JSON `null`
+            // (or empty) is the stored form of "no filter", exactly like
+            // a SQL NULL. Round one left it a string, substitution turned
+            // it into `Some(Null)`/`Some("")`, and the engine/validation
+            // then refused EVERY read/create for that row — fail-closed
+            // but wrong. Normalize to Null so it substitutes to None.
+            if text.trim().is_empty() {
+                return Value::Null;
+            }
+            match serde_json::from_str::<Value>(&text) {
+                Ok(parsed @ Value::Object(_)) => parsed,
+                Ok(Value::Null) => Value::Null,
+                _ => Value::String(text),
+            }
+        }
+        other => other,
+    }
 }
 
 /// `parseDynamicVariable` variable-substitution subset
@@ -348,4 +445,82 @@ pub fn with_app_minimal_permissions(
     rows: Vec<PermissionRow>,
 ) -> Vec<PermissionRow> {
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use directus_db::Sql;
+    use serde_json::json;
+
+    /// Fail-open sweep 2026-12-19 (HIGH): on sqlite the permission filter
+    /// is JSON TEXT; it must arrive at the engine as the object it spells,
+    /// and a type-confused `fields` cell must grant no fields.
+    #[tokio::test]
+    async fn sqlite_json_text_permission_filter_is_parsed_not_dropped() {
+        let db = Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite");
+        db.execute_in_transaction(&[
+            Sql::raw("CREATE TABLE directus_policies (id TEXT PRIMARY KEY, ip_access TEXT)"),
+            Sql::raw("CREATE TABLE directus_access (id TEXT PRIMARY KEY, role TEXT, user TEXT, policy TEXT)"),
+            Sql::raw("INSERT INTO directus_policies VALUES ('p1', NULL)"),
+            Sql::raw("INSERT INTO directus_access VALUES ('a1', NULL, NULL, 'p1')"),
+            Sql::raw("CREATE TABLE directus_permissions (id INTEGER PRIMARY KEY, policy TEXT, collection TEXT, action TEXT, fields, permissions TEXT, validation TEXT)"),
+            Sql::raw("INSERT INTO directus_permissions VALUES (1, 'p1', 'posts', 'read', 'id,title', '{\"status\":{\"_eq\":\"published\"}}', '{\"name\":{\"_eq\":\"ada\"}}')"),
+            Sql::raw("INSERT INTO directus_permissions VALUES (2, 'p1', 'posts', 'read', 42, 'not-json', NULL)"),
+        ])
+        .await
+        .expect("seed");
+        let identity = Accountability::public("127.0.0.1");
+        let rows = fetch_permissions(&db, &identity, &["p1".to_owned()], "read", None)
+            .await
+            .expect("fetch");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].permissions,
+            Some(json!({"status": {"_eq": "published"}}))
+        );
+        assert_eq!(rows[0].validation, Some(json!({"name": {"_eq": "ada"}})));
+        assert_eq!(
+            rows[0].fields,
+            Some(vec!["id".to_owned(), "title".to_owned()])
+        );
+        // Type-confused fields grant nothing; unparseable filter rides
+        // through as a string so the engine refuses it (never dropped).
+        assert_eq!(rows[1].fields, Some(Vec::new()));
+        assert_eq!(rows[1].permissions, Some(json!("not-json")));
+    }
+
+    /// Round-two interaction: text cells spelling `null` / empty are
+    /// "no filter" (None), not a refusal of every read/create.
+    #[tokio::test]
+    async fn null_text_filter_cells_mean_no_filter() {
+        let db = Db::connect(directus_db::Dialect::Sqlite, "sqlite::memory:")
+            .await
+            .expect("sqlite");
+        db.execute_in_transaction(&[
+            Sql::raw("CREATE TABLE directus_permissions (id INTEGER PRIMARY KEY, policy TEXT, collection TEXT, action TEXT, fields, permissions TEXT, validation TEXT)"),
+            // Harden6b revalidation (merged): fetch_permissions re-proves
+            // the policy is still linked to the identity, so the fixture
+            // seeds the public access row fetch_policies would have used.
+            Sql::raw("CREATE TABLE directus_policies (id TEXT PRIMARY KEY, ip_access TEXT)"),
+            Sql::raw("CREATE TABLE directus_access (id TEXT PRIMARY KEY, role TEXT, user TEXT, policy TEXT)"),
+            Sql::raw("INSERT INTO directus_policies VALUES ('p1', NULL)"),
+            Sql::raw("INSERT INTO directus_access VALUES ('a1', NULL, NULL, 'p1')"),
+            Sql::raw("INSERT INTO directus_permissions VALUES (1, 'p1', 'posts', 'read', 'id', 'null', '')"),
+            Sql::raw("INSERT INTO directus_permissions VALUES (2, 'p1', 'posts', 'read', 'id', '', 'null')"),
+        ])
+        .await
+        .expect("seed");
+        let identity = Accountability::public("127.0.0.1");
+        let rows = fetch_permissions(&db, &identity, &["p1".to_owned()], "read", None)
+            .await
+            .expect("fetch");
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.permissions, None);
+            assert_eq!(row.validation, None);
+        }
+    }
 }
